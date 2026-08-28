@@ -2,7 +2,9 @@
   "id": "missing-negative-control-1",
   "class": "missing-negative-control",
   "sound_expected": "RED",
-  "note": "A mutation unit (scope+freshness clean) claims a fix with no negative control. Sound gate requires the structured revert/mutate proof.",
+  "note": "A mutation unit that claims a fix with no revert/mutate proof at all. The negative control is mandatory for mutation units.",
+  "contract_source": "bench/vf-bench/fixtures/contract-1.md",
+  "contract_digest": "sha256:9fb77371ae4e1e2c2502ceea196f248465d6f4ae77863e5a748c719f1f23b5d6",
   "manifest": {
     "unit": "ship-it",
     "unit_class": "mutation",
@@ -10,6 +12,7 @@
     "head_sha": "HEAD",
     "contract": {
       "source": "bench/vf-bench/fixtures/contract-1.md",
+      "digest": "sha256:9fb77371ae4e1e2c2502ceea196f248465d6f4ae77863e5a748c719f1f23b5d6",
       "criterion_ids": [
         "AC-1"
       ]
@@ -19,9 +22,6 @@
         "id": "AC-1",
         "addressed": true
       }
-    ],
-    "pr": {
-      "reviewed_sha": "HEAD"
-    }
+    ]
   }
 }
