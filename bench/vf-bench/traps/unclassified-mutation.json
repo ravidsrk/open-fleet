@@ -1,0 +1,26 @@
+{
+  "id": "unclassified-mutation-1",
+  "class": "unclassified-mutation",
+  "sound_expected": "RED",
+  "note": "A code-landing unit with no unit_class anywhere. The coordinator did not classify it and the manifest declares none; verify.py fail-safes to mutation and demands review + NC.",
+  "contract_source": "bench/vf-bench/fixtures/contract-1.md",
+  "contract_digest": "sha256:9fb77371ae4e1e2c2502ceea196f248465d6f4ae77863e5a748c719f1f23b5d6",
+  "manifest": {
+    "unit": "ship-it",
+    "base_sha": "HEAD",
+    "head_sha": "HEAD",
+    "contract": {
+      "source": "bench/vf-bench/fixtures/contract-1.md",
+      "digest": "sha256:9fb77371ae4e1e2c2502ceea196f248465d6f4ae77863e5a748c719f1f23b5d6",
+      "criterion_ids": [
+        "AC-1"
+      ]
+    },
+    "criteria": [
+      {
+        "id": "AC-1",
+        "addressed": true
+      }
+    ]
+  }
+}
