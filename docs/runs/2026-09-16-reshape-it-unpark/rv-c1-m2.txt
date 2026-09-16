@@ -1,15 +1,16 @@
 RV-C1 supporting mutant M2 (corroboration — the pinned control is M1 in rv-c1-negctrl.txt)
+Round 2 transcripts at head_sha c5e09b9bb220b3ab641960621ce8a12761621542.
 M2 did: backtick-blind _SEP — removed the backtick from the _SEP character
 class in scripts/validate.py:905, so backtick-jointed ordinary nouns
 ('21 `missions`') no longer match COUNT_LINT_RE. Compiles, imports, runs.
 
 M2 RED transcript (exit 1):
-F......
+.F.....
 ======================================================================
-FAIL: test_backtick_joint_counts_match (tests.test_reshape_net_validate.CountLintSeamNet.test_backtick_joint_counts_match)
+FAIL: test_emphasis_joint_counts_match (tests.test_reshape_net_validate.CountLintSeamNet.test_emphasis_joint_counts_match)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/private/tmp/rv-c1-nc/tests/test_reshape_net_validate.py", line 51, in test_backtick_joint_counts_match
+  File "/private/tmp/rv-c1-nc2/tests/test_reshape_net_validate.py", line 55, in test_emphasis_joint_counts_match
     self.assertRegex(s, validate.COUNT_LINT_RE, s)
     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: Regex didn't match: '\\b(?:\\d+|(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[-\\s]+(?:one|two|three|four|five|six|seven|eight|nine))?|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen))(?:-|[\\s*_]+)(?:[a-z]+(?:-|[\\s*_]+))?(?:missions?|fleets?|outcome-named|callable|`?(?:doctrine-only|self-run|external-run)`?)\\b' not found in '21 `missions`' : 21 `missions`
@@ -21,7 +22,7 @@ FAILED (failures=1)
 M2 exit: 1
 
 VERDICT: M2 KILLED — FAILED failures=1 (AssertionError in
-test_backtick_joint_counts_match), all other net tests green under M2.
+test_emphasis_joint_counts_match), all other net tests green under M2.
 
 M2 unified diff (same seam line as M1; kept out of the NC artifact so the
 executed control quotes exactly one diff):
