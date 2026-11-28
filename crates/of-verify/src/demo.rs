@@ -63,11 +63,12 @@ fn selfscore_manifest(manifest: &Value) -> (i32, String) {
 
 fn init_demo_repo(dir: &Path) -> Result<(String, PathBuf, PathBuf, String), String> {
     let git = of_common::gitexec::git_binary().map_err(|e| format!("git unavailable: {e}"))?;
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let run_git = |args: &[&str]| -> Result<String, String> {
         let out = Command::new(git)
             .args(args)
             .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "open-fleet demo")
             .env("GIT_AUTHOR_EMAIL", "demo@open-fleet.invalid")

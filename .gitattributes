@@ -1,0 +1,36 @@
+# Enforce LF line endings across platforms so embedded catalog digests and
+# shell scripts remain reproducible on Windows, macOS, and Linux.
+* text=auto eol=lf
+
+*.md text eol=lf
+*.json text eol=lf
+*.rs text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+ENGINE_VERSION text eol=lf
+
+# Binary assets
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.gif -text
+*.ico -text
+*.webp -text
+*.woff -text
+*.woff2 -text
+*.ttf -text
+*.otf -text
+*.pdf -text
+*.zip -text
+*.tar -text
+*.gz -text
+*.wasm -text
+*.exe -text
+*.dll -text
+*.so -text
+*.dylib -text

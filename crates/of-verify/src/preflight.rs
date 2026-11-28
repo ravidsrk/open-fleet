@@ -36,7 +36,18 @@ const KNOWN_PROVIDERS: &[&str] = &[
 ];
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
+    if raw == "~" {
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            return PathBuf::from(home);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            raw.strip_prefix("~\\")
+        } else {
+            None
+        }
+    }) {
         if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
             return PathBuf::from(home).join(rest);
         }
@@ -87,21 +98,24 @@ fn catalog_roots(explicit_root: Option<&Path>) -> Result<Vec<PathBuf>, String> {
         roots.push(r.to_path_buf());
     }
     if let Some(fr) = fleet_root_env()? {
-        roots.push(PathBuf::from(fr));
+        roots.push(expand_tilde(&fr));
     }
     if let Ok(cp) = env::var("CLAUDE_PLUGIN_ROOT") {
         if !cp.is_empty() {
-            roots.push(PathBuf::from(cp));
+            roots.push(expand_tilde(&cp));
         }
     }
     if let Some(er) = exe_catalog_root() {
         roots.push(er);
     }
     if roots.is_empty() {
-        if let Ok(mat) = of_install::embedded::materialize_catalog(None, env!("CARGO_PKG_VERSION"))
-        {
-            roots.push(mat);
-        }
+        let mat = of_install::embedded::materialize_catalog(None, env!("CARGO_PKG_VERSION"))
+            .map_err(|e| {
+                format!(
+                    "failed to materialize embedded catalog (cannot verify quarantine/capabilities): {e}"
+                )
+            })?;
+        roots.push(mat);
     }
     Ok(roots)
 }
@@ -505,9 +519,15 @@ fn capabilities_refusal(
 }
 
 fn quarantine_refusal(mission: Option<&str>, roots: &[PathBuf]) -> Option<String> {
-    let root = roots
+    let Some(root) = roots
         .iter()
-        .find(|r| fs::symlink_metadata(r.join("runtime/quarantine.json")).is_ok())?;
+        .find(|r| fs::symlink_metadata(r.join("runtime/quarantine.json")).is_ok())
+    else {
+        return Some(
+            "runtime/quarantine.json not found in any catalog root — failing closed (cannot clear against deny-list)"
+                .to_string(),
+        );
+    };
     let (entries, errors, _) = load_quarantine(root);
     if !errors.is_empty() {
         return Some(format!(
@@ -1232,4 +1252,30 @@ pub fn run_raw_cli(raw: &[OsString]) -> i32 {
         eprintln!("{stderr}");
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn expand_tilde_expands_home_prefix() {
+        let home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .expect("HOME or USERPROFILE set");
+        assert_eq!(expand_tilde("~/open-fleet"), home.join("open-fleet"));
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+    }
+
+    #[test]
+    fn quarantine_refusal_fails_closed_when_quarantine_json_absent() {
+        let tmp = TempDir::new().expect("tmp");
+        let refusal = quarantine_refusal(Some("ship-it"), &[tmp.path().to_path_buf()]);
+        let msg = refusal.expect("must fail closed when runtime/quarantine.json is absent");
+        assert!(msg.contains("runtime/quarantine.json not found"), "{msg}");
+        assert!(quarantine_refusal(None, &[]).is_some());
+    }
 }

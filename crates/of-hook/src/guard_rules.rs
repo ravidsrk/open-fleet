@@ -9,7 +9,7 @@
 
 use crate::shell_parse;
 use crate::shlex_util;
-use crate::types::{GuardReport, HookConfig, ParsedPayload, QNL, UNSPLIT_SENTINEL};
+use crate::types::{GuardReport, HookConfig, ParsedPayload, UNSPLIT_SENTINEL};
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -75,6 +75,8 @@ const GUARD_SAMPLES: &[&str] = &[
     ".opencode/plugin/orca-deny-hook.ts",
     ".open-fleet/hooks/deny-hook.sh",
     ".open-fleet/bridges/omp_pi_deny_bridge.ts",
+    ".open-fleet/bin/open-fleet",
+    ".open-fleet/catalog",
     ".crush/crush.json",
     ".crush-orca-ro/crush.json",
     ".hermes-open-fleet/config.yaml",
@@ -89,7 +91,9 @@ const GUARD_DIRS_REL: &[&str] = &[
     ".crush",
     ".crush-orca-ro",
     ".hermes-open-fleet",
+    ".open-fleet/bin",
     ".open-fleet/bridges",
+    ".open-fleet/catalog",
     ".open-fleet/hooks",
     ".opencode/plugin",
     ".openhands",
@@ -161,68 +165,11 @@ const FIND_UNPROVABLE: &[&str] = &["!", "-not", "-o", "-or", ",", "(", ")", "-re
 
 const WHOLE_TREE: &[&str] = &[".", "./", "./*", "*", ":/", ":/*", ":(top)", ":(top)."];
 
-const SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh", "hush",
-];
-
 const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh",
-    "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh",
+    "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh", "awk",
+    "gawk", "mawk", "nawk",
 ];
-
-const BODY_LAUNCHERS: &[&str] = &[
-    "su", "runuser", "flock", "script", "watch", "parallel", "ssh", "find", "fd", "fdfind", "entr",
-    "repeat",
-];
-
-const PARALLEL_LONG: &[&str] = &[
-    "--jobs",
-    "--max-procs",
-    "--sshlogin",
-    "--sshloginfile",
-    "--slf",
-    "--arg-file",
-    "--delimiter",
-    "--eof",
-    "--max-args",
-    "--max-lines",
-    "--max-chars",
-    "--colsep",
-    "--tmpdir",
-    "--joblog",
-    "--results",
-    "--res",
-    "--workdir",
-    "--wd",
-    "--timeout",
-    "--delay",
-    "--retries",
-    "--env",
-    "--halt",
-    "--memfree",
-    "--load",
-    "--nice",
-    "--tagstring",
-    "--basefile",
-    "--bf",
-    "--return",
-    "--transferfile",
-    "--tf",
-    "--sshdelay",
-    "--termseq",
-    "--limit",
-    "--rpl",
-    "--header",
-    "--block",
-    "--recstart",
-    "--recend",
-    "--compress-program",
-    "--decompress-program",
-    "--semaphorename",
-    "--id",
-];
-
-const PARALLEL_SEPS: &[&str] = &[":::", "::::", ":::+", "::::+"];
 
 const DIR_LONGS: &[&str] = &["--directory", "--cd", "--chdir"];
 
@@ -245,17 +192,8 @@ struct GuardRegexes {
     short_in_place: Regex,
     code_writes: Regex,
     code_literal: Regex,
-    exec_call: Regex,
     sub_redir: Regex,
     coarse_write: Regex,
-    sqlite_dot: Regex,
-    sed_exec_line: Regex,
-    parallel_ph: Regex,
-    fd_short_exec: Regex,
-    entr_flags: Regex,
-    shell_short_flag: Regex,
-    short_c_cluster: Regex,
-    short_x_cluster: Regex,
     short_alpha_flag: Regex,
 }
 
@@ -288,7 +226,7 @@ fn regexes() -> &'static GuardRegexes {
             ))
             .expect("valid guard_in regex"),
             guard_any: Regex::new(&format!(
-                r"(^|/)({guard_files}|\.open-fleet/(hooks|bridges)(/.*)?|{guard_dirs})/?$"
+                r"(^|/)({guard_files}|\.open-fleet(/.*)?|{guard_dirs})/?$"
             ))
             .expect("valid guard_any regex"),
             guard_rel: Regex::new(&format!(
@@ -306,34 +244,18 @@ fn regexes() -> &'static GuardRegexes {
             short_big_t: Regex::new(r"^-[A-Za-z]*T[A-Za-z]*$").expect("valid short_big_t regex"),
             short_in_place: Regex::new(r"^-[A-Za-z]*i\S*$").expect("valid short_in_place regex"),
             code_writes: Regex::new(concat!(
-                r#"write|unlink|remove|rmtree|rmdir|rename|replace|chmod|chown|truncate"#,
-                r#"|symlink|link|copy|move|system|popen|spawn|exec|subprocess|FileUtils"#,
-                r#"|rmSync|>|open[^)]*["'][rbt]*[wax+]"#,
+                r#"write|unlink|remove|delete|rmtree|rmdir|rename|replace|chmod|chown|truncate"#,
+                r#"|symlink|link|copy|move|system|popen|spawn|exec|shell_exec|passthru|proc_open"#,
+                r#"|pcntl_exec|file_put_contents|fputs|subprocess|FileUtils|Command"#,
+                r#"|rmSync|\brm\s*\(|>|open[^)]*["'`][rbt]*[wax+]|\bqx(?:\s+\S|[^\w\s])|%x[^\w\s]"#,
             ))
             .expect("valid code_writes regex"),
-            code_literal: Regex::new(r#"(?s)"((?:[^"\\]|\\.)*)"|'([^']*)'"#)
+            code_literal: Regex::new(r#"(?s)"((?:[^"\\]|\\.)*)"|'([^']*)'|`((?:[^`\\]|\\.)*)`"#)
                 .expect("valid code_literal regex"),
-            exec_call: Regex::new(concat!(
-                r"(system|popen|spawn[A-Za-z]*|exec[A-Za-z]*|run|call",
-                r"|check_output|check_call|Popen)[ \t]*\(",
-            ))
-            .expect("valid exec_call regex"),
             sub_redir: Regex::new(r#"<{1,3}[ \t]*"?__orca_substitution__"#)
                 .expect("valid sub_redir regex"),
             coarse_write: Regex::new(r"(?:&>>?|>>|>\||>&|<>|>)[ \t]*([^ \t\n;&|<>()]+)")
                 .expect("valid coarse_write regex"),
-            sqlite_dot: Regex::new(r"^\s*\.(shell|system)\s+(.+)$")
-                .expect("valid sqlite_dot regex"),
-            sed_exec_line: Regex::new(r"^\s*(?:[0-9]+|\$|/(?:[^/\\]|\\.)*/|,)*\s*e\s+(\S.*)$")
-                .expect("valid sed_exec_line regex"),
-            parallel_ph: Regex::new(r"\{[0-9./#%]*\}").expect("valid parallel_ph regex"),
-            fd_short_exec: Regex::new(r"^-[HIusigFalLp0q]*[xX]$")
-                .expect("valid fd_short_exec regex"),
-            entr_flags: Regex::new(r"^-[acdnprsz]+$").expect("valid entr_flags regex"),
-            shell_short_flag: Regex::new(r"^[-+][A-Za-z]+$").expect("valid shell_short_flag regex"),
-            short_c_cluster: Regex::new(r"^-[A-Za-z]*c$").expect("valid short_c_cluster regex"),
-            short_x_cluster: Regex::new(r"^-[A-Za-z]*x[A-Za-z]*$")
-                .expect("valid short_x_cluster regex"),
             short_alpha_flag: Regex::new(r"^-[A-Za-z]+$").expect("valid short_alpha_flag regex"),
         }
     })
@@ -360,6 +282,9 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
     if let Some(ref brace_msg) = parsed.brace_refusal {
         report.hard_denies.push(brace_msg.clone());
     }
+    if let Some(why) = function_proxy_refusal(parsed) {
+        report.hard_denies.push(why);
+    }
     for view in &parsed.all_views {
         if let Some(why) = alias_refusal(&view.words, cfg) {
             report.hard_denies.push(why);
@@ -370,8 +295,37 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
             report.hard_denies.push(why);
         }
     }
+    let mut exported_assigns: Vec<String> = Vec::new();
+    let mut shell_vars: HashMap<String, String> = HashMap::new();
     for view in &parsed.all_views {
-        if let Some(why) = git_alias_laundering(&view.assigns, &view.words) {
+        if view.words.is_empty() {
+            for a in &view.assigns {
+                if let Some((k, v)) = a.split_once('=') {
+                    let k_clean = k.strip_suffix('+').unwrap_or(k);
+                    shell_vars.insert(k_clean.to_string(), v.to_string());
+                }
+            }
+        } else if view
+            .words
+            .first()
+            .is_some_and(|w| matches!(cmd_base(w), "declare" | "typeset" | "local" | "readonly"))
+        {
+            for w in &view.words[1..] {
+                if !w.starts_with('-') {
+                    if let Some((k, v)) = w.split_once('=') {
+                        let k_clean = k.strip_suffix('+').unwrap_or(k);
+                        shell_vars.insert(k_clean.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+        collect_exported_git_assigns(&view.words, &shell_vars, &mut exported_assigns);
+        let effective_assigns: Vec<String> = exported_assigns
+            .iter()
+            .chain(view.assigns.iter())
+            .cloned()
+            .collect();
+        if let Some(why) = git_alias_laundering(&effective_assigns, &view.words) {
             report.hard_denies.push(why);
         }
     }
@@ -523,125 +477,15 @@ fn alias_refusal(ws: &[String], cfg: &HookConfig) -> Option<String> {
     None
 }
 
-fn is_awk(head: &str) -> bool {
-    head == "original-awk"
-        || (head.ends_with("awk")
-            && head[..head.len() - 3]
-                .bytes()
-                .all(|b| b.is_ascii_lowercase()))
-}
-
-fn awk_sources(rest: &[String]) -> (Vec<String>, bool) {
-    let mut progs = Vec::new();
-    let mut saw_file = false;
-    let mut seen_src = false;
-    let mut i = 0usize;
-    let takes = [
-        "-v",
-        "--assign",
-        "-F",
-        "--field-separator",
-        "-i",
-        "--include",
-        "-l",
-        "--load",
-    ];
-    while i < rest.len() {
-        let w = rest[i].as_str();
-        if w == "--" {
-            if i + 1 < rest.len() && !seen_src {
-                progs.push(rest[i + 1].clone());
-            }
-            break;
-        }
-        if matches!(w, "-f" | "--file" | "-E" | "--exec") {
-            saw_file = true;
-            seen_src = true;
-            i += 2;
-            continue;
-        }
-        if w.starts_with("--file=") || w.starts_with("--exec=") {
-            saw_file = true;
-            seen_src = true;
-            i += 1;
-            continue;
-        }
-        if matches!(w, "-e" | "--source") && i + 1 < rest.len() {
-            progs.push(rest[i + 1].clone());
-            seen_src = true;
-            i += 2;
-            continue;
-        }
-        if let Some(val) = w.strip_prefix("--source=") {
-            progs.push(val.to_string());
-            seen_src = true;
-            i += 1;
-            continue;
-        }
-        if let Some(val) = w.strip_prefix("-e") {
-            if !val.is_empty() && !w.starts_with("--") {
-                progs.push(val.to_string());
-                seen_src = true;
-                i += 1;
-                continue;
-            }
-        }
-        if takes.contains(&w) {
-            i += 2;
-            continue;
-        }
-        if w.starts_with("--assign=")
-            || w.starts_with("--field-separator=")
-            || w.starts_with("--include=")
-            || w.starts_with("--load=")
-        {
-            i += 1;
-            continue;
-        }
-        if w.starts_with('-') && w.len() > 1 {
-            if !w.starts_with("--") {
-                for (byte_idx, flag) in w[1..].char_indices() {
-                    if matches!(flag, 'd' | 'D' | 'L' | 'o' | 'p') {
-                        break;
-                    }
-                    if matches!(flag, 'f' | 'E' | 'e' | 'F' | 'v' | 'W' | 'i' | 'l') {
-                        let after = 1 + byte_idx + flag.len_utf8();
-                        let mut operand = w[after..].to_string();
-                        if operand.is_empty() && i + 1 < rest.len() {
-                            i += 1;
-                            operand = rest[i].clone();
-                        }
-                        if matches!(flag, 'f' | 'E') {
-                            saw_file = true;
-                            seen_src = true;
-                        } else if flag == 'e' {
-                            progs.push(operand);
-                            seen_src = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if !seen_src {
-            progs.push(w.to_string());
-        }
-        break;
-    }
-    (progs, saw_file)
-}
-
 fn awk_program_file(ws: &[String]) -> Option<String> {
     if ws.is_empty() {
         return None;
     }
     let (head, rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
-    if !is_awk(&head) {
+    if !shlex_util::is_awk(&head) {
         return None;
     }
-    if awk_sources(&rest).1 {
+    if shell_parse::awk_sources(&rest).1 {
         return Some(
             "awk is given a program FILE (-f/-E) this hook cannot read, so the program it runs is unknown and may launch a refused command. Inline the program with -e, or run it where the sandbox is the boundary."
                 .to_string(),
@@ -685,6 +529,353 @@ fn git_config_key_reason(
     None
 }
 
+fn is_func_name(s: &str) -> bool {
+    shlex_util::is_bash_func_name(s)
+}
+
+fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
+    let mut start = 0usize;
+    while start < args.len()
+        && matches!(
+            args[start].as_str(),
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "("
+        )
+    {
+        start += 1;
+    }
+    let slice = args.get(start..)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let first = slice[0].as_str();
+    if first == "function" && slice.len() > 1 {
+        let raw_name = slice[1].as_str();
+        let name = if let Some((prefix, _)) = raw_name.split_once("()(") {
+            prefix
+        } else {
+            raw_name
+                .trim_end_matches('{')
+                .trim_end_matches("()")
+                .trim_end_matches('(')
+        };
+        if !name.is_empty() && is_func_name(name) {
+            let consumed = if slice
+                .get(2)
+                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()(") || w.starts_with("()("))
+            {
+                start + 3
+            } else if slice.get(2).map(String::as_str) == Some("(")
+                && slice
+                    .get(3)
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
+            {
+                start + 4
+            } else if slice[1].ends_with('(')
+                && slice
+                    .get(2)
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
+            {
+                start + 3
+            } else {
+                start + 2
+            };
+            return Some((name.to_string(), consumed));
+        }
+        return None;
+    }
+    if let Some((prefix, _)) = first.split_once("()(") {
+        if is_func_name(prefix) {
+            return Some((prefix.to_string(), start + 1));
+        }
+    }
+    if let Some(prefix) = first.strip_suffix("(){") {
+        if is_func_name(prefix) {
+            return Some((prefix.to_string(), start + 1));
+        }
+    }
+    if let Some(prefix) = first.strip_suffix("()") {
+        if is_func_name(prefix) {
+            return Some((prefix.to_string(), start + 1));
+        }
+    }
+    if let Some(prefix) = first.strip_suffix('(') {
+        if slice
+            .get(1)
+            .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
+            && is_func_name(prefix)
+        {
+            return Some((prefix.to_string(), start + 2));
+        }
+    }
+    if slice.len() > 1
+        && (matches!(slice[1].as_str(), "()" | "(){" | "()(") || slice[1].starts_with("()("))
+        && is_func_name(first)
+    {
+        return Some((first.to_string(), start + 2));
+    }
+    if slice.len() > 2
+        && slice[1] == "("
+        && (matches!(slice[2].as_str(), ")" | "){" | ")(") || slice[2].starts_with(")("))
+        && is_func_name(first)
+    {
+        return Some((first.to_string(), start + 3));
+    }
+    None
+}
+
+fn has_dynamic_func_body_text(seg: &str) -> bool {
+    let chars: Vec<char> = seg.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' && !in_sq {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_dq {
+            in_sq = !in_sq;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_sq {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if !in_sq && ch == '$' && i + 1 < n {
+            let nxt = chars[i + 1];
+            if matches!(nxt, '@' | '*' | '1'..='9') {
+                return true;
+            }
+            if nxt == '{' && i + 2 < n {
+                let mut k = i + 2;
+                if matches!(chars[k], '#' | '!') {
+                    k += 1;
+                }
+                if k < n && matches!(chars[k], '@' | '*' | '1'..='9') {
+                    return true;
+                }
+                let rest: String = chars[k..n.min(k + 10)].iter().collect();
+                if rest.starts_with("BASH_ARGV") {
+                    return true;
+                }
+            }
+            let rest: String = chars[i + 1..n.min(i + 10)].iter().collect();
+            if rest.starts_with("BASH_ARGV") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn count_unquoted_delims(seg: &str, open: char, close: char) -> (usize, usize) {
+    let chars: Vec<char> = seg.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' && !in_sq {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if ch == '"' && !in_sq {
+            in_dq = !in_dq;
+        } else if !in_sq && !in_dq {
+            if ch == '$' && chars.get(i + 1) == Some(&'{') {
+                let mut pdepth = 1usize;
+                i += 2;
+                while i < n && pdepth > 0 {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '{' {
+                        pdepth += 1;
+                    } else if chars[i] == '}' {
+                        pdepth -= 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if ch == open {
+                opens += 1;
+            } else if ch == close {
+                closes += 1;
+            }
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
+fn function_proxy_refusal(parsed: &ParsedPayload) -> Option<String> {
+    let mut defined_funcs: BTreeSet<String> = BTreeSet::new();
+
+    for part in &parsed.parts {
+        let mut active_func: Option<(String, char, char, usize)> = None;
+        for (_join, seg) in shlex_util::split_segments(part) {
+            let (args, _writes) = shlex_util::tokenize_seg(&seg);
+            let (_, ws) = shlex_util::command_words_with_assigns(&args);
+
+            let mut in_body = false;
+            if let Some((fname, _consumed)) = extract_func_def_header(&args) {
+                defined_funcs.insert(fname.clone());
+                in_body = true;
+                let (b_open, b_close) = count_unquoted_delims(&seg, '{', '}');
+                if b_open > b_close {
+                    active_func = Some((fname.clone(), '{', '}', b_open - b_close));
+                } else if b_open == 0 {
+                    let (p_open, p_close) = count_unquoted_delims(&seg, '(', ')');
+                    // Subtract the `()` pair in `f()` if present.
+                    let net_open = p_open.saturating_sub(1);
+                    let net_close = p_close.saturating_sub(1);
+                    if net_open > net_close {
+                        active_func = Some((fname.clone(), '(', ')', net_open - net_close));
+                    }
+                }
+            } else if let Some((ref fname, open_ch, close_ch, ref mut depth)) = active_func {
+                let _ = fname;
+                in_body = true;
+                let (opens, closes) = count_unquoted_delims(&seg, open_ch, close_ch);
+                *depth = (*depth + opens).saturating_sub(closes);
+                if *depth == 0 {
+                    active_func = None;
+                }
+            }
+
+            if in_body {
+                if has_dynamic_func_body_text(&seg)
+                    || ws.first().is_some_and(|w| cmd_base(w) == "eval")
+                {
+                    return Some(
+                        "a shell function definition using positional parameters ($@/$*/$1) or eval proxies dynamic commands past static inspection; run the commands directly."
+                            .to_string(),
+                    );
+                }
+            } else if let Some(head) = ws.first() {
+                if defined_funcs.contains(head) && ws.len() > 1 {
+                    return Some(format!(
+                        "shell function '{head}' defined and invoked with arguments proxies dynamic commands past static inspection; run the commands directly."
+                    ));
+                }
+            }
+        }
+    }
+
+    if !defined_funcs.is_empty() {
+        for view in &parsed.all_views {
+            if let Some(head) = view.words.first() {
+                if defined_funcs.contains(head) && view.words.len() > 1 {
+                    return Some(format!(
+                        "shell function '{head}' defined and invoked with arguments proxies dynamic commands past static inspection; run the commands directly."
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn collect_exported_git_assigns(
+    ws: &[String],
+    shell_vars: &HashMap<String, String>,
+    exported: &mut Vec<String>,
+) {
+    let Some(first) = ws.first() else {
+        return;
+    };
+    let head = cmd_base(first);
+    let is_export = if head == "export" {
+        true
+    } else if matches!(head, "declare" | "typeset") {
+        ws[1..]
+            .iter()
+            .any(|w| w.starts_with('-') && !w.starts_with("--") && w[1..].contains('x'))
+    } else {
+        false
+    };
+    if !is_export {
+        return;
+    }
+    let mut end_opts = false;
+    for w in &ws[1..] {
+        if !end_opts && w == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && w.starts_with('-') {
+            continue;
+        }
+        if w.contains('=') {
+            exported.push(w.clone());
+        } else if let Some(val) = shell_vars.get(w) {
+            exported.push(format!("{w}={val}"));
+        } else if w.starts_with("GIT_") {
+            exported.push(format!("{w}="));
+        }
+    }
+}
+
+fn is_safe_git_pager_or_editor(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '$'
+                | '`'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '\n'
+                | '\r'
+                | '\''
+                | '"'
+                | '\\'
+        )
+    }) {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return true;
+    };
+    match cmd {
+        "cat" | "true" | ":" => parts.next().is_none(),
+        "less" | "more" => parts.all(|flag| {
+            flag.starts_with('-')
+                && flag.len() > 1
+                && flag[1..].chars().all(|ch| {
+                    matches!(
+                        ch,
+                        'F' | 'R' | 'X' | 'S' | 'i' | 'n' | 'c' | 'q' | 'M' | 'm' | 's' | 'E'
+                    )
+                })
+        }),
+        _ => false,
+    }
+}
+
 fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
     if ws.is_empty() || cmd_base(&ws[0]) != "git" {
         return None;
@@ -696,6 +887,39 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
             Some((n, v)) => (n, v),
             None => (a.as_str(), ""),
         };
+        if matches!(
+            name,
+            "GIT_SSH_COMMAND"
+                | "GIT_SSH"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_EXEC_PATH"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "GIT_PROXY_COMMAND"
+        ) {
+            return Some(format!(
+                "a command-executing git environment override ({name}) runs an arbitrary command outside the hook judgment boundary; do not override git execution hooks inline."
+            ));
+        }
+        if matches!(
+            name,
+            "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER" | "EDITOR" | "VISUAL" | "PAGER"
+        ) && !is_safe_git_pager_or_editor(value)
+        {
+            return Some(format!(
+                "a command-executing git environment override ({name}) runs an arbitrary command outside the hook judgment boundary; do not override git execution hooks inline."
+            ));
+        }
+        if matches!(
+            name,
+            "GIT_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM"
+        ) && !value.is_empty()
+            && value != "/dev/null"
+        {
+            return Some(format!(
+                "overriding git config file via {name} can load aliases or execution hooks outside the hook judgment boundary; do not redirect git config inline."
+            ));
+        }
         if re.git_config_key_env.is_match(name) {
             entries.push((value.to_string(), None, false));
         } else if name == "GIT_CONFIG_PARAMETERS" {
@@ -819,12 +1043,49 @@ fn guarded(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) -> boo
     guarded_exact(p, deleting, base, cfg)
 }
 
+fn is_cache_dir_var_ref(p: &str) -> bool {
+    if let Some(rest) = p.strip_prefix("${OPEN_FLEET_CACHE_DIR}") {
+        return rest.is_empty() || rest.starts_with('/');
+    }
+    if let Some(rest) = p.strip_prefix("$OPEN_FLEET_CACHE_DIR") {
+        return rest.is_empty() || rest.starts_with('/');
+    }
+    false
+}
+
+fn protected_external_roots(cfg: &HookConfig) -> Vec<String> {
+    let mut roots = Vec::new();
+    if !cfg.home.is_empty() {
+        let home_of = posix_normpath(&posix_join(&cfg.home, ".open-fleet"));
+        let home_of_real = posix_realpath(&home_of, &cfg.cwd);
+        roots.push(home_of);
+        if !roots.contains(&home_of_real) {
+            roots.push(home_of_real);
+        }
+    }
+    if let Some(ref cdir) = cfg.cache_dir {
+        let expanded = shlex_util::home_path(cdir, &cfg.home);
+        let norm = posix_normpath(&expanded);
+        let real = posix_realpath(&norm, &cfg.cwd);
+        if !norm.is_empty() && norm != "/" && !roots.contains(&norm) {
+            roots.push(norm);
+        }
+        if !real.is_empty() && real != "/" && !roots.contains(&real) {
+            roots.push(real);
+        }
+    }
+    roots
+}
+
 fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) -> bool {
     if p.is_empty() {
         return false;
     }
+    if is_cache_dir_var_ref(p) {
+        return true;
+    }
     let re = regexes();
-    let expanded = expand_tilde(p, &cfg.home);
+    let expanded = shlex_util::home_path(p, &cfg.home);
     let norm = posix_normpath(&expanded);
     let absn = if norm.starts_with('/') {
         norm.clone()
@@ -837,8 +1098,32 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
     let real = posix_realpath(&absn, &cfg.cwd);
     let groot = cfg.groot.to_string_lossy();
     let groot_prefix = format!("{}/", groot.trim_end_matches('/'));
+    let ext_roots = protected_external_roots(cfg);
 
     for cand in [absn.as_str(), real.as_str()] {
+        for root in &ext_roots {
+            let root_prefix = format!("{}/", root.trim_end_matches('/'));
+            if cand == root.as_str() || cand.starts_with(&root_prefix) {
+                return true;
+            }
+            let cand_prefix = format!("{}/", cand.trim_end_matches('/'));
+            if deleting && root.starts_with(&cand_prefix) && Path::new(root).exists() {
+                return true;
+            }
+            if cand.contains(['*', '?', '[']) {
+                let c_segs: Vec<&str> = cand.split('/').filter(|x| !x.is_empty()).collect();
+                let r_segs: Vec<&str> = root.split('/').filter(|x| !x.is_empty()).collect();
+                if !r_segs.is_empty() && !c_segs.is_empty() {
+                    if c_segs.len() <= r_segs.len() {
+                        if glob_segments(&c_segs, &r_segs, deleting) {
+                            return true;
+                        }
+                    } else if glob_segments(&c_segs[..r_segs.len()], &r_segs, false) {
+                        return true;
+                    }
+                }
+            }
+        }
         if cand == groot.as_ref() || cand.starts_with(&groot_prefix) {
             let rel = if cand == groot.as_ref() {
                 ""
@@ -859,6 +1144,17 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
             }
         } else if re.guard_any.is_match(cand) || (deleting && re.orca_dir.is_match(cand)) {
             return true;
+        } else if cand.contains(['*', '?', '[']) {
+            let c_segs: Vec<&str> = cand.split('/').filter(|x| !x.is_empty()).collect();
+            for sample in GUARD_SAMPLES {
+                let s_segs: Vec<&str> = sample.split('/').collect();
+                if c_segs.len() >= s_segs.len() {
+                    let tail = &c_segs[c_segs.len() - s_segs.len()..];
+                    if glob_segments(tail, &s_segs, false) {
+                        return true;
+                    }
+                }
+            }
         }
     }
     if !norm.starts_with('/') && re.guard_rel.is_match(&norm) {
@@ -1248,6 +1544,9 @@ fn find_spots(root: &str, cfg: &HookConfig) -> Vec<(String, String)> {
     for me in &cfg.gself {
         all_guards.push(me.to_string_lossy().into_owned());
     }
+    for ext in protected_external_roots(cfg) {
+        all_guards.push(ext);
+    }
     for g in all_guards {
         let gabs = posix_normpath(&posix_join(&groot_str, &g));
         if gabs == rabs || gabs.starts_with(&rabs_prefix) {
@@ -1490,35 +1789,77 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
         }
         "mv" | "cp" | "ln" | "install" => {
             let mut tdir: Option<String> = None;
-            for (i, w) in rest.iter().enumerate() {
-                let ws_item = w.as_str();
-                if matches!(ws_item, "-t" | "--target-directory") && i + 1 < rest.len() {
-                    tdir = Some(rest[i + 1].clone());
-                } else if let Some(val) = ws_item.strip_prefix("--target-directory=") {
-                    tdir = Some(val.to_string());
-                } else if re.short_end_t.is_match(ws_item) && i + 1 < rest.len() {
-                    tdir = Some(rest[i + 1].clone());
-                } else if re.short_glued_t.is_match(ws_item) {
-                    if let Some(pos) = ws_item.find('t') {
-                        tdir = Some(ws_item[pos + 1..].to_string());
-                    }
+            let mut ops: Vec<String> = Vec::new();
+            let mut whole_flag = false;
+            let mut end_opts = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let ws_item = rest[i].as_str();
+                if !end_opts && ws_item == "--" {
+                    end_opts = true;
+                    i += 1;
+                    continue;
                 }
+                if !end_opts && ws_item.starts_with("--") {
+                    let after = &ws_item[2..];
+                    let (name, eq_val) = match after.split_once('=') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (after, None),
+                    };
+                    if !name.is_empty() && "target-directory".starts_with(name) {
+                        if let Some(val) = eq_val {
+                            tdir = Some(val.to_string());
+                        } else if i + 1 < rest.len() {
+                            i += 1;
+                            tdir = Some(rest[i].clone());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if long_is(ws_item, &["no-target-directory"]) {
+                        whole_flag = true;
+                        i += 1;
+                        continue;
+                    }
+                    if eq_val.is_none()
+                        && matches!(name, "suffix" | "mode" | "owner" | "group")
+                        && i + 1 < rest.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !end_opts && ws_item.starts_with('-') && ws_item != "-" {
+                    if ws_item == "-t" || re.short_end_t.is_match(ws_item) {
+                        if i + 1 < rest.len() {
+                            i += 1;
+                            tdir = Some(rest[i].clone());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if re.short_glued_t.is_match(ws_item) {
+                        if let Some(pos) = ws_item.find('t') {
+                            tdir = Some(ws_item[pos + 1..].to_string());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if re.short_big_t.is_match(ws_item) {
+                        whole_flag = true;
+                    }
+                    if matches!(ws_item, "-S" | "-m" | "-o" | "-g") && i + 1 < rest.len() {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                ops.push(rest[i].clone());
+                i += 1;
             }
-            let ops = operands(
-                &rest,
-                &[
-                    "-t",
-                    "--target-directory",
-                    "-S",
-                    "--suffix",
-                    "-m",
-                    "--mode",
-                    "-o",
-                    "--owner",
-                    "-g",
-                    "--group",
-                ],
-            );
             let (dests, srcs): (Vec<String>, Vec<String>) = if let Some(td) = tdir {
                 (vec![td], ops)
             } else if let Some((last, init)) = ops.split_last() {
@@ -1526,10 +1867,7 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
             } else {
                 (Vec::new(), Vec::new())
             };
-            let whole = rest
-                .iter()
-                .any(|w| w == "--no-target-directory" || re.short_big_t.is_match(w))
-                || srcs.iter().any(|s| s.ends_with("/."));
+            let whole = whole_flag || srcs.iter().any(|s| s.ends_with("/."));
             for d in &dests {
                 out.push((d.clone(), whole));
             }
@@ -1550,12 +1888,28 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
             }
         }
         "sed" | "perl" => {
-            let in_place = rest.iter().any(|w| {
-                w == "--in-place" || w.starts_with("--in-place=") || re.short_in_place.is_match(w)
-            });
+            if head == "sed" {
+                for w_tgt in shlex_util::sed_write_targets(&rest) {
+                    out.push((w_tgt, false));
+                }
+            }
+            let mut in_place = false;
+            for w in &rest {
+                if w == "--" {
+                    break;
+                }
+                if (head == "sed" && shlex_util::is_sed_in_place_long(w))
+                    || w == "--in-place"
+                    || w.starts_with("--in-place=")
+                    || re.short_in_place.is_match(w)
+                {
+                    in_place = true;
+                    break;
+                }
+            }
             if in_place {
                 let skip_opts: &[&str] = if head == "sed" {
-                    &["-e", "-f", "--expression", "--file", "-l"]
+                    &["-e", "-f", "--expression", "--file", "-l", "--line-length"]
                 } else {
                     &["-e", "-E", "-M", "-I"]
                 };
@@ -1640,7 +1994,12 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
         }
     }
 
-    for code in inline_code(&head, &rest) {
+    if shlex_util::is_awk(&head) {
+        for target in shell_parse::awk_write_targets(&rest) {
+            out.push((target, false));
+        }
+    }
+    for code in shell_parse::inline_code(&head, &rest) {
         out.extend(code_guard_targets(&code, depth, cfg));
     }
     out
@@ -1652,18 +2011,28 @@ fn code_guard_targets(code: &str, depth: usize, cfg: &HookConfig) -> Vec<(String
     if !re.code_writes.is_match(code) {
         return out;
     }
-    for cap in re.code_literal.captures_iter(code) {
-        let lit = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        out.push((lit.to_string(), false));
+    let mut literals: Vec<String> = re
+        .code_literal
+        .captures_iter(code)
+        .map(|cap| {
+            cap.get(1)
+                .or_else(|| cap.get(2))
+                .or_else(|| cap.get(3))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    literals.extend(shell_parse::extract_delimited_literals(code, false));
+    for lit in literals {
+        out.push((lit.clone(), false));
         if depth < 3 && lit.trim().contains(' ') {
-            let segs = shlex_util::split_segments(lit);
+            let segs = shlex_util::split_segments(&lit);
             let mut any_parsed = false;
             for (_j, seg2) in segs {
-                let (a2, _w2) = shlex_util::tokenize_seg(&seg2);
+                let (a2, w2) = shlex_util::tokenize_seg(&seg2);
+                for w in w2 {
+                    out.push((w, false));
+                }
                 if !a2.is_empty() {
                     any_parsed = true;
                     out.extend(guard_targets(&a2, depth + 1, cfg));
@@ -1966,6 +2335,9 @@ fn guard_dirs_resolved(cfg: &HookConfig) -> BTreeSet<String> {
         let real = posix_realpath(&me.to_string_lossy(), &cfg.cwd);
         out.insert(trim_slash_or_root(posix_dirname(&real)));
     }
+    for ext in protected_external_roots(cfg) {
+        out.insert(trim_slash_or_root(&ext));
+    }
     out
 }
 
@@ -2097,14 +2469,37 @@ fn code_words(ws: &[String]) -> Option<Vec<String>> {
     if matches!(head, "eval" | "source" | ".") {
         return Some(ws[1..].to_vec());
     }
+    let (phead, prest) = shlex_util::peel_busybox(head, &ws[1..]);
+    let extra_files = shell_parse::interp_extra_script_files(&phead, &prest);
     if let Some(body) = inner_body_for_guard(ws) {
-        return Some(vec![body]);
+        let mut out = vec![body];
+        out.extend(extra_files);
+        return Some(out);
     }
-    let codes = inline_code(head, &ws[1..]);
+    let mut codes = shell_parse::inline_code(head, &ws[1..]);
     if !codes.is_empty() {
+        codes.extend(extra_files);
         return Some(codes);
     }
-    let first_op = ws[1..]
+    if shlex_util::SHELLS.contains(&phead.as_str()) {
+        let mut sh_ws = Vec::with_capacity(1 + prest.len());
+        sh_ws.push(phead);
+        sh_ws.extend(prest);
+        let inv = shlex_util::parse_shell_invocation(&sh_ws);
+        let mut out: Vec<String> = sh_ws.get(inv.operand_idx).cloned().into_iter().collect();
+        out.extend(inv.rcfiles);
+        return Some(out);
+    }
+    let key = canon_interp(&phead);
+    if let Some(op) = shell_parse::interp_first_operand(key, &prest) {
+        let mut out = vec![op.to_string()];
+        out.extend(extra_files);
+        return Some(out);
+    }
+    if !extra_files.is_empty() {
+        return Some(extra_files);
+    }
+    let first_op = prest
         .iter()
         .find(|w| !w.starts_with('-'))
         .cloned()
@@ -2144,11 +2539,28 @@ fn fetch_runs(parsed: &ParsedPayload) -> bool {
     }
     let re = regexes();
     let mut fetched: BTreeSet<String> = BTreeSet::new();
+    let mut env_rc_paths: Vec<String> = Vec::new();
     for v in &parsed.all_views {
+        for a in &v.assigns {
+            if let Some((k, val)) = a.split_once('=') {
+                if matches!(k, "BASH_ENV" | "ENV") && !val.is_empty() {
+                    env_rc_paths.push(val.to_string());
+                }
+            }
+        }
         if v.words.is_empty() {
             continue;
         }
         let head = cmd_base(&v.words[0]);
+        if matches!(head, "export" | "declare" | "typeset") {
+            for w in &v.words[1..] {
+                if let Some((k, val)) = w.split_once('=') {
+                    if matches!(k, "BASH_ENV" | "ENV") && !val.is_empty() {
+                        env_rc_paths.push(val.to_string());
+                    }
+                }
+            }
+        }
         if matches!(head, "curl" | "wget") {
             for p in fetch_outputs(head, &v.words[1..]) {
                 fetched.insert(posix_basename(&p).to_string());
@@ -2158,7 +2570,23 @@ fn fetch_runs(parsed: &ParsedPayload) -> bool {
             }
             continue;
         }
-        let code = code_words(&v.words);
+        let mut code = code_words(&v.words);
+        let mut stage_env_rc: Vec<String> = Vec::new();
+        for a in &v.assigns {
+            if let Some((k, val)) = a.split_once('=') {
+                if matches!(k, "BASH_ENV" | "ENV") && !val.is_empty() {
+                    stage_env_rc.push(val.to_string());
+                }
+            }
+        }
+        if shlex_util::SHELLS.contains(&head) {
+            stage_env_rc.extend(env_rc_paths.iter().cloned());
+        }
+        if !stage_env_rc.is_empty() {
+            if let Some(ref mut c) = code {
+                c.extend(stage_env_rc);
+            }
+        }
         if fetch_sub
             && code.is_some()
             && (code
@@ -2202,779 +2630,8 @@ fn canon_interp(head: &str) -> &str {
     head
 }
 
-fn inline_flags(key: &str) -> Option<&'static str> {
-    match key {
-        "python" => Some("c"),
-        "perl" | "julia" => Some("eE"),
-        "ruby" | "bun" | "lua" | "luajit" | "Rscript" | "R" => Some("e"),
-        "node" | "nodejs" => Some("ep"),
-        "php" => Some("r"),
-        _ => None,
-    }
-}
-
-fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
-    let (head, rest) = shlex_util::peel_busybox(head, rest);
-    if is_awk(&head) {
-        return awk_sources(&rest).0;
-    }
-    if head == "deno" {
-        let ops: Vec<&String> = rest.iter().filter(|w| !w.starts_with('-')).collect();
-        if ops.first().map(|s| s.as_str()) == Some("eval") && ops.len() > 1 {
-            return vec![ops[1].clone()];
-        }
-        return Vec::new();
-    }
-    let key = canon_interp(&head);
-    let Some(letters) = inline_flags(key) else {
-        return Vec::new();
-    };
-    let mut codes = Vec::new();
-    let mut i = 0usize;
-    while i < rest.len() {
-        let w = rest[i].as_str();
-        if matches!(w, "--eval" | "--print") && i + 1 < rest.len() {
-            codes.push(rest[i + 1].clone());
-            i += 1;
-        } else if !w.starts_with("--") && w.starts_with('-') && w.len() > 1 {
-            if let Some((after_flag, matched)) = match_short_inline_flag(&w[1..], letters) {
-                if matched {
-                    let tail = &w[1 + after_flag..];
-                    if !tail.is_empty() {
-                        codes.push(tail.to_string());
-                    } else if i + 1 < rest.len() {
-                        codes.push(rest[i + 1].clone());
-                        i += 1;
-                    }
-                    if key == "python" {
-                        break;
-                    }
-                }
-            }
-        } else if key == "python"
-            && matches!(w, "-W" | "-X" | "--check-hash-based-pycs")
-            && i + 1 < rest.len()
-        {
-            i += 1;
-        } else if key == "python" && !w.starts_with('-') {
-            break;
-        }
-        i += 1;
-    }
-    codes
-}
-
-fn match_short_inline_flag(cluster: &str, letters: &str) -> Option<(usize, bool)> {
-    for (byte_idx, ch) in cluster.char_indices() {
-        if letters.contains(ch) {
-            return Some((byte_idx + ch.len_utf8(), true));
-        }
-        if !ch.is_ascii_alphabetic() {
-            return None;
-        }
-    }
-    None
-}
-
-fn peel_shell(ws: &[String]) -> Vec<String> {
-    if let Some(first) = ws.first() {
-        let (head, rest) = shlex_util::peel_busybox(cmd_base(first), &ws[1..]);
-        if SHELLS.contains(&head.as_str()) && rest.len() < ws.len() - 1 {
-            let mut out = Vec::with_capacity(1 + rest.len());
-            out.push(head);
-            out.extend(rest);
-            return out;
-        }
-    }
-    ws.to_vec()
-}
-
-fn opt_end(rest: &[String], takes: &str, longs: &[&str]) -> usize {
-    let mut i = 0usize;
-    while i < rest.len() {
-        let w = rest[i].as_str();
-        if w == "--" {
-            return i + 1;
-        }
-        if w.starts_with("--") {
-            i += if !w.contains('=') && longs.contains(&w) {
-                2
-            } else {
-                1
-            };
-        } else if w.starts_with('-') && w.len() > 1 {
-            let tail = &w[1..];
-            let takes_next = tail
-                .char_indices()
-                .find(|&(_, f)| takes.contains(f))
-                .is_some_and(|(idx, f)| idx + f.len_utf8() == tail.len());
-            i += if takes_next { 2 } else { 1 };
-        } else {
-            return i;
-        }
-    }
-    i
-}
-
-fn dash_c(rest: &[String], names: &[&str]) -> Option<String> {
-    let re = regexes();
-    for (i, w) in rest.iter().enumerate() {
-        let ws = w.as_str();
-        if (names.contains(&ws) || re.short_c_cluster.is_match(ws)) && i + 1 < rest.len() {
-            return Some(rest[i + 1].clone());
-        }
-        for name in names {
-            if name.starts_with("--") {
-                if let Some(after) = ws.strip_prefix(name) {
-                    if let Some(val) = after.strip_prefix('=') {
-                        return Some(val.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn launcher_bodies(head: &str, rest: &[String]) -> Vec<String> {
-    let re = regexes();
-    match head {
-        "su" | "runuser" => {
-            if let Some(body) = dash_c(rest, &["-c", "--command", "--session-command"]) {
-                return vec![body];
-            }
-            let i = opt_end(
-                rest,
-                "ugGsw",
-                &[
-                    "--user",
-                    "--group",
-                    "--supp-group",
-                    "--shell",
-                    "--whitelist-environment",
-                ],
-            );
-            let named = rest[..i.min(rest.len())]
-                .iter()
-                .any(|w| matches!(w.as_str(), "-u" | "--user") || w.starts_with("--user="));
-            if head == "runuser" && named && i < rest.len() {
-                vec![shlex_join(&rest[i..])]
-            } else {
-                Vec::new()
-            }
-        }
-        "flock" => {
-            if let Some(body) = dash_c(rest, &["-c", "--command"]) {
-                return vec![body];
-            }
-            let i = opt_end(rest, "wE", &["--wait", "--timeout", "--conflict-exit-code"]) + 1;
-            if i < rest.len() {
-                vec![shlex_join(&rest[i..])]
-            } else {
-                Vec::new()
-            }
-        }
-        "script" => {
-            if let Some(body) = dash_c(rest, &["-c", "--command"]) {
-                return vec![body];
-            }
-            let i = opt_end(
-                rest,
-                "tTIOBEm",
-                &[
-                    "--log-timing",
-                    "--log-in",
-                    "--log-out",
-                    "--log-io",
-                    "--echo",
-                    "--output-limit",
-                    "--logging-format",
-                ],
-            );
-            let ops = rest.get(i..).unwrap_or(&[]);
-            if ops.len() > 1 {
-                vec![shlex_join(&ops[1..])]
-            } else {
-                Vec::new()
-            }
-        }
-        "watch" => {
-            let i = opt_end(rest, "nq", &["--interval", "--equexit"]);
-            let vector = rest[..i.min(rest.len())]
-                .iter()
-                .any(|w| w == "--exec" || re.short_x_cluster.is_match(w));
-            let tail = rest.get(i..).unwrap_or(&[]);
-            if tail.is_empty() {
-                Vec::new()
-            } else if vector {
-                vec![shlex_join(tail)]
-            } else {
-                vec![tail.join(" ")]
-            }
-        }
-        "parallel" => {
-            let start = opt_end(rest, "jPSadEInNLlsC", PARALLEL_LONG);
-            let slice = rest.get(start..).unwrap_or(&[]);
-            let mut tpl: &[String] = slice;
-            let mut args: Vec<String> = Vec::new();
-            for (k, w) in slice.iter().enumerate() {
-                if PARALLEL_SEPS.contains(&w.as_str()) {
-                    tpl = &slice[..k];
-                    args = slice[k + 1..]
-                        .iter()
-                        .filter(|a| !PARALLEL_SEPS.contains(&a.as_str()))
-                        .cloned()
-                        .collect();
-                    break;
-                }
-            }
-            if tpl.is_empty() {
-                return args;
-            }
-            let has_ph = tpl.iter().any(|w| re.parallel_ph.is_match(w));
-            let iter_args = if args.is_empty() {
-                vec![String::new()]
-            } else {
-                args
-            };
-            let mut out = Vec::new();
-            for a in iter_args {
-                let mut filled: Vec<String> = tpl
-                    .iter()
-                    .map(|w| re.parallel_ph.replace_all(w, a.as_str()).into_owned())
-                    .collect();
-                if !has_ph && !a.is_empty() {
-                    filled.push(a);
-                }
-                out.push(filled.join(" "));
-            }
-            out
-        }
-        "ssh" => {
-            let takes = "BbcDEeFIiJLlmOoPpQRSWw";
-            let i = opt_end(rest, takes, &[]);
-            if i >= rest.len() {
-                return Vec::new();
-            }
-            let j = i + 1 + opt_end(&rest[i + 1..], takes, &[]);
-            let tail = rest.get(j..).unwrap_or(&[]);
-            if tail.is_empty() {
-                Vec::new()
-            } else {
-                vec![tail.join(" ")]
-            }
-        }
-        "fd" | "fdfind" => {
-            let mut out = Vec::new();
-            let mut i = 0usize;
-            while i < rest.len() {
-                let w = rest[i].as_str();
-                let is_exec = w.starts_with("--exec=")
-                    || w.starts_with("--exec-batch=")
-                    || matches!(w, "--exec" | "--exec-batch")
-                    || re.fd_short_exec.is_match(w);
-                if is_exec {
-                    let mut j = i + 1;
-                    while j < rest.len() && rest[j] != ";" {
-                        j += 1;
-                    }
-                    let mut vec_cmd = Vec::new();
-                    if let Some((_, val)) = w.split_once('=') {
-                        vec_cmd.push(val.to_string());
-                    }
-                    vec_cmd.extend(rest[i + 1..j].iter().cloned());
-                    if !vec_cmd.is_empty() {
-                        out.push(shlex_join(&vec_cmd));
-                    }
-                    i = j;
-                }
-                i += 1;
-            }
-            out
-        }
-        "entr" => {
-            let mut i = 0usize;
-            while i < rest.len() && re.entr_flags.is_match(&rest[i]) {
-                i += 1;
-            }
-            if rest.get(i).map(String::as_str) == Some("--") {
-                i += 1;
-            }
-            let shell = rest[..i.min(rest.len())]
-                .iter()
-                .any(|w| w != "--" && w.contains('s'));
-            let tail = rest.get(i..).unwrap_or(&[]);
-            if tail.is_empty() {
-                Vec::new()
-            } else if shell {
-                vec![tail[0].clone()]
-            } else {
-                vec![shlex_join(tail)]
-            }
-        }
-        "repeat" => {
-            if rest.len() > 1 {
-                vec![shlex_join(&rest[1..])]
-            } else {
-                Vec::new()
-            }
-        }
-        "find" => {
-            let mut out = Vec::new();
-            let mut i = 0usize;
-            while i < rest.len() {
-                if matches!(rest[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                    let mut j = i + 1;
-                    while j < rest.len() && !matches!(rest[j].as_str(), ";" | "+") {
-                        j += 1;
-                    }
-                    if j > i + 1 {
-                        out.push(shlex_join(&rest[i + 1..j]));
-                    }
-                    i = j;
-                }
-                i += 1;
-            }
-            out
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn sed_s_execs(script: &str) -> Vec<String> {
-    let chars: Vec<char> = script.chars().collect();
-    let n = chars.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] == 's'
-            && i + 1 < n
-            && !(chars[i + 1].is_alphanumeric() || matches!(chars[i + 1], ' ' | '\t' | '\n'))
-        {
-            let delim = chars[i + 1];
-            let mut j = i + 2;
-            let mut parts: Vec<String> = Vec::new();
-            let mut cur = String::new();
-            while j < n && parts.len() < 2 {
-                let c = chars[j];
-                if c == '\\' && j + 1 < n {
-                    if chars[j + 1] == delim {
-                        cur.push(chars[j + 1]);
-                    } else {
-                        cur.push(c);
-                        cur.push(chars[j + 1]);
-                    }
-                    j += 2;
-                    continue;
-                }
-                if c == '\n' {
-                    break;
-                }
-                if c == delim {
-                    parts.push(std::mem::take(&mut cur));
-                    j += 1;
-                    continue;
-                }
-                cur.push(c);
-                j += 1;
-            }
-            let mut flags = String::new();
-            while j < n && !matches!(chars[j], ' ' | '\t' | '\n' | ';') {
-                flags.push(chars[j]);
-                j += 1;
-            }
-            if parts.len() == 2 && flags.contains('e') {
-                out.push(parts.swap_remove(1));
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
-
-fn shell_launcher_lines(head: &str, rest: &[String]) -> Vec<String> {
-    let re = regexes();
-    let mut lines = Vec::new();
-    if head == "sqlite3" {
-        let mut texts = Vec::new();
-        let mut i = 0usize;
-        while i < rest.len() {
-            let w = rest[i].as_str();
-            if matches!(w, "-cmd" | "-init") && i + 1 < rest.len() {
-                texts.push(rest[i + 1].as_str());
-                i += 2;
-                continue;
-            }
-            if !w.starts_with('-') {
-                texts.push(w);
-            }
-            i += 1;
-        }
-        for text in texts {
-            for ln in text.split('\n') {
-                if let Some(cap) = re.sqlite_dot.captures(ln) {
-                    if let Some(m) = cap.get(2) {
-                        lines.push(m.as_str().trim().to_string());
-                    }
-                }
-            }
-        }
-    } else if head == "sed" {
-        let mut scripts = Vec::new();
-        let mut i = 0usize;
-        while i < rest.len() {
-            let w = rest[i].as_str();
-            if matches!(w, "-e" | "--expression") && i + 1 < rest.len() {
-                scripts.push(rest[i + 1].clone());
-                i += 2;
-                continue;
-            }
-            if matches!(w, "-f" | "--file" | "-l" | "--line-length") {
-                i += 2;
-                continue;
-            }
-            if let Some(val) = w.strip_prefix("--expression=") {
-                scripts.push(val.to_string());
-            } else if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
-                for (byte_idx, flag) in w[1..].char_indices() {
-                    if matches!(flag, 'e' | 'f' | 'l') {
-                        let after = 1 + byte_idx + flag.len_utf8();
-                        let mut operand = w[after..].to_string();
-                        if operand.is_empty() && i + 1 < rest.len() {
-                            i += 1;
-                            operand = rest[i].clone();
-                        }
-                        if flag == 'e' {
-                            scripts.push(operand);
-                        }
-                        break;
-                    }
-                }
-            } else if !w.starts_with('-') {
-                scripts.push(w.to_string());
-                break;
-            }
-            i += 1;
-        }
-        for script in scripts {
-            for piece in script.split([';', '\n']) {
-                if let Some(cap) = re.sed_exec_line.captures(piece) {
-                    if let Some(m) = cap.get(1) {
-                        lines.push(m.as_str().trim().to_string());
-                    }
-                }
-            }
-            lines.extend(sed_s_execs(&script));
-        }
-    }
-    lines
-}
-
-fn call_args(code: &str, open_paren: usize) -> &str {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut depth = 0i32;
-    let mut i = open_paren;
-    let mut quote: u8 = 0;
-    while i < n {
-        let b = bytes[i];
-        if quote != 0 {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == quote {
-                quote = 0;
-            }
-        } else if b == b'\'' || b == b'"' {
-            quote = b;
-        } else if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 {
-                return &code[open_paren + 1..i];
-            }
-        }
-        i += 1;
-    }
-    &code[open_paren + 1..]
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn code_commands(code: &str) -> Vec<String> {
-    let re = regexes();
-    let bytes = code.as_bytes();
-    let mut out = Vec::new();
-    for m in re.exec_call.find_iter(code) {
-        if m.start() > 0 && is_ident_byte(bytes[m.start() - 1]) {
-            continue;
-        }
-        let argtext = call_args(code, m.end() - 1);
-        let abytes = argtext.as_bytes();
-        let an = abytes.len();
-        let mut i = 0usize;
-        while i < an {
-            let opens_seq = abytes[i] == b'['
-                || (abytes[i] == b'('
-                    && (i == 0
-                        || !(is_ident_byte(abytes[i - 1])
-                            || matches!(abytes[i - 1], b'.' | b']' | b')'))));
-            if opens_seq {
-                let mut j = i + 1;
-                while j < an && !matches!(abytes[j], b'[' | b']' | b'(' | b')') {
-                    j += 1;
-                }
-                if j == an || matches!(abytes[j], b']' | b')') {
-                    let inner = &argtext[i + 1..j];
-                    let items: Vec<String> = re
-                        .code_literal
-                        .captures_iter(inner)
-                        .filter_map(|c| {
-                            let s = c.get(1).or_else(|| c.get(2)).map(|x| x.as_str())?;
-                            if s.is_empty() {
-                                None
-                            } else {
-                                Some(s.to_string())
-                            }
-                        })
-                        .collect();
-                    if items.len() > 1 {
-                        out.push(shlex_join(&items));
-                    }
-                    i = if j < an { j + 1 } else { an };
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        for cap in re.code_literal.captures_iter(argtext) {
-            let s = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .map(|x| x.as_str())
-                .unwrap_or("");
-            out.push(s.to_string());
-        }
-    }
-    // Backtick command literals inside interpreter code.
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            if let Some(rel_end) = code[i + 1..].find('`') {
-                out.push(code[i + 1..i + 1 + rel_end].to_string());
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out.into_iter().filter(|l| !l.trim().is_empty()).collect()
-}
-
-fn awk_pipe_cmds(code: &str) -> Vec<String> {
-    let re = regexes();
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    for cap in re.code_literal.captures_iter(code) {
-        let Some(full) = cap.get(0) else {
-            continue;
-        };
-        let inner = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        if inner.trim().is_empty() {
-            continue;
-        }
-        // Check `"cmd" | ...` or `"cmd" |& ...`
-        let mut after = full.end();
-        while after < n && matches!(bytes[after], b' ' | b'\t') {
-            after += 1;
-        }
-        if after < n && bytes[after] == b'|' && bytes.get(after + 1) != Some(&b'|') {
-            out.push(inner.to_string());
-        }
-        // Check `... | "cmd"` or `... |& "cmd"`
-        let mut before = full.start();
-        while before > 0 && matches!(bytes[before - 1], b' ' | b'\t') {
-            before -= 1;
-        }
-        let is_pipe_before =
-            if before >= 2 && bytes[before - 1] == b'&' && bytes[before - 2] == b'|' {
-                before < 3 || bytes[before - 3] != b'|'
-            } else if before >= 1 && bytes[before - 1] == b'|' {
-                before < 2 || bytes[before - 2] != b'|'
-            } else {
-                false
-            };
-        if is_pipe_before {
-            out.push(inner.to_string());
-        }
-    }
-    out
-}
-
-fn guard_text_fetch_body(ws: &[String]) -> Option<String> {
-    if ws.is_empty() {
-        return None;
-    }
-    let head = cmd_base(&ws[0]);
-    let idx = if head == "guard_text.py" {
-        Some(0usize)
-    } else if canon_interp(head) == "python" {
-        let mut i = 1usize;
-        while i < ws.len() {
-            let w = ws[i].as_str();
-            if w == "--" {
-                i += 1;
-                break;
-            }
-            if matches!(w, "-W" | "-X") {
-                i += 2;
-            } else if ((w.starts_with("-W") || w.starts_with("-X")) && w.len() > 2)
-                || (w.starts_with('-')
-                    && !w.starts_with("--")
-                    && !w[1..].chars().any(|c| matches!(c, 'c' | 'm')))
-            {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if i < ws.len() && cmd_base(&ws[i]) == "guard_text.py" {
-            Some(i)
-        } else {
-            None
-        }
-    } else {
-        None
-    }?;
-    let rest = &ws[idx + 1..];
-    for (k, w) in rest.iter().enumerate() {
-        if w == "--fetch" && k + 1 < rest.len() {
-            return Some(shlex_join(&rest[k + 1..]));
-        }
-        if let Some(val) = w.strip_prefix("--fetch=") {
-            let mut tail = Vec::new();
-            if !val.is_empty() {
-                tail.push(val.to_string());
-            }
-            tail.extend(rest[k + 1..].iter().filter(|t| !t.is_empty()).cloned());
-            if !tail.is_empty() {
-                return Some(shlex_join(&tail));
-            }
-            return None;
-        }
-    }
-    None
-}
-
 fn inner_body_for_guard(ws: &[String]) -> Option<String> {
-    if ws.is_empty() {
-        return None;
-    }
-    let ws = peel_shell(ws);
-    let head = cmd_base(&ws[0]);
-    let re = regexes();
-    let mut bodies: Vec<String> = Vec::new();
-
-    if head == "eval" {
-        let rest = if ws.get(1).map(String::as_str) == Some("--") {
-            &ws[2..]
-        } else {
-            &ws[1..]
-        };
-        bodies.push(rest.join(" "));
-    } else if SHELLS.contains(&head) {
-        let mut has_c = false;
-        let mut i = 1usize;
-        while i < ws.len() {
-            let word = ws[i].as_str();
-            if word == "--" {
-                i += 1;
-                break;
-            }
-            if matches!(word, "-o" | "+o" | "-O" | "+O") {
-                i += 2;
-            } else if re.shell_short_flag.is_match(word) {
-                if word.starts_with('-') && word.contains('c') {
-                    has_c = true;
-                }
-                i += 1;
-            } else if word.starts_with("--") {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if has_c && i < ws.len() {
-            bodies.push(ws[i].clone());
-        }
-    } else if head == "trap" {
-        let rest = if ws.get(1).map(String::as_str) == Some("--") {
-            &ws[2..]
-        } else {
-            &ws[1..]
-        };
-        if let Some(first) = rest.first() {
-            if !matches!(first.as_str(), "-" | "-l" | "-p" | "-P") {
-                bodies.push(first.clone());
-            }
-        }
-    } else if head == "alias" {
-        for w in &ws[1..] {
-            if !w.starts_with('-') {
-                if let Some((_, val)) = w.split_once('=') {
-                    bodies.push(val.to_string());
-                }
-            }
-        }
-    } else if BODY_LAUNCHERS.contains(&head) {
-        bodies.extend(launcher_bodies(head, &ws[1..]));
-    } else if head == "gh" {
-        if let Some((verb, _name, Some(exp), true)) = shlex_util::gh_alias_detail(&ws) {
-            if verb == "set" {
-                bodies.push(exp);
-            }
-        }
-    } else if head == "git" {
-        bodies.extend(shlex_util::git_bodies(&ws[1..]));
-    } else if matches!(head, "sqlite3" | "sed")
-        || shlex_util::peel_busybox(head, &ws[1..]).0 == "sed"
-    {
-        let (ph, pr) = shlex_util::peel_busybox(head, &ws[1..]);
-        bodies.extend(shell_launcher_lines(&ph, &pr));
-    } else {
-        let is_awk_cmd = is_awk(&shlex_util::peel_busybox(head, &ws[1..]).0);
-        for code in inline_code(head, &ws[1..]) {
-            bodies.extend(code_commands(&code));
-            if is_awk_cmd {
-                bodies.extend(awk_pipe_cmds(&code));
-            }
-        }
-    }
-
-    if let Some(gt) = guard_text_fetch_body(&ws) {
-        bodies.push(gt);
-    }
-    if bodies.is_empty() {
-        return None;
-    }
-    Some(
-        bodies
-            .into_iter()
-            .map(|b| b.replace(QNL, "\n"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    shell_parse::inner_body_static(ws)
 }
 
 // -----------------------------------------------------------------------------
@@ -3118,32 +2775,6 @@ fn posix_realpath(path: &str, cwd: &Path) -> String {
     }
 }
 
-fn shlex_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    let safe = s.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
-            )
-    });
-    if safe {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\"'\"'"))
-    }
-}
-
-fn shlex_join(words: &[String]) -> String {
-    words
-        .iter()
-        .map(|w| shlex_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3166,6 +2797,7 @@ mod tests {
             worker_id: "w1".to_string(),
             run_id: "r1".to_string(),
             home: "/home/tester".to_string(),
+            cache_dir: None,
             jcode_tool_name: None,
         }
     }

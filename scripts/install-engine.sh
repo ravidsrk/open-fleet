@@ -10,10 +10,17 @@
 #   OPEN_FLEET_REPO         GitHub owner/repo (default: ravidsrk/open-fleet)
 set -eu
 
-DEFAULT_VERSION="1.0.0"
+DEFAULT_VERSION="1.1.0"
 VERSION="${OPEN_FLEET_VERSION:-$DEFAULT_VERSION}"
 REPO="${OPEN_FLEET_REPO:-ravidsrk/open-fleet}"
-INSTALL_DIR="${OPEN_FLEET_INSTALL_DIR:-${HOME:-/tmp}/.local/bin}"
+if [ -n "${OPEN_FLEET_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="$OPEN_FLEET_INSTALL_DIR"
+elif [ -n "${HOME:-}" ]; then
+    INSTALL_DIR="${HOME}/.local/bin"
+else
+    echo "open-fleet install: HOME is unset and OPEN_FLEET_INSTALL_DIR is not specified; refusing to fall back to /tmp" >&2
+    exit 2
+fi
 
 detect_os() {
     case "$(uname -s)" in
@@ -40,10 +47,21 @@ detect_arch() {
 download() {
     url="$1"
     dest="$2"
+    case "$url" in
+        https://*) ;;
+        *)
+            echo "open-fleet install: refusing non-HTTPS URL '${url}'" >&2
+            exit 2
+            ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 --connect-timeout 15 -o "$dest" "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 -o "$dest" "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
+        if wget --help 2>&1 | grep -q -- '--https-only'; then
+            wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url"
+        else
+            wget -qO "$dest" "$url"
+        fi
     else
         echo "open-fleet install: neither curl nor wget is available" >&2
         exit 2
@@ -70,7 +88,12 @@ ASSET="open-fleet-${OS}-${ARCH}"
 BASE_URL="https://github.com/${REPO}/releases/download/engine-v${VERSION}"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/open-fleet-install.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+STAGE_BIN=""
+cleanup() {
+    rm -rf "$TMP_DIR"
+    [ -n "$STAGE_BIN" ] && rm -f "$STAGE_BIN"
+}
+trap cleanup EXIT INT TERM
 
 BIN_TMP="$TMP_DIR/$ASSET"
 SUM_TMP="$TMP_DIR/$ASSET.sha256"
@@ -89,8 +112,11 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 TARGET="${INSTALL_DIR}/open-fleet"
-chmod 755 "$BIN_TMP"
-mv "$BIN_TMP" "$TARGET"
+STAGE_BIN="$(mktemp "${INSTALL_DIR}/.open-fleet.tmp.XXXXXX")"
+cp "$BIN_TMP" "$STAGE_BIN"
+chmod 755 "$STAGE_BIN"
+mv -f "$STAGE_BIN" "$TARGET"
+STAGE_BIN=""
 
 echo "Installed open-fleet v${VERSION} -> ${TARGET} (sha256 verified: ${ACTUAL})"
 

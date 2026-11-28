@@ -351,7 +351,13 @@ fn composed_playbooks(
 pub fn pins_view(root: &Path) -> (BTreeMap<String, String>, Option<String>) {
     let path = root.join("runtime/pins.json");
     if fs::symlink_metadata(&path).is_err() {
-        return (BTreeMap::new(), None);
+        return (
+            BTreeMap::new(),
+            Some(format!(
+                "{}: absent — cannot verify which upstream packs are pinned",
+                path.display()
+            )),
+        );
     }
     if !path.is_file() {
         return (
@@ -570,4 +576,79 @@ pub fn run_cli(args: &QuarantineArgs) -> i32 {
     }
     println!("quarantine_check: clean");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_fixture(root: &Path, quarantined_json: &str) {
+        fs::create_dir_all(root.join("runtime")).expect("mkdir");
+        fs::create_dir_all(root.join("playbooks")).expect("mkdir");
+        fs::create_dir_all(root.join("skills/ship-it")).expect("mkdir");
+        fs::write(root.join("runtime/quarantine.json"), quarantined_json).expect("write");
+        fs::write(root.join("playbooks/risk-review.md"), "# Risk review\n").expect("write");
+        fs::write(
+            root.join("skills/ship-it/SKILL.md"),
+            "---\nname: ship-it\n---\nComposes `risk-review`.\n",
+        )
+        .expect("write");
+    }
+
+    #[test]
+    fn absent_pins_json_fails_closed_when_pack_quarantine_active() {
+        let tmp = TempDir::new().expect("tmp");
+        let pack_q = r#"{"quarantined":[{"component":"pack:gstack","ref":"*","reason":"compromised","date":"2026-10-14","by":"human:maintainer"}]}"#;
+        make_fixture(tmp.path(), pack_q);
+
+        // No runtime/pins.json -> pack quarantine MUST fail closed!
+        let rc = run_cli(&QuarantineArgs {
+            root: tmp.path().to_path_buf(),
+            catalog: false,
+            mission: Some("ship-it".to_string()),
+        });
+        assert_eq!(
+            rc, 2,
+            "absent pins.json with active pack:* entry must refuse"
+        );
+
+        // Present runtime/pins.json without gstack -> clean!
+        fs::write(
+            tmp.path().join("runtime/pins.json"),
+            r#"{"orca":{"commit":"12345678"}}"#,
+        )
+        .expect("write");
+        let rc_clean = run_cli(&QuarantineArgs {
+            root: tmp.path().to_path_buf(),
+            catalog: false,
+            mission: Some("ship-it".to_string()),
+        });
+        assert_eq!(rc_clean, 0);
+
+        // Present runtime/pins.json pinning gstack -> refused!
+        fs::write(
+            tmp.path().join("runtime/pins.json"),
+            r#"{"gstack":{"commit":"deadbeef"}}"#,
+        )
+        .expect("write");
+        let rc_hit = run_cli(&QuarantineArgs {
+            root: tmp.path().to_path_buf(),
+            catalog: false,
+            mission: Some("ship-it".to_string()),
+        });
+        assert_eq!(rc_hit, 2);
+    }
+
+    #[test]
+    fn absent_pins_json_stays_clean_without_pack_quarantines() {
+        let tmp = TempDir::new().expect("tmp");
+        make_fixture(tmp.path(), r#"{"quarantined":[]}"#);
+        let rc = run_cli(&QuarantineArgs {
+            root: tmp.path().to_path_buf(),
+            catalog: false,
+            mission: Some("ship-it".to_string()),
+        });
+        assert_eq!(rc, 0, "clean fixture without pack entries must still pass");
+    }
 }

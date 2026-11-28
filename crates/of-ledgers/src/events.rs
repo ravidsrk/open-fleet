@@ -32,6 +32,7 @@ pub const LOG_ENV: &str = "ORCA_EVENTS_LOG";
 pub const RECORD_VERSION: i64 = 1;
 pub const REPORT_SCHEMA: &str = "open-fleet.events-report/1";
 pub const MAX_TEXT_BYTES: usize = 512;
+pub const MAX_WAVE: i64 = 100_000;
 pub const UNAVAILABLE: &str = "unavailable";
 
 pub const FIELDS: &[&str] = &[
@@ -925,11 +926,13 @@ fn check_typed(
             256,
             strict,
         )?)),
-        FieldType::Pos => Ok(Value::Number(Number::from(check_int(
-            Some(value),
-            name,
-            1,
-        )?))),
+        FieldType::Pos => {
+            let n = check_int(Some(value), name, 1)?;
+            if n > MAX_WAVE {
+                return Err(format!("{name} must be <= {MAX_WAVE}"));
+            }
+            Ok(Value::Number(Number::from(n)))
+        }
         FieldType::Count => Ok(Value::Number(Number::from(check_int(
             Some(value),
             name,
@@ -1407,6 +1410,11 @@ pub fn append_events(
     })?;
 
     let lines = raw_lines(&text);
+    let mut known: HashMap<String, String> = HashMap::new();
+    let mut previous: Option<String> = None;
+
+    // Verify existing lines and full hash-chain integrity BEFORE writing any bytes,
+    // failing closed rather than chaining new records onto corruption.
     for (idx, &raw) in lines.iter().enumerate() {
         let lineno = idx + 1;
         if raw.is_empty() || raw != raw.trim() {
@@ -1415,33 +1423,47 @@ pub fn append_events(
                 path.display()
             )));
         }
-    }
-
-    if !text.is_empty() && !text.ends_with('\n') {
-        fh.write_all(b"\n").map_err(|err| {
-            EventsError::FailClosed(format!(
-                "event could not be written to {}: {err}",
+        let parsed: Option<Value> = serde_json::from_str(raw).ok();
+        let Some(Value::Object(mut rec)) = parsed else {
+            return Err(EventsError::FailClosed(format!(
+                "{}:{lineno}: unparseable line or missing prev — refusing to append onto a corrupt event record",
                 path.display()
-            ))
-        })?;
-    }
-
-    let mut known: HashMap<String, String> = HashMap::new();
-    for &raw in &lines {
-        if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(raw) {
-            if let Some(Value::String(eid)) = rec.get("event_id") {
-                let mut fields_only = Map::new();
-                for &k in FIELDS {
-                    fields_only.insert(k.to_string(), rec.get(k).cloned().unwrap_or(Value::Null));
-                }
-                if let Ok(ident) = identity(&fields_only) {
-                    known.entry(eid.clone()).or_insert(ident);
-                }
-            }
+            )));
+        };
+        let Some(Value::String(prev)) = rec.remove("prev") else {
+            return Err(EventsError::FailClosed(format!(
+                "{}:{lineno}: unparseable line or missing prev — refusing to append onto a corrupt event record",
+                path.display()
+            )));
+        };
+        let expected = match &previous {
+            None => String::new(),
+            Some(p) => sha256_hex(p),
+        };
+        if prev != expected {
+            return Err(EventsError::FailClosed(format!(
+                "{}:{lineno}: prev does not match the previous raw line — refusing to append onto a corrupt event record",
+                path.display()
+            )));
         }
+        let normalized = normalize(&Value::Object(rec), false).map_err(|err| {
+            EventsError::FailClosed(format!("{}:{lineno}: {err}", path.display()))
+        })?;
+        parse_instant(
+            normalized
+                .get("observed_at")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .map_err(|err| EventsError::FailClosed(format!("{}:{lineno}: {err}", path.display())))?;
+        if let Some(Value::String(eid)) = normalized.get("event_id") {
+            let ident = identity(&normalized).map_err(EventsError::FailClosed)?;
+            known.entry(eid.clone()).or_insert(ident);
+        }
+        previous = Some(raw.to_string());
     }
 
-    let mut previous: Option<String> = lines.last().map(|s| (*s).to_string());
+    let mut need_leading_newline = !text.is_empty() && !text.ends_with('\n');
     let mut out = Vec::with_capacity(events.len());
     for event in events {
         let eid = event
@@ -1454,6 +1476,15 @@ pub fn append_events(
         if seen.as_deref() == Some(ident.as_str()) {
             out.push((eid, "duplicate"));
             continue;
+        }
+        if need_leading_newline {
+            fh.write_all(b"\n").map_err(|err| {
+                EventsError::FailClosed(format!(
+                    "event could not be written to {}: {err}",
+                    path.display()
+                ))
+            })?;
+            need_leading_newline = false;
         }
         let mut record = event.clone();
         let prev_hash = match &previous {
@@ -3089,20 +3120,24 @@ pub fn derive(
         .map(|(t, evs)| json!({"task": t, "events": evs.len()}))
         .collect();
 
-    let mut max_wave = 0i64;
+    let mut wave_keys: BTreeSet<i64> = BTreeSet::new();
     for &k in opens.keys().chain(closes.keys()) {
-        max_wave = max_wave.max(k);
+        if k > 0 {
+            wave_keys.insert(k);
+        }
     }
     if !epochs.is_empty() {
         for scope in taints.keys() {
             if let Scope::Wave(k) = *scope {
-                max_wave = max_wave.max(k);
+                if k > 0 {
+                    wave_keys.insert(k);
+                }
             }
         }
     }
 
-    let mut waves: Vec<Value> = Vec::new();
-    for k in 1..=max_wave {
+    let mut wave_map: BTreeMap<i64, Value> = BTreeMap::new();
+    for k in wave_keys {
         let wave_units: Vec<&UnitDerived<'_>> = units
             .iter()
             .filter(|((_, wk), _)| *wk == k)
@@ -3166,16 +3201,20 @@ pub fn derive(
         let row = row_text(k, opened, &metrics);
         let metrics_obj: Map<String, Value> = metrics.into_iter().collect();
         let unit_views: Vec<Value> = wave_units.iter().map(|u| unit_view(u)).collect();
-        waves.push(json!({
-            "wave": k,
-            "builders": opened.and_then(|o| o.data_i64("builders")),
-            "reviewers": opened.and_then(|o| o.data_i64("reviewers")),
-            "row": row,
-            "metrics": Value::Object(metrics_obj),
-            "outcomes": Value::Object(outcomes),
-            "units": unit_views,
-        }));
+        wave_map.insert(
+            k,
+            json!({
+                "wave": k,
+                "builders": opened.and_then(|o| o.data_i64("builders")),
+                "reviewers": opened.and_then(|o| o.data_i64("reviewers")),
+                "row": row,
+                "metrics": Value::Object(metrics_obj),
+                "outcomes": Value::Object(outcomes),
+                "units": unit_views,
+            }),
+        );
     }
+    let waves: Vec<Value> = wave_map.into_values().collect();
 
     let dispatches: Vec<String> = kept
         .iter()
@@ -3426,23 +3465,59 @@ fn percent_encode_uri_path(path: &str) -> String {
     out
 }
 
-fn ro_connect(db_path: &Path) -> rusqlite::Result<Connection> {
-    let resolved = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
-    let path_str = resolved.to_string_lossy();
-    let wal = PathBuf::from(format!("{path_str}-wal"));
-    let shm = PathBuf::from(format!("{path_str}-shm"));
-    let query = if wal.exists() && shm.exists() {
-        "mode=ro"
-    } else {
-        "mode=ro&immutable=1"
-    };
-    let uri = format!("file:{}?{query}", percent_encode_uri_path(&path_str));
+fn sqlite_file_uri_from_str(raw: &str, query: &str) -> String {
+    // Strip Windows extended-length verbatim prefixes (`\\?\` and `\\?\UNC\`) before
+    // building a SQLite `file:` URI.
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        let slashed = rest.replace('\\', "/");
+        return format!("file://{}?{query}", percent_encode_uri_path(&slashed));
+    }
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &stripped[..2];
+        let rest = stripped[2..].replace('\\', "/");
+        return format!("file:///{drive}{}?{query}", percent_encode_uri_path(&rest));
+    }
+    format!("file:{}?{query}", percent_encode_uri_path(stripped))
+}
+
+fn open_sqlite_uri(uri: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
-        &uri,
+        uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
     Ok(conn)
+}
+
+fn ro_connect(db_path: &Path) -> rusqlite::Result<Connection> {
+    let resolved = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let path_str = resolved.to_string_lossy();
+    let mut wal_os = resolved.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
+
+    let has_nonempty_wal = fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false);
+    if !has_nonempty_wal {
+        // When no uncheckpointed `-wal` sidecar exists, `immutable=1` avoids creating
+        // `-shm`/`-wal` files beside the DB and works on read-only media.
+        let imm_uri = sqlite_file_uri_from_str(&path_str, "mode=ro&immutable=1");
+        return open_sqlite_uri(&imm_uri);
+    }
+
+    // When an uncheckpointed `-wal` sidecar exists, avoid `immutable=1` so pending WAL
+    // transactions are never silently dropped; fail closed if SQLite cannot read it.
+    let ro_uri = sqlite_file_uri_from_str(&path_str, "mode=ro");
+    open_sqlite_uri(&ro_uri).and_then(|conn| {
+        match conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(())) {
+            Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(conn),
+            Err(e) => Err(e),
+        }
+    })
 }
 
 fn sql_opt_string(v: ValueRef<'_>) -> Option<String> {
@@ -5374,5 +5449,271 @@ mod tests {
             redacted["[REDACTED:github-token]"],
             "[REDACTED:url-credential]@example.com/hook"
         );
+    }
+
+    fn temp_events_dir(label: &str) -> PathBuf {
+        let mut p = env::temp_dir();
+        let mut rand_bytes = [0u8; 6];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        p.push(format!(
+            "of-events-test-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(rand_bytes)
+        ));
+        fs::create_dir_all(&p).expect("mkdir test dir");
+        p
+    }
+
+    fn sample_run_start(run: &str, event_id: &str, observed_at: &str) -> Map<String, Value> {
+        let ev = json!({
+            "v": RECORD_VERSION,
+            "event_id": event_id,
+            "kind": "run.start",
+            "run": run,
+            "task": Value::Null,
+            "dispatch": Value::Null,
+            "epoch": 1,
+            "producer": "coord-1",
+            "observed_at": observed_at,
+            "clock": "host-a",
+            "basis": "observed",
+            "source": {"ref": "test", "sha256": Value::Null},
+            "data": {"coordinator": "coord-1"}
+        });
+        normalize(&ev, true).expect("valid sample event")
+    }
+
+    #[test]
+    fn append_events_refuses_to_chain_onto_corrupt_or_tampered_jsonl() {
+        let dir = temp_events_dir("corrupt-append");
+
+        // Case 1: unparseable JSON line
+        let bad_json = dir.join("bad_json.jsonl");
+        let garbage = "{not valid json\n";
+        fs::write(&bad_json, garbage).expect("write garbage");
+        let ev = sample_run_start("run-1", "ev-1", "2026-09-01T10:00:00Z");
+        let err = append_events(&bad_json, std::slice::from_ref(&ev))
+            .expect_err("must fail closed on corrupt JSON line");
+        assert!(matches!(err, EventsError::FailClosed(_)));
+        assert_eq!(
+            fs::read_to_string(&bad_json).expect("read"),
+            garbage,
+            "corrupt file must not be modified"
+        );
+
+        // Case 2: valid first line, tampered second line with broken `prev` hash
+        let broken_chain = dir.join("broken_chain.jsonl");
+        let ev1 = sample_run_start("run-1", "ev-1", "2026-09-01T10:00:00Z");
+        let ev2 = sample_run_start("run-1", "ev-2", "2026-09-01T10:01:00Z");
+        append_events(&broken_chain, &[ev1, ev2]).expect("initial valid chain");
+        let orig = fs::read_to_string(&broken_chain).expect("read chain");
+        // Tamper with line 1 so line 2's `prev` hash no longer matches.
+        let tampered = orig.replacen("coord-1", "coord-9", 1);
+        fs::write(&broken_chain, &tampered).expect("write tampered");
+
+        let ev3 = sample_run_start("run-1", "ev-3", "2026-09-01T10:02:00Z");
+        let err2 = append_events(&broken_chain, &[ev3])
+            .expect_err("must fail closed on broken hash chain");
+        assert!(matches!(err2, EventsError::FailClosed(_)));
+        assert_eq!(
+            fs::read_to_string(&broken_chain).expect("read"),
+            tampered,
+            "tampered file must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_and_negative_wave_are_rejected_and_derive_does_not_oom() {
+        let huge_open = json!({
+            "v": RECORD_VERSION,
+            "event_id": "ev-huge-wave",
+            "kind": "wave.open",
+            "run": "run-oom",
+            "task": Value::Null,
+            "dispatch": Value::Null,
+            "epoch": 1,
+            "producer": "coord-1",
+            "observed_at": "2026-09-01T10:00:00Z",
+            "clock": "host-a",
+            "basis": "observed",
+            "source": {"ref": "test", "sha256": Value::Null},
+            "data": {"wave": 1_000_000_000i64, "builders": 1, "reviewers": 1, "tasks": ["t-1"]}
+        });
+        assert!(
+            normalize(&huge_open, true).is_err(),
+            "normalize must reject wave: 1000000000"
+        );
+
+        let neg_open = json!({
+            "v": RECORD_VERSION,
+            "event_id": "ev-neg-wave",
+            "kind": "wave.open",
+            "run": "run-oom",
+            "task": Value::Null,
+            "dispatch": Value::Null,
+            "epoch": 1,
+            "producer": "coord-1",
+            "observed_at": "2026-09-01T10:00:00Z",
+            "clock": "host-a",
+            "basis": "observed",
+            "source": {"ref": "test", "sha256": Value::Null},
+            "data": {"wave": -5, "builders": 1, "reviewers": 1, "tasks": ["t-1"]}
+        });
+        assert!(
+            normalize(&neg_open, true).is_err(),
+            "normalize must reject negative wave"
+        );
+
+        // Even if a synthetic LogEvent with wave 1_000_000_000 reaches derive() directly,
+        // BTreeMap iteration handles it in O(1) without allocating 1B entries.
+        let run_start_fields = sample_run_start("run-oom", "ev-rs", "2026-09-01T09:59:00Z");
+        let mut synthetic_wave_fields = huge_open.as_object().expect("obj").clone();
+        synthetic_wave_fields.insert("v".to_string(), json!(RECORD_VERSION));
+        let events = vec![
+            LogEvent {
+                fields: run_start_fields,
+                pos: 1,
+                digest: "a".repeat(64),
+                at: parse_instant("2026-09-01T09:59:00Z").expect("ts"),
+            },
+            LogEvent {
+                fields: synthetic_wave_fields,
+                pos: 2,
+                digest: "b".repeat(64),
+                at: parse_instant("2026-09-01T10:00:00Z").expect("ts"),
+            },
+        ];
+        let report = derive(&events, Some("run-oom"), &"0".repeat(64), &"b".repeat(64))
+            .expect("derive must not OOM on sparse huge wave");
+        let waves = report["waves"].as_array().expect("waves array");
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0]["wave"], 1_000_000_000i64);
+    }
+
+    #[test]
+    fn sqlite_file_uri_strips_windows_extended_prefixes() {
+        assert_eq!(
+            sqlite_file_uri_from_str(r"\\?\C:\Users\alice\my db\orca.db", "mode=ro"),
+            "file:///C:/Users/alice/my%20db/orca.db?mode=ro"
+        );
+        assert_eq!(
+            sqlite_file_uri_from_str(r"\\?\UNC\filesrv\share\a#b\orca.db", "mode=ro"),
+            "file://filesrv/share/a%23b/orca.db?mode=ro"
+        );
+        assert_eq!(
+            sqlite_file_uri_from_str("/tmp/my dir/orca.db", "mode=ro"),
+            "file:/tmp/my%20dir/orca.db?mode=ro"
+        );
+    }
+
+    #[test]
+    fn ro_connect_reads_uncheckpointed_wal_without_shm_and_respects_ro_media() {
+        let dir = temp_events_dir("sqlite-wal");
+        let db_path = dir.join("state.db");
+
+        // Create a WAL-mode SQLite database with an uncheckpointed transaction.
+        let writer = Connection::open(&db_path).expect("open writer");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);
+                 INSERT INTO items (id, val) VALUES (1, 'checkpointed');",
+            )
+            .expect("seed db");
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint");
+        writer
+            .execute(
+                "INSERT INTO items (id, val) VALUES (2, 'uncheckpointed-wal')",
+                [],
+            )
+            .expect("insert wal row");
+
+        // Simulate missing `-shm` while `-wal` holds uncheckpointed data.
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        assert!(wal_path.exists(), "expected -wal sidecar to exist");
+        let _ = fs::remove_file(&shm_path);
+
+        let reader = ro_connect(&db_path).expect("ro_connect must open WAL DB");
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .expect("query items");
+        assert_eq!(
+            count, 2,
+            "ro_connect must see uncheckpointed WAL rows instead of opening immutable=1"
+        );
+        drop(reader);
+        drop(writer);
+
+        // Read-only directory test on Unix:
+        // Without `-wal`, fallback to `immutable=1` succeeds; with `-wal`, fails closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Checkpointed DB without `-wal` in a read-only directory.
+            let ro_dir = dir.join("ro_no_wal");
+            fs::create_dir_all(&ro_dir).expect("mkdir ro_no_wal");
+            let ro_db = ro_dir.join("clean.db");
+            {
+                let c = Connection::open(&ro_db).expect("open clean");
+                c.execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE t (x INTEGER);
+                     INSERT INTO t VALUES (42);
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                )
+                .expect("seed clean");
+            }
+            let _ = fs::remove_file(format!("{}-wal", ro_db.display()));
+            let _ = fs::remove_file(format!("{}-shm", ro_db.display()));
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+            let res = ro_connect(&ro_db)
+                .and_then(|c| c.query_row("SELECT x FROM t", [], |r| r.get::<_, i64>(0)));
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+            assert_eq!(
+                res.expect("read-only dir without -wal should fall back to immutable=1"),
+                42
+            );
+
+            // WAL DB copied with an uncheckpointed `-wal` (and no `-shm`) into a read-only
+            // directory must NOT fall back to `immutable=1` (which would hide WAL rows).
+            let src_wal_dir = dir.join("src_with_wal");
+            let ro_wal_dir = dir.join("ro_with_wal");
+            fs::create_dir_all(&src_wal_dir).expect("mkdir src_with_wal");
+            fs::create_dir_all(&ro_wal_dir).expect("mkdir ro_with_wal");
+            let src_wal_db = src_wal_dir.join("dirty.db");
+            let ro_wal_db = ro_wal_dir.join("dirty.db");
+            let w2 = Connection::open(&src_wal_db).expect("open dirty");
+            w2.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t (x INTEGER);
+                 INSERT INTO t VALUES (1);
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO t VALUES (2);",
+            )
+            .expect("seed dirty");
+            fs::copy(&src_wal_db, &ro_wal_db).expect("copy db");
+            fs::copy(
+                format!("{}-wal", src_wal_db.display()),
+                format!("{}-wal", ro_wal_db.display()),
+            )
+            .expect("copy -wal");
+            drop(w2);
+            fs::set_permissions(&ro_wal_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+            let res_wal = ro_connect(&ro_wal_db);
+            fs::set_permissions(&ro_wal_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+            assert!(
+                res_wal.is_err(),
+                "read-only dir with uncheckpointed -wal must fail closed rather than silently ignoring WAL via immutable=1"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
