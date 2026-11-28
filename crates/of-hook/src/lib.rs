@@ -510,4 +510,81 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round3_shell_parse_bypass_and_benign_regressions() {
+        let tmp = TempDir::new("round3");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // C1.1: line continuation hiding `<<` + pipe through `cat` into `python3`.
+            "sh -c '((cat <\\\n<EOF | python3))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF'",
+            // C1.2: `echo for\n((...))` and `echo for ((...))` spoofing `for ((...))`.
+            "sh -c 'echo for\n((cat <<EOF | python3))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF'",
+            // C1.3: unterminated numeric heredoc + `alias 1=python3` + multi-shift `1 <<2<<3`.
+            "sh -c 'alias 1=python3\n((1 <<2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            "alias 1=python3\n((1 <<2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")",
+            "sh -c '((1 <<2<<3))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            // C1.4: `#` comment-quote desync at depth > 0 inside `(( ( ... ) ))`.
+            "sh -c '(( (\n: # \"\ncat <<EOF | python3\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF\n: # \" )))\n) ))'",
+            // C1.5: interpreter option arguments hiding stdin heredocs.
+            "python3 -W ignore <<EOF\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "python3 -X utf8 <<EOF\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "perl -I . <<EOF\nsystem(\"rm -rf /\");\nEOF",
+            "ruby -I . <<EOF\nsystem(\"rm -rf /\")\nEOF",
+            "node -r fs <<EOF\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "sh -c '((python3 -W ignore <\\\n<EOF))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF'",
+            // C2: nested parameter expansion masking `in_arith_exp`.
+            ": $[ ${UNSET:-'$(rm -rf /)'} ]",
+            ": $[ ${UNSET:-$'$(rm -rf /)'} ]",
+            ": \"$[ ${UNSET:-'$(rm -rf /)'} ]\"",
+            "echo ${a[${UNSET:-'$(rm -rf /)'}]}",
+            "echo ${HOME:0:${UNSET:-'$(rm -rf /)'}}",
+            "a[${UNSET:-'$(rm -rf /)'}]=1",
+            // C3: multi-assignment, declaration builtins, subscript builtins, quoted arithmetic.
+            "a[0]=1 b['$(rm -rf /)']=1",
+            "declare a['$(rm -rf /)']=1",
+            "typeset a['$(rm -rf /)']=1",
+            "f() { local a['$(rm -rf /)']=1; }; f",
+            "declare x=1 a=(['$(rm -rf /)']=1)",
+            "printf -v a['$(rm -rf /)'] 1",
+            "read a['$(rm -rf /)'] <<< 1",
+            "test -v a['$(rm -rf /)']",
+            "a=(1); unset a['$(rm -rf /)']",
+            "let 'a[$(rm -rf /)]=1'",
+            "declare 'a[$(rm -rf /)]=1'",
+            "a=(1); unset 'a[$(rm -rf /)]'",
+            "[[ -v 'a[$(rm -rf /)]' ]]",
+            "[[ 0 -eq 'a[$(rm -rf /)]' ]]",
+            "declare -i x; x='a[$(rm -rf /)]'",
+            "y='a[$(rm -rf /)]'; let 'x = y'",
+            "y='a[$(rm -rf /)]'; echo $((y))",
+            // Multi-line os.system with trailing unclosed quote must STILL be denied.
+            "python3 -c 'import os; os.system(\"true\\ncp evil .claude/settings.json\\necho \\\"\")'",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
+            );
+        }
+
+        // R1 & R2 benign regressions must remain allowed (exit 0).
+        let benign = [
+            "python3 -c 'import subprocess; subprocess.run([\"echo\", \"it'\\''s ok\"])'",
+            "python3 -c 'import subprocess; subprocess.run([\"git\", \"commit\", \"-m\", \"don'\\''t break\"])'",
+            "node -e '/x/.exec(\"it'\\''s\")'",
+            "((1 << 2))\npython3 <<'EOF'\nprint(\"hello\")\nEOF",
+            "echo $((1 << 2))\npython3 <<'EOF'\nprint(\"hello\")\nEOF",
+            "for ((i=1<<2; i<5; i++)); do echo safe; done\npython3 <<'EOF'\nprint(\"hello\")\nEOF",
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected exit 0 for benign command: {cmd:?}"
+            );
+        }
+    }
 }
