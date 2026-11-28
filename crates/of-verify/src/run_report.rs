@@ -443,11 +443,26 @@ pub fn is_python_interpreter(token: &str, root: &Path) -> bool {
     if !python_name_re().is_match(name) {
         return false;
     }
-    if !token.contains('/') {
+    if !token.contains('/') && !token.contains('\\') {
         return true;
     }
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    let is_posix_abs = token.starts_with('/');
+    if (!path.is_absolute() && !is_posix_abs)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return false;
+    }
+    if is_posix_abs {
+        let norm_posix = token.trim_end_matches('/');
+        if norm_posix == "/tmp"
+            || norm_posix.starts_with("/tmp/")
+            || norm_posix == "/var/tmp"
+            || norm_posix.starts_with("/var/tmp/")
+            || norm_posix == "/dev/shm"
+            || norm_posix.starts_with("/dev/shm/")
+        {
+            return false;
+        }
     }
     let Ok(repo) = resolve_path_nonstrict(root) else {
         return false;
