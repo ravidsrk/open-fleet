@@ -393,17 +393,16 @@ mod tests {
             2
         );
         // Out-of-worktree canonical egress.py is allowed.
+        let ext_slash = real_ext_egress.to_string_lossy().replace('\\', "/");
         let ext_ok = format!(
-            "python3 {} write --sink pr-open --host github.com && gh pr create --fill",
-            real_ext_egress.display()
+            "python3 '{ext_slash}' write --sink pr-open --host github.com && gh pr create --fill"
         );
         assert_eq!(evaluate_payload(&bash_payload(&ext_ok), &cfg), 0);
 
         // Worktree-local runtime/scripts/egress.py is REFUSED.
-        let wt_abs_attack = format!(
-            "python3 {} write --sink pr-open && gh pr create --fill",
-            fake_wt_egress.display()
-        );
+        let fake_slash = fake_wt_egress.to_string_lossy().replace('\\', "/");
+        let wt_abs_attack =
+            format!("python3 '{fake_slash}' write --sink pr-open && gh pr create --fill");
         let hijacks = [
             "runtime/scripts/egress.py write --sink pr-open && gh pr create --fill",
             "python3 runtime/scripts/egress.py write --sink pr-open && gh pr create --fill",
@@ -424,8 +423,7 @@ mod tests {
 
         // Prior-segment python3() shadowing and PATH= hijacking before canonical egress.py are REFUSED.
         let py_shadow = format!(
-            "python3() {{ :; }}; python3 {} write --sink pr-open && gh pr create --fill",
-            real_ext_egress.display()
+            "python3() {{ :; }}; python3 '{ext_slash}' write --sink pr-open && gh pr create --fill"
         );
         assert_eq!(evaluate_payload(&bash_payload(&py_shadow), &cfg), 2);
 
