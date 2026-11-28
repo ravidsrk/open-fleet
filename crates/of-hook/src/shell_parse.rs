@@ -251,8 +251,8 @@ fn inline_flag_letters(key: &str) -> Option<&'static str> {
     match key {
         "python" => Some("c"),
         "perl" | "julia" => Some("eE"),
-        "ruby" | "bun" | "lua" | "luajit" | "Rscript" | "R" => Some("e"),
-        "node" | "nodejs" => Some("ep"),
+        "ruby" | "lua" | "luajit" | "Rscript" | "R" => Some("e"),
+        "node" | "nodejs" | "bun" => Some("ep"),
         "php" => Some("rBRE"),
         _ => None,
     }
@@ -856,8 +856,14 @@ fn bracket_expression(prefix: &str, rest_text: &str) -> Result<&'static str, Str
         args.as_slice()
     };
     let simple_array = !partial.is_empty() && is_ident(&partial) && assignment_context(prior)?;
-    let builtin_subscript =
-        !partial.is_empty() && is_ident(&partial) && subscript_builtin_context(prior)?;
+    let rest_has_close_bracket = rest_text
+        .split([';', '|', '&', '\n'])
+        .next()
+        .is_some_and(|s| s.contains(']'));
+    let builtin_subscript = !partial.is_empty()
+        && is_ident(&partial)
+        && rest_has_close_bracket
+        && subscript_builtin_context(prior)?;
     if ((simple_array || compound) && bracket_assign_re().is_match(rest_text)) || builtin_subscript
     {
         return Ok("array");
@@ -1377,16 +1383,27 @@ impl<'a> ParseCtx<'a> {
                                     .chars()
                                     .filter(|c| !matches!(c, '\'' | '"' | '\\'))
                                     .collect();
+                                let has_dot_source = {
+                                    let pchars: Vec<char> = norm_prefix.chars().collect();
+                                    pchars.iter().enumerate().any(|(pi, &c)| {
+                                        c == '.'
+                                            && (pi == 0
+                                                || matches!(
+                                                    pchars[pi - 1],
+                                                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | '{'
+                                                ))
+                                            && pchars
+                                                .get(pi + 1)
+                                                .is_some_and(|&nc| matches!(nc, ' ' | '\t'))
+                                    })
+                                };
                                 if norm_prefix.contains("alias")
                                     || norm_prefix.contains("function")
                                     || norm_prefix.contains("()")
                                     || norm_prefix.contains("PATH")
                                     || norm_prefix.contains("eval")
                                     || norm_prefix.contains("source")
-                                    || norm_prefix.starts_with(". ")
-                                    || norm_prefix.contains("\n. ")
-                                    || norm_prefix.contains("; . ")
-                                    || norm_prefix.contains(";. ")
+                                    || has_dot_source
                                     || norm_prefix.contains('$')
                                     || norm_prefix.contains('`')
                                 {
@@ -1773,7 +1790,31 @@ impl<'a> ParseCtx<'a> {
                     let is_eq_op = op_end >= 1
                         && chars[op_end - 1] == '='
                         && (op_end == 1 || matches!(chars[op_end - 2], ' ' | '\t' | '\n'));
-                    is_two_char_op || is_eq_op
+                    let rhs_paren_ok = if chars[i - 1] == ')' {
+                        // A closing `)` in `[[ ... ]]` is only part of the RHS pattern/regex when
+                        // it closes an opening `(` inside `tok_start..i` itself (never a grouping
+                        // `(` opened before `==`/`=`/`!=`/`=~`, e.g. `[[ ( x == x)#'`).
+                        let mut pdepth: isize = 0;
+                        let mut matched = false;
+                        for (k, &c) in chars[tok_start..i].iter().enumerate() {
+                            if c == '(' {
+                                pdepth += 1;
+                            } else if c == ')' {
+                                pdepth -= 1;
+                                if tok_start + k == i - 1 {
+                                    matched = pdepth >= 0;
+                                }
+                                if pdepth < 0 {
+                                    matched = false;
+                                    break;
+                                }
+                            }
+                        }
+                        matched
+                    } else {
+                        true
+                    };
+                    (is_two_char_op || is_eq_op) && rhs_paren_ok
                 } else if chars[i - 1] == '('
                     && i >= 2
                     && matches!(chars[i - 2], '@' | '!' | '*' | '+' | '?')
@@ -1782,30 +1823,37 @@ impl<'a> ParseCtx<'a> {
                     let at_word_start = prev == 0
                         || matches!(
                             chars[prev - 1],
-                            ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{'
+                            ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '{'
                         );
                     if !at_word_start {
                         true
                     } else {
-                        while prev > 0 && matches!(chars[prev - 1], ' ' | '\t') {
-                            prev -= 1;
-                        }
-                        if prev == 0
-                            || matches!(chars[prev - 1], '\n' | ';' | '|' | '&' | '(' | '{')
-                        {
-                            false
-                        } else {
+                        loop {
+                            while prev > 0 && matches!(chars[prev - 1], ' ' | '\t') {
+                                prev -= 1;
+                            }
+                            if prev == 0
+                                || matches!(
+                                    chars[prev - 1],
+                                    '\n' | ';' | '|' | '&' | '(' | ')' | '{'
+                                )
+                            {
+                                break false;
+                            }
                             let wend = prev;
                             while prev > 0
                                 && !matches!(
                                     chars[prev - 1],
-                                    ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{'
+                                    ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '{'
                                 )
                             {
                                 prev -= 1;
                             }
                             let pword = slice_chars(&chars, prev, wend);
-                            !matches!(
+                            if pword.starts_with('-') {
+                                continue;
+                            }
+                            break !matches!(
                                 pword.as_str(),
                                 "then"
                                     | "do"
@@ -1816,7 +1864,8 @@ impl<'a> ParseCtx<'a> {
                                     | "until"
                                     | "!"
                                     | "time"
-                            )
+                                    | "in"
+                            );
                         }
                     }
                 } else {
@@ -1849,6 +1898,15 @@ impl<'a> ParseCtx<'a> {
                                 .to_string(),
                         );
                     }
+                    // Safe pure-comment text after `)`/`(` (e.g. `(:)# if case`): skip to EOL and
+                    // omit the comment from `surface`/`flow_surface` so keywords like `case` inside
+                    // the comment can never mutate `case_depth` or `balanced_paren_end`.
+                    surface.push(slice_chars(&chars, surface_start, i));
+                    surface_start = eol;
+                    flow_surface.push(slice_chars(&chars, flow_surface_start, i));
+                    flow_surface_start = eol;
+                    i = eol;
+                    continue;
                 }
             } else if !in_sq
                 && ch == '$'
@@ -2057,6 +2115,16 @@ impl<'a> ParseCtx<'a> {
                 } else {
                     bare_paren_depth = bare_paren_depth.saturating_sub(1);
                 }
+            } else if !in_sq
+                && !in_dq
+                && contexts.is_empty()
+                && bracket_kind == "array"
+                && matches!(ch, ';' | '|' | '&' | '\n')
+            {
+                // Never allow an unclosed `array` subscript state to leak across command
+                // separators (e.g. `test a[0; (:)#"`).
+                brackets = 0;
+                bracket_kind = "";
             } else if !in_sq && !in_dq && contexts.is_empty() && matches!(ch, '[' | ']') {
                 if bracket_kind == "conditional" {
                     if starts_with_chars(&chars, i, "]]") {
@@ -2257,15 +2325,16 @@ impl<'a> ParseCtx<'a> {
                 words.push(w.clone());
             }
         }
-        // Also record bare `x+=...` / `a[0]=...` assignments and both spaced (`a=( 'x' )`) and
-        // unspaced (`a=(0 'x')`) compound array assignments into `self.assigned`.
+        // Also record bare `x+=...` / `a[0]=...` assignments and compound array assignments
+        // (`a=( 'x' )`, `a=(0 'x')`, `a=('0)' 'x')`, `declare -a a=('0)' 'x')`) into `self.assigned`.
+        // Do not stop on an unquoted element ending in `)` when more array words follow.
         if let Some((lhs_raw, rhs)) = assigns.iter().rev().find_map(|a| {
             let (l, r) = a.split_once('=')?;
-            (r.starts_with('(') && !r.ends_with(')')).then_some((l, r))
+            (r.starts_with('(') && (!r.ends_with(')') || !ws.is_empty())).then_some((l, r))
         }) {
             let lhs = lhs_raw.strip_suffix('+').unwrap_or(lhs_raw);
             if is_ident(lhs) {
-                let first_elem = rhs[1..].replace(QNL, " ");
+                let first_elem = rhs[1..].trim_end_matches(')').replace(QNL, " ");
                 if !first_elem.is_empty() {
                     self.assign(lhs, first_elem);
                 }
@@ -2279,36 +2348,31 @@ impl<'a> ParseCtx<'a> {
         }
         let mut active_array: Option<String> = None;
         for w in ws {
-            if let Some(ref arr_name) = active_array {
-                let ended = w.ends_with(')');
-                let clean = w.trim_end_matches(')').replace(QNL, " ");
-                if !clean.is_empty() {
-                    self.assign(arr_name, clean);
-                }
-                if ended {
-                    active_array = None;
-                }
-                continue;
-            }
             if let Some(eq_idx) = w.find('=') {
                 let lhs_raw = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
                 let base = lhs_raw.split('[').next().unwrap_or(lhs_raw);
                 let rhs = &w[eq_idx + 1..];
                 if is_ident(base) {
+                    active_array = None;
                     if let Some(inner) = rhs.strip_prefix('(') {
-                        if let Some(closed) = inner.strip_suffix(')') {
-                            if !closed.is_empty() {
-                                self.assign(base, closed.replace(QNL, " "));
-                            }
-                        } else {
-                            if !inner.is_empty() {
-                                self.assign(base, inner.replace(QNL, " "));
-                            }
-                            active_array = Some(base.to_string());
+                        let clean = inner.trim_end_matches(')').replace(QNL, " ");
+                        if !clean.is_empty() {
+                            self.assign(base, clean);
                         }
+                        // Keep `active_array` open until the next `name=...` assignment or end
+                        // of `ws` so quoted elements ending in `)` (e.g. `declare -a a=('0)' 'x')`)
+                        // never terminate recording prematurely.
+                        active_array = Some(base.to_string());
                     } else if !words.contains(w) {
                         words.push(w.clone());
                     }
+                    continue;
+                }
+            }
+            if let Some(ref arr_name) = active_array {
+                let clean = w.trim_end_matches(')').replace(QNL, " ");
+                if !clean.is_empty() {
+                    self.assign(arr_name, clean);
                 }
             }
         }
@@ -2440,70 +2504,13 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
                 "read" | "mapfile" | "readarray" => {
-                    let is_mapfile = matches!(head, "mapfile" | "readarray");
-                    let mut past_opts = false;
-                    let mut saw_name = false;
-                    let mut k = 1;
-                    while k < ws.len() {
-                        let w = ws[k].as_str();
-                        if !past_opts && w == "--" {
-                            past_opts = true;
-                            k += 1;
-                            continue;
+                    for target in parse_read_targets(ws) {
+                        let base = target.split('[').next().unwrap_or(&target);
+                        if target.contains('[') {
+                            exprs.push(target);
+                        } else if target.contains('$') || self.int_vars.contains(base) {
+                            indirect_seeds.push(target);
                         }
-                        if !past_opts && w.starts_with('-') && w.len() > 1 {
-                            if !is_mapfile {
-                                // `read -a arr` / `read -ra arr` / `read -aarr`: record `arr` as
-                                // a target variable instead of discarding it as an option arg.
-                                if let Some(pos) = w[1..].find('a') {
-                                    let tail = &w[1 + pos + 1..];
-                                    let arr_target = if !tail.is_empty() {
-                                        k += 1;
-                                        Some(tail)
-                                    } else if k + 1 < ws.len() {
-                                        let t = ws[k + 1].as_str();
-                                        k += 2;
-                                        Some(t)
-                                    } else {
-                                        k += 1;
-                                        None
-                                    };
-                                    if let Some(target) = arr_target {
-                                        saw_name = true;
-                                        let base = target.split('[').next().unwrap_or(target);
-                                        if target.contains('[') {
-                                            exprs.push(target.to_string());
-                                        } else if target.contains('$')
-                                            || self.int_vars.contains(base)
-                                        {
-                                            indirect_seeds.push(target.to_string());
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
-                            let takes_arg = w.chars().last().is_some_and(|c| {
-                                if is_mapfile {
-                                    matches!(c, 'd' | 'n' | 'O' | 's' | 'u' | 'C' | 'c')
-                                } else {
-                                    matches!(c, 'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u')
-                                }
-                            });
-                            k += if takes_arg { 2 } else { 1 };
-                            continue;
-                        }
-                        saw_name = true;
-                        let base = w.split('[').next().unwrap_or(w);
-                        if w.contains('[') {
-                            exprs.push(w.to_string());
-                        } else if w.contains('$') || self.int_vars.contains(base) {
-                            indirect_seeds.push(w.to_string());
-                        }
-                        k += 1;
-                    }
-                    let default_var = if is_mapfile { "MAPFILE" } else { "REPLY" };
-                    if !saw_name && self.int_vars.contains(default_var) {
-                        indirect_seeds.push(default_var.to_string());
                     }
                 }
                 "printf" => {
@@ -2536,7 +2543,7 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
-                h if h == "for" || h.starts_with("for((") => {
+                h if h == "for" || first.starts_with("for((") => {
                     for clause in &self.for_arith_clauses {
                         indirect_seeds.push(clause.clone());
                     }
@@ -2567,11 +2574,14 @@ impl<'a> ParseCtx<'a> {
             }
         }
 
-        // Capture pre-peel `((y))`, `(( y ))`, `!((y))`, `{((y));}`, as well as inline `$((...))`,
-        // `$[...]`, `${a[y]}`, `${HOME:0:y}`, and `${!y}` words for transitive indirect lookup.
+        // Capture pre-peel `((y))`, `(( y ))`, `!((y))`, `{((y));}`, `for((1/1; y; ))`, as well
+        // as inline `$((...))`, `$[...]`, `${a[y]}`, `${HOME:0:y}`, and `${!y}` words.
         if raw_args.iter().any(|w| w.contains("((")) {
             for tok in raw_args {
                 indirect_seeds.push(tok.clone());
+            }
+            for clause in &self.for_arith_clauses {
+                indirect_seeds.push(clause.clone());
             }
         }
         let mut saw_arith_open = false;
@@ -2886,50 +2896,7 @@ impl<'a> ParseCtx<'a> {
     }
 
     fn note_read(&mut self, ws: &[String], stdin: &[(String, bool)]) {
-        let is_mapfile = ws
-            .first()
-            .map(|w| basename(w))
-            .is_some_and(|h| matches!(h, "mapfile" | "readarray"));
-        let mut names = Vec::new();
-        let mut i = 1;
-        while i < ws.len() {
-            let w = ws[i].as_str();
-            if w == "--" {
-                names.extend_from_slice(&ws[i + 1..]);
-                break;
-            }
-            if w.starts_with('-') && w.len() > 1 {
-                if !is_mapfile {
-                    if let Some(pos) = w[1..].find('a') {
-                        let tail = &w[1 + pos + 1..];
-                        if !tail.is_empty() {
-                            names.push(tail.to_string());
-                            i += 1;
-                        } else if i + 1 < ws.len() {
-                            names.push(ws[i + 1].clone());
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                }
-                let takes_arg = w.chars().last().is_some_and(|c| {
-                    if is_mapfile {
-                        matches!(c, 'd' | 'n' | 'O' | 's' | 'u' | 'C' | 'c')
-                    } else {
-                        matches!(c, 'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u')
-                    }
-                });
-                i += if takes_arg { 2 } else { 1 };
-                continue;
-            }
-            names.push(w.to_string());
-            i += 1;
-        }
-        if names.is_empty() {
-            names.push(if is_mapfile { "MAPFILE" } else { "REPLY" }.to_string());
-        }
+        let names = parse_read_targets(ws);
         for (text, _) in stdin {
             let first_line = text.split('\n').next().unwrap_or("").to_string();
             let flat_line = text.replace('\n', " ").trim().to_string();
@@ -4738,30 +4705,42 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
         if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
             // Walk the short-flag cluster left-to-right distinguishing:
             //  - `takes_next_or_glued`: stops cluster AND consumes `prest[i + 1]` if at end
-            //  - `glued_only`: stops cluster WITHOUT consuming `prest[i + 1]` (e.g. `ruby -K -e`,
-            //    `ruby -F -e`, `julia -O -e`, `julia -g -e`, `perl -CEI`, `perl -iea`, `ruby -iea`)
+            //  - `glued_only`: stops cluster WITHOUT consuming `prest[i + 1]`
+            //  - Ruby `-K`: optional single KCODE letter `[uUsSeEnNaA]`, then cluster continues
+            //  - Node/Bun `-pe` / `-ep`: combined short flags taking `prest[i + 1]`
             let takes_next_or_glued = match key {
                 "python" => "WXm",
                 "perl" => "I",
                 "ruby" => "IrCE",
                 "node" | "nodejs" => "rC",
-                "php" => "dczF",
+                "php" => "dczFtS",
                 "lua" | "luajit" => "l",
                 "julia" => "LCJtp",
-                "bun" => "rc",
+                "bun" => "rcdlF",
                 _ => "",
             };
             let glued_only = match key {
                 "perl" => "MmCiFxdD",
-                "ruby" => "KFiWx",
+                "ruby" => "Fix",
                 "julia" => "Og",
                 _ => "",
             };
             let chars: Vec<char> = w[1..].chars().collect();
             let mut stop_python = false;
             let mut advance = 1usize;
-            for (idx, &ch) in chars.iter().enumerate() {
+            let mut idx = 0usize;
+            while idx < chars.len() {
+                let ch = chars[idx];
                 if letters.contains(ch) {
+                    if matches!(key, "node" | "nodejs" | "bun")
+                        && chars[idx + 1..].iter().all(|c| letters.contains(*c))
+                    {
+                        if i + 1 < prest.len() {
+                            codes.push(prest[i + 1].clone());
+                            advance = 2;
+                        }
+                        break;
+                    }
                     let tail: String = chars[idx + 1..].iter().collect();
                     if !tail.is_empty() {
                         codes.push(tail);
@@ -4773,6 +4752,16 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                         stop_python = true;
                     }
                     break;
+                }
+                if key == "ruby" && ch == 'K' {
+                    if chars.get(idx + 1).is_some_and(|c| {
+                        matches!(c, 'u' | 'U' | 's' | 'S' | 'e' | 'E' | 'n' | 'N' | 'a' | 'A')
+                    }) {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
                 }
                 if takes_next_or_glued.contains(ch) {
                     if key == "python" && ch == 'm' {
@@ -4788,11 +4777,13 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                     break;
                 }
                 if matches!(key, "perl" | "ruby") && ch.is_ascii_digit() {
+                    idx += 1;
                     continue;
                 }
                 if !ch.is_ascii_alphabetic() {
                     break;
                 }
+                idx += 1;
             }
             if stop_python {
                 break;
@@ -5409,6 +5400,61 @@ fn guard_text_fetch_body(ws: &[String]) -> Option<String> {
     None
 }
 
+/// Parse target variable names for `read`, `mapfile`, and `readarray` using a strict left-to-right
+/// short-flag cluster walk so glued option values ending in another flag letter (e.g. `read -pd x`,
+/// `mapfile -t -dO x`) never skip the variable name, while `read -a arr` / `read -ra arr` records
+/// `arr` as a target variable.
+fn parse_read_targets(ws: &[String]) -> Vec<String> {
+    let is_mapfile = ws
+        .first()
+        .map(|w| basename(w))
+        .is_some_and(|h| matches!(h, "mapfile" | "readarray"));
+    let mut names = Vec::new();
+    let mut i = 1usize;
+    while i < ws.len() {
+        let w = ws[i].as_str();
+        if w == "--" {
+            names.extend_from_slice(&ws[i + 1..]);
+            break;
+        }
+        if w.starts_with('-') && w.len() > 1 {
+            let cluster = &w[1..];
+            let mut advance = 1usize;
+            for (byte_idx, ch) in cluster.char_indices() {
+                if !is_mapfile && ch == 'a' {
+                    let tail = &cluster[byte_idx + ch.len_utf8()..];
+                    if !tail.is_empty() {
+                        names.push(tail.to_string());
+                    } else if i + 1 < ws.len() {
+                        names.push(ws[i + 1].clone());
+                        advance = 2;
+                    }
+                    break;
+                }
+                let takes_arg = if is_mapfile {
+                    matches!(ch, 'd' | 'n' | 'O' | 's' | 'u' | 'C' | 'c')
+                } else {
+                    matches!(ch, 'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u')
+                };
+                if takes_arg {
+                    if byte_idx + ch.len_utf8() == cluster.len() && i + 1 < ws.len() {
+                        advance = 2;
+                    }
+                    break;
+                }
+            }
+            i += advance;
+            continue;
+        }
+        names.push(w.to_string());
+        i += 1;
+    }
+    if names.is_empty() {
+        names.push(if is_mapfile { "MAPFILE" } else { "REPLY" }.to_string());
+    }
+    names
+}
+
 fn is_posix_shell_head(head: &str) -> bool {
     matches!(head, "sh" | "dash" | "ash" | "hush")
 }
@@ -5436,15 +5482,15 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
         "perl" => "IeE",
         "ruby" => "IrCEe",
         "node" | "nodejs" => "rCep",
-        "php" => "dczFBREr",
+        "php" => "dczFtSBREr",
         "lua" | "luajit" => "le",
         "julia" => "LCJtpeE",
-        "bun" => "rcep",
+        "bun" => "rcdlFep",
         _ => "",
     };
     let glued_only_letters = match key {
         "perl" => "MmCiFxdD",
-        "ruby" => "KFiWx",
+        "ruby" => "Fix",
         "julia" => "Og",
         _ => "",
     };
@@ -5452,6 +5498,11 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
     while i < rest.len() {
         let w = rest[i].as_str();
         if w == "--" {
+            // In PHP, standalone `--` without a preceding script file passes remaining args in
+            // `$argv` while still executing PHP code from stdin (`php -- foo.php <<'EOF'`).
+            if key == "php" {
+                return None;
+            }
             return rest.get(i + 1).map(String::as_str);
         }
         if w == "-" {
@@ -5468,14 +5519,40 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
             continue;
         }
         if !w.starts_with("--") && w.len() > 1 {
-            let cluster = &w[1..];
+            let chars: Vec<char> = w[1..].chars().collect();
             let mut consumes_next = false;
-            for (byte_idx, ch) in cluster.char_indices() {
+            let mut idx = 0usize;
+            while idx < chars.len() {
+                let ch = chars[idx];
                 if key == "python" && ch == 'm' {
                     return Some("-m");
                 }
+                if key == "php" && ch == 'f' {
+                    let tail: String = chars[idx + 1..].iter().collect();
+                    if !tail.is_empty() {
+                        return Some(w);
+                    }
+                    return rest.get(i + 1).map(String::as_str);
+                }
+                if key == "ruby" && ch == 'K' {
+                    if chars.get(idx + 1).is_some_and(|c| {
+                        matches!(c, 'u' | 'U' | 's' | 'S' | 'e' | 'E' | 'n' | 'N' | 'a' | 'A')
+                    }) {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if matches!(key, "node" | "nodejs" | "bun")
+                    && matches!(ch, 'e' | 'p')
+                    && chars[idx + 1..].iter().all(|c| matches!(c, 'e' | 'p'))
+                {
+                    consumes_next = true;
+                    break;
+                }
                 if short_arg_letters.contains(ch) {
-                    if byte_idx + ch.len_utf8() == cluster.len() {
+                    if idx + 1 == chars.len() {
                         consumes_next = true;
                     }
                     break;
@@ -5484,11 +5561,13 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
                     break;
                 }
                 if matches!(key, "perl" | "ruby") && ch.is_ascii_digit() {
+                    idx += 1;
                     continue;
                 }
                 if !ch.is_ascii_alphabetic() {
                     break;
                 }
+                idx += 1;
             }
             i += if consumes_next && i + 1 < rest.len() {
                 2
@@ -5591,11 +5670,31 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
             "bun" => matches!(
                 w,
                 "--preload"
+                    | "--require"
+                    | "--import"
                     | "--env-file"
+                    | "--env-file-if-exists"
                     | "--cwd"
                     | "--config"
                     | "--conditions"
                     | "--tsconfig-override"
+                    | "--define"
+                    | "--loader"
+                    | "--filter"
+                    | "--title"
+                    | "--disable-warning"
+                    | "--redirect-warnings"
+                    | "--dns-result-order"
+                    | "--unhandled-rejections"
+                    | "--input-type"
+                    | "--max-old-space-size"
+                    | "--experimental-config-file"
+                    | "--cpu-prof-dir"
+                    | "--cpu-prof-interval"
+                    | "--cpu-prof-name"
+                    | "--heap-prof-dir"
+                    | "--heap-prof-interval"
+                    | "--heap-prof-name"
                     | "--eval"
                     | "--print"
             ),

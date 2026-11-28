@@ -2649,8 +2649,8 @@ fn inline_flags(key: &str) -> Option<&'static str> {
     match key {
         "python" => Some("c"),
         "perl" | "julia" => Some("eE"),
-        "ruby" | "bun" | "lua" | "luajit" | "Rscript" | "R" => Some("e"),
-        "node" | "nodejs" => Some("ep"),
+        "ruby" | "lua" | "luajit" | "Rscript" | "R" => Some("e"),
+        "node" | "nodejs" | "bun" => Some("ep"),
         "php" => Some("rBRE"),
         _ => None,
     }
@@ -2687,32 +2687,46 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
         } else if !w.starts_with("--") && w.starts_with('-') && w.len() > 1 {
             // Walk the short-flag cluster left-to-right distinguishing:
             //  - `takes_next_or_glued`: stops cluster AND consumes `rest[i + 1]` if at end
-            //  - `glued_only`: stops cluster WITHOUT consuming `rest[i + 1]` (e.g. `ruby -K -e`,
-            //    `ruby -F -e`, `julia -O -e`, `julia -g -e`, `perl -CEI`, `perl -iea`, `ruby -iea`)
+            //  - `glued_only`: stops cluster WITHOUT consuming `rest[i + 1]`
+            //  - Ruby `-K`: optional single KCODE letter `[uUsSeEnNaA]`, then cluster continues
+            //  - Node/Bun `-pe` / `-ep`: combined short flags taking `rest[i + 1]`
             let takes_next_or_glued = match key {
                 "python" => "WXm",
                 "perl" => "I",
                 "ruby" => "IrCE",
                 "node" | "nodejs" => "rC",
-                "php" => "dczF",
+                "php" => "dczFtS",
                 "lua" | "luajit" => "l",
                 "julia" => "LCJtp",
-                "bun" => "rc",
+                "bun" => "rcdlF",
                 _ => "",
             };
             let glued_only = match key {
                 "perl" => "MmCiFxdD",
-                "ruby" => "KFiWx",
+                "ruby" => "Fix",
                 "julia" => "Og",
                 _ => "",
             };
-            let cluster = &w[1..];
+            let cluster: Vec<char> = w[1..].chars().collect();
             let mut stop_python = false;
-            for (byte_idx, ch) in cluster.char_indices() {
+            let mut idx = 0usize;
+            while idx < cluster.len() {
+                let ch = cluster[idx];
                 if letters.contains(ch) {
-                    let tail = &cluster[byte_idx + ch.len_utf8()..];
+                    if matches!(key, "node" | "nodejs" | "bun") {
+                        let tail_all_flags =
+                            cluster[idx + 1..].iter().all(|c| letters.contains(*c));
+                        if tail_all_flags {
+                            if i + 1 < rest.len() {
+                                codes.push(rest[i + 1].clone());
+                                i += 1;
+                            }
+                            break;
+                        }
+                    }
+                    let tail: String = cluster[idx + 1..].iter().collect();
                     if !tail.is_empty() {
-                        codes.push(tail.to_string());
+                        codes.push(tail);
                     } else if i + 1 < rest.len() {
                         codes.push(rest[i + 1].clone());
                         i += 1;
@@ -2722,12 +2736,22 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                     }
                     break;
                 }
+                if key == "ruby" && ch == 'K' {
+                    if cluster.get(idx + 1).is_some_and(|c| {
+                        matches!(c, 'u' | 'U' | 's' | 'S' | 'e' | 'E' | 'n' | 'N' | 'a' | 'A')
+                    }) {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
                 if takes_next_or_glued.contains(ch) {
                     if key == "python" && ch == 'm' {
                         stop_python = true;
                         break;
                     }
-                    if byte_idx + ch.len_utf8() == cluster.len() && i + 1 < rest.len() {
+                    if idx + 1 == cluster.len() && i + 1 < rest.len() {
                         i += 1;
                     }
                     break;
@@ -2736,11 +2760,13 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                     break;
                 }
                 if matches!(key, "perl" | "ruby") && ch.is_ascii_digit() {
+                    idx += 1;
                     continue;
                 }
                 if !ch.is_ascii_alphabetic() {
                     break;
                 }
+                idx += 1;
             }
             if stop_python {
                 break;
