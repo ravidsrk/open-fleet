@@ -10,6 +10,7 @@ const path = require("path");
 
 const pkg = require("../package.json");
 const VERSION = pkg.version;
+const DEFAULT_RELEASE_REPO = "ravidsrk/open-fleet";
 
 const PLATFORM_MAP = {
   "darwin-arm64": { pkg: "@open-fleet/cli-darwin-arm64", asset: "open-fleet-darwin-arm64", bin: "open-fleet" },
@@ -30,6 +31,30 @@ function isExecutable(filePath) {
   } catch {
     return false;
   }
+}
+
+function releaseSource() {
+  const customUrl = (process.env.OPEN_FLEET_RELEASE_URL || "").trim();
+  const repoSlug = (process.env.OPEN_FLEET_RELEASE_REPO || "").trim() || DEFAULT_RELEASE_REPO;
+  const baseUrl =
+    customUrl || `https://github.com/${repoSlug}/releases/download/engine-v${VERSION}`;
+  const isCustom = Boolean(customUrl) || repoSlug !== DEFAULT_RELEASE_REPO;
+  const cacheKey = isCustom
+    ? `${VERSION}-custom-${crypto.createHash("sha256").update(baseUrl).digest("hex").slice(0, 12)}`
+    : VERSION;
+  return { baseUrl, cacheKey };
+}
+
+function resolveCacheBase() {
+  const explicit = (process.env.OPEN_FLEET_CACHE_DIR || "").trim();
+  if (explicit) {
+    return explicit;
+  }
+  const home = os.homedir();
+  if (!home) {
+    throw new Error("HOME is unset and OPEN_FLEET_CACHE_DIR is not specified");
+  }
+  return path.join(home, ".open-fleet", "bin");
 }
 
 function resolveInstalledBinary(entry) {
@@ -57,32 +82,66 @@ function resolveInstalledBinary(entry) {
     return localRelease;
   }
 
-  // 3. Cached release binary
-  const cacheBase = process.env.OPEN_FLEET_CACHE_DIR || path.join(os.homedir(), ".open-fleet", "bin");
-  const cached = path.join(cacheBase, VERSION, localName);
-  if (isExecutable(cached)) {
-    return cached;
+  // 3. Cached release binary (isolated by custom release URL/repo)
+  try {
+    const { cacheKey } = releaseSource();
+    const cacheBase = resolveCacheBase();
+    const cached = path.join(cacheBase, cacheKey, localName);
+    if (isExecutable(cached)) {
+      return cached;
+    }
+  } catch {
+    // Cache base unavailable; fetchAndCache will surface the error.
   }
 
   return null;
 }
 
-function downloadBuffer(url, redirectsLeft = 5) {
+function parseHttpsUrl(rawUrl, context) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`invalid ${context} URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`refusing non-HTTPS ${context} URL: ${parsed.toString()}`);
+  }
+  return parsed;
+}
+
+function downloadBuffer(rawUrl, redirectsLeft = 5) {
   return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = parseHttpsUrl(rawUrl, "download");
+    } catch (err) {
+      reject(err);
+      return;
+    }
     https
-      .get(url, { headers: { "User-Agent": `open-fleet-cli/${VERSION}` } }, (res) => {
+      .get(parsed, { headers: { "User-Agent": `open-fleet-cli/${VERSION}` } }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           if (redirectsLeft <= 0) {
-            reject(new Error(`too many redirects fetching ${url}`));
+            res.resume();
+            reject(new Error(`too many redirects fetching ${parsed.toString()}`));
             return;
           }
           res.resume();
-          resolve(downloadBuffer(res.headers.location, redirectsLeft - 1));
+          let nextUrl;
+          try {
+            const resolved = new URL(res.headers.location, parsed);
+            nextUrl = parseHttpsUrl(resolved.toString(), "redirect").toString();
+          } catch (err) {
+            reject(err);
+            return;
+          }
+          resolve(downloadBuffer(nextUrl, redirectsLeft - 1));
           return;
         }
         if (res.statusCode !== 200) {
           res.resume();
-          reject(new Error(`HTTP ${res.statusCode} fetching ${url}`));
+          reject(new Error(`HTTP ${res.statusCode} fetching ${parsed.toString()}`));
           return;
         }
         const chunks = [];
@@ -95,10 +154,8 @@ function downloadBuffer(url, redirectsLeft = 5) {
 }
 
 async function fetchAndCache(entry) {
-  const repoSlug = process.env.OPEN_FLEET_RELEASE_REPO || "ravidsrk/open-fleet";
-  const baseUrl =
-    process.env.OPEN_FLEET_RELEASE_URL ||
-    `https://github.com/${repoSlug}/releases/download/engine-v${VERSION}`;
+  const { baseUrl, cacheKey } = releaseSource();
+  parseHttpsUrl(baseUrl, "release base");
   const binBuf = await downloadBuffer(`${baseUrl}/${entry.asset}`);
   const shaBuf = await downloadBuffer(`${baseUrl}/${entry.asset}.sha256`);
 
@@ -110,13 +167,22 @@ async function fetchAndCache(entry) {
     );
   }
 
-  const cacheBase = process.env.OPEN_FLEET_CACHE_DIR || path.join(os.homedir(), ".open-fleet", "bin");
-  const cacheDir = path.join(cacheBase, VERSION);
+  const cacheBase = resolveCacheBase();
+  const cacheDir = path.join(cacheBase, cacheKey);
   fs.mkdirSync(cacheDir, { recursive: true });
   const target = path.join(cacheDir, entry.bin);
-  const tmp = path.join(cacheDir, `.${entry.bin}.tmp.${process.pid}`);
-  fs.writeFileSync(tmp, binBuf, { mode: 0o755 });
-  fs.renameSync(tmp, target);
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const tmp = path.join(cacheDir, `.${entry.bin}.tmp.${process.pid}.${nonce}`);
+  let promoted = false;
+  try {
+    fs.writeFileSync(tmp, binBuf, { mode: 0o755, flag: "wx" });
+    fs.renameSync(tmp, target);
+    promoted = true;
+  } finally {
+    if (!promoted) {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
   return target;
 }
 

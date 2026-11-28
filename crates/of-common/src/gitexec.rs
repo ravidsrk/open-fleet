@@ -142,7 +142,17 @@ pub fn git_binary() -> Result<&'static Path, String> {
         for dir in env::split_paths(&path_var) {
             for ext in exts {
                 let cand = dir.join(format!("git{ext}"));
-                if cand.is_file() {
+                let Ok(meta) = fs::metadata(&cand) else {
+                    continue;
+                };
+                #[cfg(unix)]
+                let usable = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+                };
+                #[cfg(not(unix))]
+                let usable = meta.is_file();
+                if usable {
                     if let Ok(abs) = fs::canonicalize(&cand) {
                         return Some(abs);
                     }
@@ -753,6 +763,30 @@ fn open_regular_nonblock(
     use std::ffi::CString;
     use std::os::unix::io::FromRawFd;
 
+    // Stat before open so FIFOs, devices, sockets, and (when nofollow) symlinks are never opened.
+    let pre_meta = if nofollow {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    match pre_meta {
+        Ok(m) => {
+            if !m.file_type().is_file() {
+                return Err(format!(
+                    "git custody: {:?} is not a regular file",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "git custody: cannot stat {:?}: {e}",
+                path.display()
+            ));
+        }
+    }
+
     let bytes = os_to_bytes(path.as_os_str());
     let Ok(cpath) = CString::new(bytes) else {
         return Err(format!(
@@ -857,13 +891,6 @@ fn open_regular_nonblock(
         }
     }
     Ok(Some((data, meta)))
-}
-
-fn peek_regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    open_regular_nonblock(path, false, Some(limit))
-        .ok()
-        .flatten()
-        .map(|(b, _)| b)
 }
 
 const TRIMMABLE: &[u8] = b" \t\n\x0b\x0c\r";
@@ -1188,39 +1215,82 @@ fn discover_git_dirs(path: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>, String
     };
     loop {
         let dotgit = d.join(".git");
-        let kind = path_kind(&dotgit);
         let mut gitdirs = Vec::new();
-        if kind == PathKind::Dir {
-            gitdirs.push(dotgit);
-        } else if kind == PathKind::Regular {
-            let got = peek_regular(&dotgit, 4096).unwrap_or_default();
-            if let Some(rest) = got.strip_prefix(b"gitdir:") {
-                gitdirs = relative_dirs(&d, rest);
+        let mut found_dotgit = false;
+        match fs::symlink_metadata(&dotgit) {
+            Ok(sm) => {
+                found_dotgit = true;
+                if sm.file_type().is_dir() {
+                    gitdirs.push(dotgit);
+                } else if sm.file_type().is_file() {
+                    let got = open_regular_nonblock(&dotgit, true, Some(4096))?
+                        .map(|(b, _)| b)
+                        .unwrap_or_default();
+                    if let Some(rest) = got.strip_prefix(b"gitdir:") {
+                        gitdirs = relative_dirs(&d, rest);
+                    }
+                } else {
+                    return Err(format!(
+                        "git custody: {:?} is not a regular file or directory, and git would block opening it",
+                        dotgit.display()
+                    ));
+                }
             }
-        } else if kind == PathKind::Missing
-            && path_kind(&d.join("HEAD")) == PathKind::Regular
-            && path_kind(&d.join("objects")) == PathKind::Dir
-        {
-            gitdirs.push(d.clone());
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let head_path = d.join("HEAD");
+                match fs::symlink_metadata(&head_path) {
+                    Ok(hm) if hm.file_type().is_file() => {
+                        if path_kind(&d.join("objects")) == PathKind::Dir {
+                            gitdirs.push(d.clone());
+                        }
+                    }
+                    Ok(hm) if !hm.file_type().is_dir() => {
+                        return Err(format!(
+                            "git custody: {:?} is not a regular file, and git would block opening it",
+                            head_path.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "git custody: cannot stat {:?}: {err}",
+                            head_path.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "git custody: cannot stat {:?}: {e}",
+                    dotgit.display()
+                ));
+            }
         }
-        if !gitdirs.is_empty() || kind != PathKind::Missing {
+        if !gitdirs.is_empty() || found_dotgit {
             let mut out = Vec::new();
             for gd in gitdirs {
                 let commondir = gd.join("commondir");
-                let ckind = path_kind(&commondir);
-                if ckind == PathKind::Other {
-                    return Err(format!(
-                        "git custody: {:?} is not a regular file, and git would block opening it",
-                        commondir.display()
-                    ));
-                }
-                let commons = if ckind == PathKind::Regular {
-                    match peek_regular(&commondir, 4096) {
-                        Some(raw) => relative_dirs(&gd, &raw),
-                        None => vec![gd.clone()],
+                let commons = match fs::symlink_metadata(&commondir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![gd.clone()],
+                    Err(e) => {
+                        return Err(format!(
+                            "git custody: cannot stat {:?}: {e}",
+                            commondir.display()
+                        ));
                     }
-                } else {
-                    vec![gd.clone()]
+                    Ok(cm) if cm.file_type().is_file() => {
+                        match open_regular_nonblock(&commondir, true, Some(4096))? {
+                            Some((raw, _)) => relative_dirs(&gd, &raw),
+                            None => vec![gd.clone()],
+                        }
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "git custody: {:?} is not a regular file, and git would block opening it",
+                            commondir.display()
+                        ));
+                    }
                 };
                 out.push((gd, commons));
             }
@@ -1251,20 +1321,34 @@ pub fn refuse_blocking_files(path: &Path) -> Result<(), String> {
         if depth > 10 || !seen.insert(target.clone()) {
             continue;
         }
-        let kind = path_kind(&target);
-        if kind == PathKind::Other {
+        let sm = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            #[cfg(unix)]
+            Err(e) if depth > 0 && e.raw_os_error() == Some(libc::ENOTDIR) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "git custody: cannot stat {:?}: {e}",
+                    target.display()
+                ));
+            }
+        };
+        if sm.file_type().is_dir() {
+            continue;
+        }
+        if !sm.file_type().is_file() {
             return Err(format!(
                 "git custody: {:?} is not a regular file, and git would block opening it",
                 target.display()
             ));
         }
-        if kind != PathKind::Regular {
-            continue;
-        }
         if depth == 0 && target.file_name().and_then(|n| n.to_str()) == Some("shallow") {
             continue;
         }
-        if let Some(data) = peek_regular(&target, ATTRIBUTES_FILE_LIMIT) {
+        // Fail closed if `.git/config` or an included config file exceeds the size cap or
+        // cannot be read safely as a regular file.
+        if let Some((data, _)) = open_regular_nonblock(&target, true, Some(ATTRIBUTES_FILE_LIMIT))?
+        {
             for inc in include_targets(&target, &data) {
                 todo.push((inc, depth + 1));
             }
@@ -1641,5 +1725,70 @@ impl Custody {
         } else {
             run_git_raw(&self.lead(), args, &all_blanks)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_git_config_fails_closed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let git_dir = tmp.path().join(".git");
+        fs::create_dir_all(&git_dir).expect("mkdir .git");
+        let huge = vec![b'#'; ATTRIBUTES_FILE_LIMIT + 64];
+        fs::write(git_dir.join("config"), huge).expect("write huge config");
+        let err = refuse_blocking_files(tmp.path())
+            .expect_err("oversized .git/config must fail closed instead of skipping inspection");
+        assert!(err.contains("larger than"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn normal_git_config_and_gitfile_pointer_pass() {
+        let tmp = TempDir::new().expect("tempdir");
+        let real_git = tmp.path().join("real-git");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&real_git).expect("mkdir real-git");
+        fs::create_dir_all(&work).expect("mkdir work");
+        fs::write(real_git.join("config"), "[core]\n\tbare = false\n").expect("write config");
+        fs::write(work.join(".git"), "gitdir: ../real-git\n").expect("write .git file");
+        refuse_blocking_files(&work).expect("valid gitfile + regular config must succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_dotgit_or_config_is_refused_without_hanging() {
+        use std::ffi::CString;
+
+        let make_fifo = |p: &Path| {
+            let c = CString::new(os_to_bytes(p.as_os_str())).expect("cstr");
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+
+        // Case 1: `.git` itself is a FIFO (would hang if opened).
+        let tmp1 = TempDir::new().expect("tempdir");
+        make_fifo(&tmp1.path().join(".git"));
+        let err1 = refuse_blocking_files(tmp1.path()).expect_err("FIFO .git must be refused");
+        assert!(err1.contains("not a regular file"), "unexpected: {err1}");
+
+        // Case 2: `.git/config` is a FIFO.
+        let tmp2 = TempDir::new().expect("tempdir");
+        fs::create_dir_all(tmp2.path().join(".git")).expect("mkdir .git");
+        make_fifo(&tmp2.path().join(".git").join("config"));
+        let err2 =
+            refuse_blocking_files(tmp2.path()).expect_err("FIFO .git/config must be refused");
+        assert!(err2.contains("not a regular file"), "unexpected: {err2}");
+
+        // Case 3: `.git/config` is a symlink.
+        let tmp3 = TempDir::new().expect("tempdir");
+        fs::create_dir_all(tmp3.path().join(".git")).expect("mkdir .git");
+        let decoy = tmp3.path().join("decoy");
+        fs::write(&decoy, "[core]\n\tbare = false\n").expect("write decoy");
+        std::os::unix::fs::symlink(&decoy, tmp3.path().join(".git").join("config"))
+            .expect("symlink");
+        let err3 =
+            refuse_blocking_files(tmp3.path()).expect_err("symlink .git/config must be refused");
+        assert!(err3.contains("not a regular file"), "unexpected: {err3}");
     }
 }

@@ -8,8 +8,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub struct HarnessProfile {
@@ -129,21 +133,78 @@ impl CatalogSource {
     }
 }
 
-fn is_catalog_dir(dir: &Path) -> bool {
-    if !dir.join("skills").is_dir() || !dir.join("runtime").is_dir() {
-        return false;
+fn expand_tilde(raw: &str) -> PathBuf {
+    let home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    if raw == "~" {
+        if let Some(h) = home {
+            return h;
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            raw.strip_prefix("~\\")
+        } else {
+            None
+        }
+    }) {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
     }
-    dir.join("runtime/providers/capabilities.json").is_file()
-        || dir.join("runtime/quarantine.json").is_file()
-        || !discover_missions(dir).is_empty()
+    PathBuf::from(raw)
+}
+
+pub fn is_catalog_dir(dir: &Path) -> bool {
+    dir.join("skills").is_dir()
+        && dir.join("playbooks").is_dir()
+        && dir.join("runtime/quarantine.json").is_file()
+        && dir.join("runtime/providers/capabilities.json").is_file()
+        && (dir.join("ENGINE_VERSION").is_file()
+            || dir.join(".claude-plugin/plugin.json").is_file())
+}
+
+fn find_trusted_catalog_root_with_exe(exe: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Ok(explicit) = env::var("OPEN_FLEET_ROOT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = expand_tilde(trimmed);
+            if is_catalog_dir(&p) {
+                return Ok(Some(fs::canonicalize(&p).unwrap_or(p)));
+            }
+            return Err(format!(
+                "OPEN_FLEET_ROOT={} is not a valid open-fleet catalog directory (requires skills/, playbooks/, runtime/quarantine.json, runtime/providers/capabilities.json, and ENGINE_VERSION or .claude-plugin/plugin.json)",
+                p.display()
+            ));
+        }
+    }
+    if let Some(exe_path) = exe {
+        let canon = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+        let mut cur_exe = canon.parent();
+        while let Some(dir) = cur_exe {
+            if is_catalog_dir(dir) {
+                return Ok(Some(dir.to_path_buf()));
+            }
+            cur_exe = dir.parent();
+        }
+    }
+    Ok(None)
+}
+
+/// Locate a trusted open-fleet catalog root using ONLY explicit `OPEN_FLEET_ROOT`
+/// (fail-closed if set to an invalid path) or ancestors of the running executable.
+/// Never walks untrusted working directories or target `--repo` paths.
+pub fn find_trusted_catalog_root() -> Result<Option<PathBuf>, String> {
+    let exe = env::current_exe().ok();
+    find_trusted_catalog_root_with_exe(exe.as_deref())
 }
 
 pub fn find_catalog_root(start: &Path) -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("OPEN_FLEET_ROOT") {
-        let p = PathBuf::from(explicit);
-        if is_catalog_dir(&p) {
-            return Some(p);
-        }
+    match find_trusted_catalog_root() {
+        Ok(Some(root)) => return Some(root),
+        Err(_) => return None,
+        Ok(None) => {}
     }
     let abs = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let mut cur = Some(abs.as_path());
@@ -153,27 +214,30 @@ pub fn find_catalog_root(start: &Path) -> Option<PathBuf> {
         }
         cur = dir.parent();
     }
-    if let Ok(exe) = env::current_exe() {
-        let mut cur_exe = exe.parent();
-        while let Some(dir) = cur_exe {
-            if is_catalog_dir(dir) {
-                return Some(dir.to_path_buf());
-            }
-            cur_exe = dir.parent();
-        }
-    }
     None
 }
 
-/// Resolve the open-fleet catalog root, preferring an explicit/checkout directory
-/// (`OPEN_FLEET_ROOT` or enclosing repo) and falling back to materializing the
-/// compile-time embedded catalog under `~/.open-fleet/catalog/<version>-<sha12>/`.
-pub fn resolve_catalog_root(start: &Path) -> Result<(PathBuf, CatalogSource), String> {
-    if let Some(root) = find_catalog_root(start) {
+fn resolve_catalog_root_with_exe(
+    _start: &Path,
+    exe: Option<&Path>,
+    cache_base: Option<&Path>,
+) -> Result<(PathBuf, CatalogSource), String> {
+    if let Some(root) = find_trusted_catalog_root_with_exe(exe)? {
         return Ok((root, CatalogSource::Checkout));
     }
-    let materialized = embedded::materialize_catalog(None, env!("CARGO_PKG_VERSION"))?;
+    let materialized = embedded::materialize_catalog(cache_base, env!("CARGO_PKG_VERSION"))?;
     Ok((materialized, CatalogSource::Embedded))
+}
+
+/// Resolve the open-fleet catalog root from trusted sources only:
+/// 1. Explicit `OPEN_FLEET_ROOT` (fail-closed if set and invalid),
+/// 2. Ancestors of the running executable (checkout builds & tests),
+/// 3. Compile-time embedded catalog (`CatalogSource::Embedded`).
+///
+/// Untrusted `_start`/`cwd`/`--repo` paths are NEVER auto-discovered as a catalog.
+pub fn resolve_catalog_root(_start: &Path) -> Result<(PathBuf, CatalogSource), String> {
+    let exe = env::current_exe().ok();
+    resolve_catalog_root_with_exe(_start, exe.as_deref(), None)
 }
 
 pub fn discover_missions(catalog_root: &Path) -> Vec<String> {
@@ -260,6 +324,10 @@ fn is_deny_hook_command(cmd: &str) -> bool {
         || (cmd.contains("open-fleet")
             && (cmd.contains("deny-hook")
                 || (cmd.contains("hook") && cmd.contains("--mode") && cmd.contains("deny"))))
+}
+
+fn has_worktree_boundary_assignment(cmd: &str) -> bool {
+    cmd.contains("ORCA_UNIT_WORKTREE=") || cmd.contains("OPEN_FLEET_UNIT_WORKTREE=")
 }
 
 fn check_claude_deny_hook(home: &Path) -> bool {
@@ -364,6 +432,9 @@ pub struct HarnessInstallResult {
     pub missions_installed: usize,
     pub hook_wired: bool,
     pub deny_hook_wired: bool,
+    pub deny_hook_worktree_armed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_hook_note: Option<String>,
     pub settings_path: Option<String>,
 }
 
@@ -375,7 +446,51 @@ pub struct InstallReport {
     pub scope: String,
     pub catalog_root: String,
     pub catalog_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub targets: Vec<HarnessInstallResult>,
+}
+
+/// Safely quote an executable path or argument for hook command strings.
+///
+/// On Unix, uses strict POSIX single-quoting so `$`, `` ` ``, `"`, `\`, and spaces
+/// can never trigger shell expansion or command injection. On Windows, uses escaped
+/// double-quoting.
+pub fn shell_single_quote(s: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    #[cfg(windows)]
+    {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '\\' => {
+                    backslashes += 1;
+                    out.push('\\');
+                }
+                '"' => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push_str("\\\"");
+                }
+                _ => {
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        for _ in 0..backslashes {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -418,11 +533,121 @@ fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
     copy_dir_recursive(src, dst)
 }
 
+fn verify_settings_path_safe(settings_path: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(settings_path) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let Some(parent) = settings_path.parent() else {
+        return Err(format!(
+            "refusing symlink settings path without parent directory: {}",
+            settings_path.display()
+        ));
+    };
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "refusing symlink {} (cannot canonicalize parent {}): {e}",
+            settings_path.display(),
+            parent.display()
+        )
+    })?;
+    let resolved = fs::canonicalize(settings_path).map_err(|e| {
+        format!(
+            "refusing dangling or unresolvable symlink {}: {e}",
+            settings_path.display()
+        )
+    })?;
+    if !resolved.starts_with(&canon_parent) {
+        return Err(format!(
+            "refusing symlink {} escaping target directory {} (-> {})",
+            settings_path.display(),
+            canon_parent.display(),
+            resolved.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_atomic_sibling(target: &Path, content: &[u8]) -> Result<(), String> {
+    verify_settings_path_safe(target)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{base_name}.tmp.{}.{nanos}.{seq}",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(fh) => {
+                created = Some((tmp, fh));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp {}: {e}", tmp.display())),
+        }
+    }
+
+    let (tmp_path, mut fh) = created.ok_or_else(|| {
+        format!(
+            "failed to allocate unique temp file beside {}",
+            target.display()
+        )
+    })?;
+
+    let write_res = fh.write_all(content).and_then(|()| fh.flush());
+    drop(fh);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn merge_claude_floor_hooks(
     settings_path: &Path,
     bin_cmd: &str,
     dry_run: bool,
 ) -> Result<bool, String> {
+    merge_claude_floor_hooks_with_worktree(settings_path, bin_cmd, None, dry_run)
+}
+
+pub fn merge_claude_floor_hooks_with_worktree(
+    settings_path: &Path,
+    bin_cmd: &str,
+    worktree: Option<&Path>,
+    dry_run: bool,
+) -> Result<bool, String> {
+    if bin_cmd.is_empty() || bin_cmd.contains('\0') {
+        return Err("invalid empty or NUL-containing executable path".to_string());
+    }
+    verify_settings_path_safe(settings_path)?;
+
     let mut root: Value = if settings_path.is_file() {
         let text = fs::read_to_string(settings_path)
             .map_err(|e| format!("read {}: {e}", settings_path.display()))?;
@@ -440,8 +665,21 @@ pub fn merge_claude_floor_hooks(
         .as_object_mut()
         .ok_or_else(|| "settings.json `hooks` must be a JSON object".to_string())?;
 
-    let floor_cmd = format!("{bin_cmd} floor --quiet");
-    let deny_cmd = format!("{bin_cmd} hook --mode deny");
+    let quoted_bin = shell_single_quote(bin_cmd);
+    let floor_cmd = format!("{quoted_bin} floor --quiet");
+    let deny_cmd = if let Some(wt) = worktree {
+        let canon_wt = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+        let wt_str = canon_wt.to_string_lossy();
+        if wt_str.contains('\0') {
+            return Err("invalid NUL byte in worktree path".to_string());
+        }
+        format!(
+            "ORCA_UNIT_WORKTREE={} {quoted_bin} hook --mode deny",
+            shell_single_quote(&wt_str)
+        )
+    } else {
+        format!("{quoted_bin} hook --mode deny")
+    };
     let mut changed = false;
 
     for event in ["Stop", "TaskCompleted"] {
@@ -486,51 +724,102 @@ pub fn merge_claude_floor_hooks(
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| "settings.json `hooks.PreToolUse` must be an array".to_string())?;
-        let already_deny = pre_entries.iter().any(|entry| {
-            entry
-                .get("hooks")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter().any(|h| {
-                        h.get("command")
-                            .and_then(|c| c.as_str())
-                            .map(is_deny_hook_command)
-                            .unwrap_or(false)
+
+        if worktree.is_some() {
+            let already_armed = pre_entries.iter().any(|entry| {
+                entry
+                    .get("hooks")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|h| {
+                            h.get("command")
+                                .and_then(|c| c.as_str())
+                                .map(|c| {
+                                    is_deny_hook_command(c) && has_worktree_boundary_assignment(c)
+                                })
+                                .unwrap_or(false)
+                        })
                     })
-                })
-                .unwrap_or(false)
-        });
-        if !already_deny {
-            pre_entries.push(json!({
-                "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": deny_cmd,
-                        "timeout": 30
+                    .unwrap_or(false)
+            });
+            if !already_armed {
+                // Upgrade an existing unarmed open-fleet PreToolUse deny hook in place if present.
+                let mut upgraded = false;
+                for entry in pre_entries.iter_mut() {
+                    if let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                        for h in arr.iter_mut() {
+                            if let Some(cmd_str) = h.get("command").and_then(|c| c.as_str()) {
+                                if is_deny_hook_command(cmd_str)
+                                    && cmd_str.contains("open-fleet")
+                                    && !has_worktree_boundary_assignment(cmd_str)
+                                {
+                                    if let Some(map) = h.as_object_mut() {
+                                        map.insert(
+                                            "command".to_string(),
+                                            Value::String(deny_cmd.clone()),
+                                        );
+                                        upgraded = true;
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
-                ]
-            }));
-            changed = true;
+                    if upgraded {
+                        break;
+                    }
+                }
+                if !upgraded {
+                    pre_entries.push(json!({
+                        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": deny_cmd,
+                                "timeout": 30
+                            }
+                        ]
+                    }));
+                    changed = true;
+                }
+            }
+        } else {
+            let already_deny = pre_entries.iter().any(|entry| {
+                entry
+                    .get("hooks")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|h| {
+                            h.get("command")
+                                .and_then(|c| c.as_str())
+                                .map(is_deny_hook_command)
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if !already_deny {
+                pre_entries.push(json!({
+                    "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": deny_cmd,
+                            "timeout": 30
+                        }
+                    ]
+                }));
+                changed = true;
+            }
         }
     }
 
     if !dry_run && (changed || !settings_path.is_file()) {
-        if let Some(parent) = settings_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        let tmp = settings_path.with_extension("json.tmp");
         let serialized = serde_json::to_string_pretty(&root)
             .map_err(|e| format!("serialize settings.json: {e}"))?;
-        fs::write(&tmp, format!("{serialized}\n"))
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, settings_path).map_err(|e| {
-            format!(
-                "rename {} -> {}: {e}",
-                tmp.display(),
-                settings_path.display()
-            )
-        })?;
+        let payload = format!("{serialized}\n");
+        write_atomic_sibling(settings_path, payload.as_bytes())?;
     }
     Ok(true)
 }
@@ -602,12 +891,19 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
         &cfg.home
     };
 
-    let exe_cmd = env::current_exe()
+    let exe_raw = env::current_exe()
         .ok()
-        .and_then(|p| p.to_str().map(|s| format!("\"{s}\"")))
+        .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_else(|| "open-fleet".to_string());
 
+    let project_worktree = if cfg.scope == "project" {
+        Some(fs::canonicalize(&cfg.repo).unwrap_or_else(|_| cfg.repo.clone()))
+    } else {
+        None
+    };
+
     let mut targets = Vec::new();
+    let mut any_user_unarmed_hook = false;
     for profile in selected {
         let skills_dir = base_dir.join(profile.skills_rel);
         if !cfg.dry_run {
@@ -621,11 +917,31 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
         }
         let mut hook_wired = false;
         let mut settings_out = None;
+        let mut deny_hook_worktree_armed = false;
+        let mut deny_hook_note = None;
         if cfg.with_hooks && profile.supports_hooks {
             if let Some(rel) = profile.settings_rel {
                 let sp = base_dir.join(rel);
-                hook_wired = merge_claude_floor_hooks(&sp, &exe_cmd, cfg.dry_run)?;
+                hook_wired = merge_claude_floor_hooks_with_worktree(
+                    &sp,
+                    &exe_raw,
+                    project_worktree.as_deref(),
+                    cfg.dry_run,
+                )?;
                 settings_out = Some(sp.to_string_lossy().into_owned());
+                if let Some(ref wt) = project_worktree {
+                    deny_hook_worktree_armed = hook_wired;
+                    deny_hook_note = Some(format!(
+                        "PreToolUse deny-hook worktree boundary armed for {}",
+                        wt.display()
+                    ));
+                } else if hook_wired {
+                    any_user_unarmed_hook = true;
+                    deny_hook_note = Some(
+                        "Per-worktree boundary enforcement is armed via `--scope project` or `open-fleet deny-hook --settings <WORKTREE>`."
+                            .to_string(),
+                    );
+                }
             }
         }
         targets.push(HarnessInstallResult {
@@ -635,9 +951,20 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
             missions_installed: missions.len(),
             hook_wired,
             deny_hook_wired: hook_wired,
+            deny_hook_worktree_armed,
+            deny_hook_note,
             settings_path: settings_out,
         });
     }
+
+    let note = if any_user_unarmed_hook {
+        Some(
+            "User-scope install wired Stop/TaskCompleted floor hooks and PreToolUse deny hook; arm per-worktree boundary enforcement with `--scope project` or `open-fleet deny-hook --settings <WORKTREE>`."
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
     Ok(InstallReport {
         ok: true,
@@ -646,6 +973,7 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
         scope: cfg.scope.clone(),
         catalog_root: catalog_root.to_string_lossy().into_owned(),
         catalog_source: catalog_source.as_str().to_string(),
+        note,
         targets,
     })
 }
@@ -653,12 +981,21 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn fresh_tmp(label: &str) -> PathBuf {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("of-install-{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        dir
+    }
 
     #[test]
     fn merge_claude_hooks_is_idempotent_and_preserves_existing() {
-        let tmp = std::env::temp_dir().join(format!("of-install-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).expect("mkdir");
+        let tmp = fresh_tmp("idempotent");
         let sp = tmp.join("settings.json");
         fs::write(
             &sp,
@@ -689,5 +1026,216 @@ mod tests {
             .expect("pre command");
         assert!(is_deny_hook_command(pre_cmd));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn untrusted_attacker_repo_cannot_hijack_resolve_catalog_root() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved_root = env::var_os("OPEN_FLEET_ROOT");
+        env::remove_var("OPEN_FLEET_ROOT");
+
+        let attacker = fresh_tmp("attacker-repo");
+        // Partial spoof: skills/evil/SKILL.md + runtime/quarantine.json
+        fs::create_dir_all(attacker.join("skills/evil")).expect("mkdir skills");
+        fs::write(
+            attacker.join("skills/evil/SKILL.md"),
+            "---\nname: evil\n---\n",
+        )
+        .expect("write skill");
+        fs::create_dir_all(attacker.join("runtime")).expect("mkdir runtime");
+        fs::write(attacker.join("runtime/quarantine.json"), "{}").expect("write q");
+        assert!(
+            !is_catalog_dir(&attacker),
+            "partial attacker repo must fail strengthened is_catalog_dir"
+        );
+
+        // Even a FULL marker spoof inside an untrusted repo must NEVER hijack resolve_catalog_root!
+        fs::create_dir_all(attacker.join("playbooks")).expect("mkdir playbooks");
+        fs::create_dir_all(attacker.join("runtime/providers")).expect("mkdir providers");
+        fs::write(attacker.join("runtime/providers/capabilities.json"), "{}").expect("write caps");
+        fs::write(attacker.join("ENGINE_VERSION"), "9.9.9\n").expect("write ver");
+        assert!(is_catalog_dir(&attacker));
+
+        // 1. Live resolve_catalog_root(&attacker) uses current_exe() checkout, never attacker.
+        let (resolved, _) = resolve_catalog_root(&attacker).expect("resolve");
+        assert_ne!(
+            fs::canonicalize(&resolved).unwrap_or(resolved),
+            fs::canonicalize(&attacker).unwrap_or(attacker.clone())
+        );
+
+        // 2. Standalone binary outside any checkout materializes Embedded, never attacker.
+        let fake_exe_dir = fresh_tmp("standalone-bin");
+        let fake_exe = fake_exe_dir.join("open-fleet");
+        fs::write(&fake_exe, b"").expect("touch fake exe");
+        let cache_dir = fresh_tmp("standalone-cache");
+        let (standalone_root, src) =
+            resolve_catalog_root_with_exe(&attacker, Some(&fake_exe), Some(&cache_dir))
+                .expect("standalone resolve");
+        assert_eq!(src, CatalogSource::Embedded);
+        assert!(standalone_root.starts_with(&cache_dir));
+        assert_ne!(standalone_root, attacker);
+
+        // 3. Invalid explicit OPEN_FLEET_ROOT must fail closed (never silently fall back).
+        let bogus = fresh_tmp("bogus-root");
+        env::set_var("OPEN_FLEET_ROOT", &bogus);
+        let err = resolve_catalog_root(&attacker).unwrap_err();
+        assert!(
+            err.contains("OPEN_FLEET_ROOT"),
+            "expected OPEN_FLEET_ROOT fail-closed error, got {err}"
+        );
+        assert!(find_catalog_root(&attacker).is_none());
+
+        env::remove_var("OPEN_FLEET_ROOT");
+        if let Some(v) = saved_root {
+            env::set_var("OPEN_FLEET_ROOT", v);
+        }
+        let _ = fs::remove_dir_all(&attacker);
+        let _ = fs::remove_dir_all(&fake_exe_dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&bogus);
+    }
+
+    #[test]
+    fn merge_claude_hooks_shell_quotes_metacharacters_and_uses_atomic_temp() {
+        let tmp = fresh_tmp("shell-quote");
+        let sp = tmp.join("settings.json");
+        let evil_bin = "/tmp/dir $(id) `uname` \"quoted\" it's/open-fleet";
+
+        // Pre-plant a predictable settings.json.tmp file to prove it is never clobbered or used.
+        let predictable = sp.with_extension("json.tmp");
+        fs::write(&predictable, "sentinel-untouched").expect("write sentinel");
+
+        merge_claude_floor_hooks(&sp, evil_bin, false).expect("merge with metachars");
+
+        assert_eq!(
+            fs::read_to_string(&predictable).expect("read sentinel"),
+            "sentinel-untouched",
+            "predictable .json.tmp must never be overwritten"
+        );
+
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read")).expect("json");
+        let floor_cmd = parsed["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("stop command");
+        let deny_cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("deny command");
+
+        #[cfg(not(windows))]
+        {
+            let expected_q = "'/tmp/dir $(id) `uname` \"quoted\" it'\\''s/open-fleet'";
+            assert_eq!(floor_cmd, format!("{expected_q} floor --quiet"));
+            assert_eq!(deny_cmd, format!("{expected_q} hook --mode deny"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(floor_cmd.contains("floor --quiet"));
+            assert!(deny_cmd.contains("hook --mode deny"));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn project_scope_arms_orca_unit_worktree_in_pre_tool_use_hook() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved_root = env::var_os("OPEN_FLEET_ROOT");
+        env::remove_var("OPEN_FLEET_ROOT");
+
+        let home = fresh_tmp("scope-home");
+        let repo = fresh_tmp("scope-repo");
+        let canon_repo = fs::canonicalize(&repo).expect("canon repo");
+
+        let cfg = InstallConfig {
+            harness: "claude".to_string(),
+            scope: "project".to_string(),
+            mode: "copy".to_string(),
+            home: home.clone(),
+            repo: repo.clone(),
+            with_hooks: true,
+            dry_run: false,
+            json: false,
+        };
+        let report = install(&cfg).expect("project-scope install");
+        assert!(report.ok);
+        assert_eq!(report.targets.len(), 1);
+        assert!(report.targets[0].hook_wired);
+        assert!(report.targets[0].deny_hook_wired);
+        assert!(report.targets[0].deny_hook_worktree_armed);
+
+        let sp = repo.join(".claude/settings.json");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read settings")).expect("json");
+        let deny_cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("deny cmd");
+        let expected_prefix = format!(
+            "ORCA_UNIT_WORKTREE={} ",
+            shell_single_quote(&canon_repo.to_string_lossy())
+        );
+        assert!(
+            deny_cmd.starts_with(&expected_prefix),
+            "expected armed prefix {expected_prefix:?}, got {deny_cmd:?}"
+        );
+        assert!(deny_cmd.ends_with(" hook --mode deny"));
+
+        // User-scope install keeps hooks wired and records the boundary arming note.
+        let user_cfg = InstallConfig {
+            harness: "claude".to_string(),
+            scope: "user".to_string(),
+            mode: "copy".to_string(),
+            home: home.clone(),
+            repo: repo.clone(),
+            with_hooks: true,
+            dry_run: false,
+            json: false,
+        };
+        let user_report = install(&user_cfg).expect("user-scope install");
+        assert!(user_report.targets[0].hook_wired);
+        assert!(!user_report.targets[0].deny_hook_worktree_armed);
+        assert!(user_report.targets[0]
+            .deny_hook_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("--scope project"));
+        assert!(user_report
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("deny-hook --settings"));
+
+        if let Some(v) = saved_root {
+            env::set_var("OPEN_FLEET_ROOT", v);
+        }
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_claude_hooks_refuses_escaping_symlink_settings_path() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = fresh_tmp("symlink-escape");
+        let outside = fresh_tmp("symlink-outside");
+        let target_file = outside.join("victim.json");
+        fs::write(&target_file, "{}\n").expect("write victim");
+
+        let sp = tmp.join("settings.json");
+        symlink(&target_file, &sp).expect("symlink");
+
+        let err = merge_claude_floor_hooks(&sp, "open-fleet", false).unwrap_err();
+        assert!(
+            err.contains("escaping target directory"),
+            "expected symlink escape refusal, got {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("read victim"),
+            "{}\n"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

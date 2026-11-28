@@ -481,8 +481,8 @@ pub fn verify_signature(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if rec_digest != want_digest {
-        let got_pre = &rec_digest[..rec_digest.len().min(12)];
-        let want_pre = &want_digest[..want_digest.len().min(12)];
+        let got_pre: String = rec_digest.chars().take(12).collect();
+        let want_pre: String = want_digest.chars().take(12).collect();
         return Err(format!(
             "signature record binds inventory digest {got_pre}…, but the entries present digest to {want_pre}… — an entry was added, dropped or changed after signing"
         ));
@@ -1048,7 +1048,7 @@ fn cmd_receipt_inner(args: &ReceiptArgs) -> Result<i32, ReceiptErr> {
         })?;
         println!(
             "inventory: wrote the {RECEIPT_SCHEMA} receipt for {rel} (digest {}…, log index {}) to {}",
-            &signed[..signed.len().min(12)],
+            signed.chars().take(12).collect::<String>(),
             args.log_index,
             out_path.display()
         );
@@ -1056,4 +1056,23 @@ fn cmd_receipt_inner(args: &ReceiptArgs) -> Result<i32, ReceiptErr> {
         print!("{text}");
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h08_verify_signature_multibyte_utf8_digest_never_panics() {
+        let mut rec = Map::new();
+        rec.insert(
+            "inventory_sha256".to_string(),
+            Value::String("€€€€€€€€€€".to_string()),
+        );
+        let mut env_map = Map::new();
+        env_map.insert("record".to_string(), Value::Object(rec));
+        env_map.insert("sig_b64".to_string(), Value::String(String::new()));
+        let err = verify_signature(&env_map, &[], &[1u8; 32]).expect_err("must fail");
+        assert!(err.contains("€"), "{err}");
+    }
 }

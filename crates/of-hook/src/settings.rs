@@ -685,9 +685,28 @@ enum ParsedHookKind {
         hook_path: String,
     },
     Native {
+        raw_bin_path: PathBuf,
         bin_path: PathBuf,
         sub_args: Vec<String>,
     },
+}
+
+fn path_basename_any_sep(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
+}
+
+fn has_path_sep(s: &str) -> bool {
+    s.contains('/') || s.contains('\\')
+}
+
+fn is_abs_any_platform(s: &str) -> bool {
+    Path::new(s).is_absolute()
+        || s.starts_with('/')
+        || s.starts_with('\\')
+        || (s.len() >= 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && matches!(s.as_bytes()[2], b'/' | b'\\'))
 }
 
 struct ParsedHook {
@@ -801,12 +820,17 @@ fn parse_registered_hook(
 
     if shell.is_none()
         && !rest.is_empty()
-        && rest[0].rsplit('/').next() == Some("open-fleet")
+        && matches!(
+            path_basename_any_sep(&rest[0])
+                .to_ascii_lowercase()
+                .as_str(),
+            "open-fleet" | "open-fleet.exe"
+        )
         && is_native_subcommand(&rest[1..])
     {
-        let bin = if Path::new(&rest[0]).is_absolute() {
+        let bin = if is_abs_any_platform(&rest[0]) {
             PathBuf::from(&rest[0])
-        } else if rest[0].contains('/') {
+        } else if has_path_sep(&rest[0]) {
             wt_base().join(&rest[0])
         } else {
             which_in_path(&rest[0], env::var("PATH").ok().as_deref()).ok_or_else(|| {
@@ -834,6 +858,7 @@ fn parse_registered_hook(
         return Ok(ParsedHook {
             assigns,
             kind: ParsedHookKind::Native {
+                raw_bin_path: bin,
                 bin_path: resolved,
                 sub_args: rest[1..].to_vec(),
             },
@@ -884,7 +909,7 @@ fn interp_nodes_rec(
     if p_str.starts_with('/') {
         parts.push("/".to_string());
     }
-    for seg in p_str.split('/') {
+    for seg in p_str.split(['/', '\\']) {
         if !seg.is_empty() {
             parts.push(seg.to_string());
         }
@@ -970,7 +995,69 @@ fn worker_controls_interp(node: &Path, st: &fs::Metadata) -> bool {
     #[cfg(not(unix))]
     {
         let _ = (node, st);
+        // Fail closed on non-Unix platforms where POSIX ownership/mode custody checks
+        // cannot be verified.
+        true
+    }
+}
+
+fn sound_lane_provenance() -> bool {
+    for key in ["OPEN_FLEET_PROVENANCE", "ORCA_PROVENANCE"] {
+        if let Ok(val) = env::var(key) {
+            if matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "ci" | "mcp" | "sdk" | "dispatch"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn native_bin_unsafe_custody(
+    node: &Path,
+    st: &fs::Metadata,
+    is_final_bin: bool,
+    strict_sound: bool,
+) -> bool {
+    if st.file_type().is_symlink() {
+        return false;
+    }
+    if strict_sound {
+        return worker_controls_interp(node, st);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        let uid = st.uid();
+        // Refuse any component owned by an unprivileged third-party user.
+        if uid != 0 && uid != euid {
+            return true;
+        }
+        let mode = st.mode();
+        if is_final_bin {
+            // Final hook executable must never be group- or world-writable.
+            if (mode & 0o022) != 0 {
+                return true;
+            }
+        } else {
+            // Ancestor directories must not be world-writable unless sticky (e.g. /tmp),
+            // and root-owned non-sticky ancestors must not be group-writable.
+            if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+                return true;
+            }
+            if uid == 0 && (mode & 0o020) != 0 && (mode & 0o1000) == 0 {
+                return true;
+            }
+        }
         false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (node, st, is_final_bin);
+        true
     }
 }
 
@@ -1064,12 +1151,55 @@ fn build_probe_argv(
             };
             Ok((vec![exe, hook_path.clone()], penv))
         }
-        ParsedHookKind::Native { bin_path, sub_args } => {
-            if path_in_fence(bin_path, &fence) {
+        ParsedHookKind::Native {
+            raw_bin_path,
+            bin_path,
+            sub_args,
+        } => {
+            if !is_executable_file(bin_path) {
                 return Err(format!(
-                    "the registered open-fleet binary '{}' lies inside the worktree boundary '{}'",
-                    bin_path.display(),
+                    "the registered open-fleet binary '{}' is not an executable file",
+                    raw_bin_path.display()
+                ));
+            }
+            let abs_bin = if raw_bin_path.is_absolute() {
+                raw_bin_path.clone()
+            } else {
+                env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("/"))
+                    .join(raw_bin_path)
+            };
+            let hops = interp_nodes(&abs_bin.to_string_lossy()).map_err(|err| {
+                format!(
+                    "the registered open-fleet binary '{}' cannot be resolved safely ({err})",
+                    raw_bin_path.display()
+                )
+            })?;
+            let inside = path_in_fence(bin_path, &fence)
+                || hops.iter().any(|(n, _)| {
+                    path_in_fence(n, &fence)
+                        || path_in_fence(&realpath_or_self(&n.to_string_lossy()), &fence)
+                });
+            if inside {
+                return Err(format!(
+                    "the registered open-fleet binary '{}' lies inside the worktree boundary '{}'; a binary or symlink the worker can write arms nothing",
+                    raw_bin_path.display(),
                     fence.display()
+                ));
+            }
+            let strict_sound = sound_lane_provenance();
+            let last_idx = hops.len().saturating_sub(1);
+            if let Some((bad, _)) = hops.iter().enumerate().find_map(|(idx, (n, st))| {
+                if native_bin_unsafe_custody(n, st, idx == last_idx, strict_sound) {
+                    Some((n, st))
+                } else {
+                    None
+                }
+            }) {
+                return Err(format!(
+                    "the registered open-fleet binary '{}' fails executable custody at '{}'; a binary the worker can write or swap arms nothing",
+                    raw_bin_path.display(),
+                    bad.display()
                 ));
             }
             let mut argv = vec![bin_path.to_string_lossy().into_owned()];
@@ -2041,5 +2171,99 @@ mod tests {
         let missing_ro =
             run_verify_settings(&[OsString::from(&settings_file), OsString::from("--readonly")]);
         assert_eq!(missing_ro, 2);
+    }
+
+    #[test]
+    fn native_hook_enforces_custody_symlink_hops_and_windows_exe_parsing() {
+        let tmp = TempDir::new("native-custody");
+        let wt = tmp.path().join("wt");
+        let ext = tmp.path().join("ext");
+        fs::create_dir_all(&wt).expect("wt");
+        fs::create_dir_all(&ext).expect("ext");
+
+        // 1. Native binary symlink placed inside the worktree must be refused before canonicalization.
+        let outside_bin = ext.join("open-fleet");
+        fs::write(&outside_bin, b"#!/bin/sh\nexit 0\n").expect("write bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&outside_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+            std::os::unix::fs::symlink(&outside_bin, wt.join("open-fleet")).expect("symlink");
+        }
+
+        let parsed_symlink = ParsedHook {
+            assigns: BTreeMap::new(),
+            kind: ParsedHookKind::Native {
+                raw_bin_path: wt.join("open-fleet"),
+                bin_path: fs::canonicalize(&outside_bin).unwrap_or_else(|_| outside_bin.clone()),
+                sub_args: vec!["deny-hook".to_string()],
+            },
+        };
+        let err_symlink =
+            build_probe_argv(&parsed_symlink, &wt.to_string_lossy(), &BTreeMap::new()).unwrap_err();
+        assert!(
+            err_symlink.contains("worktree boundary") || err_symlink.contains("worker-controlled"),
+            "expected symlink-in-worktree refusal, got: {err_symlink}"
+        );
+
+        // 2. World-writable native binary outside the worktree must be refused by custody check,
+        //    and a user-owned 0755 binary outside the worktree is accepted locally (matching
+        //    Homebrew / ~/.local/bin) while strict sound-lane custody still refuses it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ww_bin = ext.join("open-fleet-ww");
+            fs::write(&ww_bin, b"#!/bin/sh\nexit 0\n").expect("write ww bin");
+            fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o777)).expect("chmod 777");
+            let parsed_ww = ParsedHook {
+                assigns: BTreeMap::new(),
+                kind: ParsedHookKind::Native {
+                    raw_bin_path: ww_bin.clone(),
+                    bin_path: fs::canonicalize(&ww_bin).unwrap_or_else(|_| ww_bin.clone()),
+                    sub_args: vec!["hook".to_string(), "--mode".to_string(), "deny".to_string()],
+                },
+            };
+            let err_ww =
+                build_probe_argv(&parsed_ww, &wt.to_string_lossy(), &BTreeMap::new()).unwrap_err();
+            assert!(
+                err_ww.contains("fails executable custody"),
+                "expected world-writable custody refusal, got: {err_ww}"
+            );
+            let meta = fs::metadata(&outside_bin).expect("meta");
+            assert!(
+                native_bin_unsafe_custody(&outside_bin, &meta, true, true),
+                "strict sound-lane custody must still refuse non-root binary"
+            );
+        }
+
+        // 3. Windows open-fleet.exe basename and backslash path separator helpers + parse_registered_hook.
+        assert_eq!(
+            path_basename_any_sep(r"C:\Program Files\open-fleet\open-fleet.exe"),
+            "open-fleet.exe"
+        );
+        assert!(has_path_sep(r"bin\open-fleet.exe"));
+        assert!(is_abs_any_platform(r"C:\bin\open-fleet.exe"));
+
+        let exe_file = ext.join("open-fleet.exe");
+        fs::write(&exe_file, b"fake-exe-bytes").expect("exe");
+        let exe_digest = sha256_file(&exe_file).expect("sha");
+        let digests = SelfDigests {
+            script_path: None,
+            script_digest: None,
+            exe_path: Some(exe_file.clone()),
+            exe_digest: Some(exe_digest),
+        };
+        let cmd = format!(
+            "{} hook --mode deny",
+            shlex_quote(&exe_file.to_string_lossy())
+        );
+        let parsed_win = parse_registered_hook(
+            &cmd,
+            &wt.join(".claude/settings.json"),
+            &BTreeMap::new(),
+            &digests,
+        )
+        .expect("open-fleet.exe must be accepted as Native hook");
+        assert!(matches!(parsed_win.kind, ParsedHookKind::Native { .. }));
     }
 }

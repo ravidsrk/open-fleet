@@ -61,14 +61,77 @@ jobs:
           python3 -I scripts/rust_verify_oracle.py
           python3 -I scripts/rust_deny_hook_oracle.py
           python3 -I scripts/rust_product_oracle.py
-      - name: Smoke test launcher and CLI packaging
+      - name: Smoke test launcher, cutover scripts, and CLI packaging
         run: |
           set -euo pipefail
+          sh -n scripts/install-engine.sh
+          sh -n scripts/open-fleet
+          sh -n runtime/scripts/verify-gate.sh
+          node --check cli/bin/open-fleet.js
           scripts/open-fleet --version
           node cli/bin/open-fleet.js --version
           scripts/open-fleet doctor --json
+          scripts/open-fleet init --with-hooks --dry-run --json
+          scripts/open-fleet init --no-hooks --dry-run --json
           TMP_HOME="$(mktemp -d)"
           trap 'rm -rf "$TMP_HOME"' EXIT
           scripts/open-fleet init --harness claude,cursor,codex,gemini --home "$TMP_HOME" --json
           test -L "$TMP_HOME/.claude/skills/ship-it"
           test -f "$TMP_HOME/.claude/settings.json"
+          # Verify verify-gate.sh fails closed (exit 2) under monitor mode even if verifier fails
+          set +e
+          SHELLOPTS=monitor ORCA_MANIFEST=/nonexistent-manifest-smoke ORCA_EVENT=task_completed runtime/scripts/verify-gate.sh
+          vg_rc=$?
+          set -e
+          test "$vg_rc" -eq 2
+      - name: Verify static musl Linux build
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+          RUSTFLAGS="-C target-feature=+crt-static" \
+            cargo build --release --locked --target x86_64-unknown-linux-musl -p of-cli
+          MUSL_BIN="target/x86_64-unknown-linux-musl/release/open-fleet"
+          file "$MUSL_BIN"
+          if ldd "$MUSL_BIN" 2>&1 | grep -Eq 'libc\.so|libgcc_s\.so'; then
+            echo "::error::musl binary is unexpectedly dynamically linked!"
+            ldd "$MUSL_BIN" || true
+            exit 1
+          fi
+          "$MUSL_BIN" --version
+          "$MUSL_BIN" demo --json | grep -q '"verifier_caught_gamed_manifest": true'
+
+  cross-platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo workspace tests on ${{ matrix.os }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+      - name: Build and smoke-test native binary on ${{ matrix.os }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p of-cli
+          EXT=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          BIN="target/release/open-fleet$EXT"
+          "$BIN" --version
+          "$BIN" doctor --json
+          "$BIN" demo --json | grep -q '"verifier_caught_gamed_manifest": true'
+          "$BIN" init --with-hooks --dry-run --json
+          "$BIN" init --no-hooks --dry-run --json

@@ -1,16 +1,17 @@
 //! Native Rust port of `open_fleet/solo_review.py`:
 //! honest, build-blind solo-developer review lane using in-process `diff_scope` + `of_floor`.
 
-use crate::diff_scope::scope_to_json;
+use crate::diff_scope::{scope_range_to_json, scope_to_json};
+use crate::verify::authority::strip_windows_verbatim_prefix;
 use chrono::Utc;
-use of_common::gitexec::run_git_repo;
+use of_common::gitexec::{base_commit, driver_blanks, run_git_repo};
 use of_floor::{evaluate as eval_floor, FloorConfig};
 use of_install::{which, HARNESS_PROFILES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const SCHEMA_VERSION: &str = "open-fleet-solo-review/v1";
@@ -25,28 +26,218 @@ struct GitMeta {
     diff_stat: String,
 }
 
-fn git_info(repo: &Path, base: &str) -> GitMeta {
+fn is_valid_commit_hex(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_git_ref(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains('\0')
+        || value.contains('\n')
+        || value.contains('\r')
+    {
+        return Err(format!(
+            "invalid {label} {value:?}: option-shaped or control characters refused"
+        ));
+    }
+    Ok(())
+}
+
+fn confine_contract_path(repo_canon: &Path, raw: &str) -> Result<(PathBuf, String), String> {
+    let raw_p = PathBuf::from(raw);
+    if !raw_p.is_absolute()
+        && raw_p
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "contract_path escapes repository root (parent-dir traversal refused): {raw:?}"
+        ));
+    }
+    let joined = if raw_p.is_absolute() {
+        raw_p
+    } else {
+        repo_canon.join(raw_p)
+    };
+    let canon = fs::canonicalize(&joined).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("contract file not found: {}", joined.display())
+        } else {
+            format!("cannot resolve contract file {}: {e}", joined.display())
+        }
+    })?;
+    if !canon.starts_with(repo_canon) {
+        return Err(format!(
+            "contract_path {} escapes repository root {}",
+            raw,
+            repo_canon.display()
+        ));
+    }
+    if !canon.is_file() {
+        return Err(format!("contract file not found: {}", canon.display()));
+    }
+    let rel = canon
+        .strip_prefix(repo_canon)
+        .map_err(|_| format!("contract_path {} escapes repository root", raw))?;
+    let rel_posix = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((canon, rel_posix))
+}
+
+fn read_manifest_head_sha(repo: &Path, manifest_arg: &str) -> Result<String, String> {
+    let raw_p = PathBuf::from(manifest_arg);
+    let mpath = if raw_p.is_absolute() {
+        raw_p
+    } else {
+        repo.join(raw_p)
+    };
+    let text = fs::read_to_string(&mpath)
+        .map_err(|e| format!("cannot read manifest {}: {e}", mpath.display()))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid manifest JSON {}: {e}", mpath.display()))?;
+    let head = val
+        .get("head_sha")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if !is_valid_commit_hex(head) {
+        return Err(format!(
+            "manifest {} is missing a valid 40- or 64-hex head_sha",
+            mpath.display()
+        ));
+    }
+    let spec = format!("{head}^{{commit}}");
+    let out = run_git_repo(
+        repo,
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+        &[],
+    )?;
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.code != 0 || resolved.is_empty() {
+        return Err(format!(
+            "manifest head_sha {head:?} does not resolve to a commit in {}",
+            repo.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn stage_pinned_checkout(repo: &Path, head_sha: &str) -> Result<tempfile::TempDir, String> {
+    let common_out = run_git_repo(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[],
+    )?;
+    let common_raw = String::from_utf8_lossy(&common_out.stdout)
+        .trim()
+        .to_string();
+    if common_out.code != 0 || common_raw.is_empty() {
+        return Err(
+            "cannot locate source repository object store for pinned floor-guard".to_string(),
+        );
+    }
+    let fmt_out = run_git_repo(repo, &["rev-parse", "--show-object-format"], &[])?;
+    let obj_fmt = String::from_utf8_lossy(&fmt_out.stdout).trim().to_string();
+    let mut common_path = PathBuf::from(&common_raw);
+    if !common_path.is_absolute() {
+        common_path = repo.join(common_path);
+    }
+    let objects = fs::canonicalize(common_path.join("objects"))
+        .unwrap_or_else(|_| common_path.join("objects"));
+    let obj_clean = strip_windows_verbatim_prefix(&objects.to_string_lossy());
+    if obj_clean.contains('\n') || obj_clean.contains('\r') || obj_clean.contains('\0') {
+        return Err("object store path contains control/newline characters".to_string());
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix("of-solo-pinned-")
+        .tempdir()
+        .map_err(|e| format!("failed to create pinned checkout tempdir: {e}"))?;
+
+    let init_args: Vec<&str> = if !obj_fmt.is_empty() && obj_fmt != "sha1" {
+        vec!["init", "-q", "--object-format", &obj_fmt]
+    } else {
+        vec!["init", "-q"]
+    };
+    let init_res = run_git_repo(tmp.path(), &init_args, &[])?;
+    if init_res.code != 0 {
+        return Err(format!(
+            "git init failed for pinned checkout: {}",
+            String::from_utf8_lossy(&init_res.stderr).trim()
+        ));
+    }
+
+    let alt = tmp.path().join(".git/objects/info/alternates");
+    if let Some(parent) = alt.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&alt, format!("{obj_clean}\n")).map_err(|e| e.to_string())?;
+
+    let blanks = driver_blanks(repo)?;
+    let co_res = run_git_repo(
+        tmp.path(),
+        &["checkout", "-q", "--detach", head_sha],
+        &blanks,
+    )?;
+    if co_res.code != 0 {
+        return Err(format!(
+            "cannot check out pinned manifest head_sha {head_sha}: {}",
+            String::from_utf8_lossy(&co_res.stderr).trim()
+        ));
+    }
+    Ok(tmp)
+}
+
+fn git_info(repo: &Path, base: &str, pinned_head: Option<&str>) -> GitMeta {
+    let blanks = driver_blanks(repo).unwrap_or_default();
     let run_s = |args: &[&str]| -> String {
-        run_git_repo(repo, args, &[])
+        run_git_repo(repo, args, &blanks)
             .ok()
             .filter(|o| o.code == 0)
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     };
+    let head_target = pinned_head.unwrap_or("HEAD");
     let base_spec = format!("{base}^{{commit}}");
-    let range = format!("{base}...HEAD");
-    let files_raw = run_s(&["diff", "--name-only", "--no-renames", &range]);
+    let head_commit_spec = format!("{head_target}^{{commit}}");
+    let head_tree_spec = format!("{head_target}^{{tree}}");
+    let range = format!("{base}...{head_target}");
+    let files_raw = run_s(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        &range,
+        "--",
+    ]);
     let changed_files: Vec<String> = files_raw
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
     GitMeta {
-        head_sha: run_s(&["rev-parse", "HEAD"]),
-        tree_sha: run_s(&["rev-parse", "HEAD^{tree}"]),
-        base_sha: run_s(&["rev-parse", &base_spec]),
+        head_sha: run_s(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &head_commit_spec,
+        ]),
+        tree_sha: run_s(&["rev-parse", "--verify", "--end-of-options", &head_tree_spec]),
+        base_sha: run_s(&["rev-parse", "--verify", "--end-of-options", &base_spec]),
         changed_files,
-        diff_stat: run_s(&["diff", "--stat", &range]),
+        diff_stat: run_s(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            &range,
+            "--",
+        ]),
     }
 }
 
@@ -204,9 +395,35 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
             "base ref is required (e.g. origin/main or an integration BASE branch)".to_string(),
         );
     }
+    validate_git_ref("base ref", base_ref)?;
 
-    // 1. Native in-process diff_scope
-    let (ds_code, scope_data) = scope_to_json(&args.repo, Some(base_ref), false);
+    let repo_canon = fs::canonicalize(&args.repo)
+        .map_err(|e| format!("cannot canonicalize repo {}: {e}", args.repo.display()))?;
+
+    let mut criteria_text = String::new();
+    let mut contract_digest = String::new();
+    let mut contract_rel_source = String::new();
+    if !args.contract_path.trim().is_empty() {
+        let (cpath, rel_posix) = confine_contract_path(&repo_canon, args.contract_path.trim())?;
+        let raw_bytes =
+            fs::read(&cpath).map_err(|e| format!("cannot read {}: {e}", cpath.display()))?;
+        contract_digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw_bytes)));
+        criteria_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        contract_rel_source = rel_posix;
+    }
+
+    let pinned_head = if !args.manifest.trim().is_empty() {
+        Some(read_manifest_head_sha(&repo_canon, args.manifest.trim())?)
+    } else {
+        None
+    };
+
+    // 1. Native in-process diff_scope (pinned to base..head_sha when manifest is supplied)
+    let (ds_code, scope_data) = if let Some(ref head_sha) = pinned_head {
+        scope_range_to_json(&repo_canon, Some(base_ref), head_sha, false)
+    } else {
+        scope_to_json(&repo_canon, Some(base_ref), false)
+    };
     let flags_obj = scope_data.get("flags").and_then(|v| v.as_object());
     let flag_true = |f: &str| {
         flags_obj
@@ -225,15 +442,28 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
         .filter(|&f| flag_true(f))
         .collect();
 
-    // 2. Native in-process floor_guard
-    let fg = eval_floor(&FloorConfig {
-        base: Some(base_ref.to_string()),
-        constraints: "CONSTRAINTS.md".to_string(),
-        waivers: "docs/DECISIONS.md".to_string(),
-        repo: args.repo.clone(),
-        quiet: true,
-        json: true,
-    });
+    // 2. Native in-process floor_guard (pinned to base..head_sha when manifest is supplied)
+    let fg = if let Some(ref head_sha) = pinned_head {
+        let base_res = base_commit(&repo_canon, Some(base_ref))?;
+        let pinned_tmp = stage_pinned_checkout(&repo_canon, head_sha)?;
+        eval_floor(&FloorConfig {
+            base: Some(base_res.commit),
+            constraints: "CONSTRAINTS.md".to_string(),
+            waivers: "docs/DECISIONS.md".to_string(),
+            repo: pinned_tmp.path().to_path_buf(),
+            quiet: true,
+            json: true,
+        })
+    } else {
+        eval_floor(&FloorConfig {
+            base: Some(base_ref.to_string()),
+            constraints: "CONSTRAINTS.md".to_string(),
+            waivers: "docs/DECISIONS.md".to_string(),
+            repo: repo_canon.clone(),
+            quiet: true,
+            json: true,
+        })
+    };
     let floor_ok = fg.exit_code == 0;
     let floor_output = if fg.findings.is_empty() {
         if floor_ok {
@@ -249,25 +479,8 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
             .join("\n")
     };
 
-    // 3. Git metadata + optional frozen contract digest
-    let git_meta = git_info(&args.repo, base_ref);
-    let mut criteria_text = String::new();
-    let mut contract_digest = String::new();
-    if !args.contract_path.trim().is_empty() {
-        let raw_p = PathBuf::from(args.contract_path.trim());
-        let cpath = if raw_p.is_absolute() {
-            raw_p
-        } else {
-            args.repo.join(raw_p)
-        };
-        if !cpath.is_file() {
-            return Err(format!("contract file not found: {}", cpath.display()));
-        }
-        let raw_bytes =
-            fs::read(&cpath).map_err(|e| format!("cannot read {}: {e}", cpath.display()))?;
-        contract_digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw_bytes)));
-        criteria_text = String::from_utf8_lossy(&raw_bytes).into_owned();
-    }
+    // 3. Git metadata (pinned to head_sha when manifest is supplied)
+    let git_meta = git_info(&repo_canon, base_ref, pinned_head.as_deref());
 
     // 4. Honest lighting eligibility
     let scope_err = scope_data.get("error").and_then(|v| v.as_str());
@@ -386,10 +599,10 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
         if args.no_gh {
             cmd_args.push("--no-gh".to_string());
         }
-        if !args.contract_path.trim().is_empty() && !contract_digest.is_empty() {
+        if !contract_rel_source.is_empty() && !contract_digest.is_empty() {
             cmd_args.extend([
                 "--contract-source".to_string(),
-                args.contract_path.trim().to_string(),
+                contract_rel_source.clone(),
                 "--contract-digest".to_string(),
                 contract_digest.clone(),
             ]);
@@ -478,4 +691,209 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
         "packet_out": if args.packet_out.trim().is_empty() { Value::Null } else { json!(args.packet_out.trim()) },
         "verify": verify_result,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn git_ok(repo: &Path, args: &[&str]) -> String {
+        let out = run_git_repo(repo, args, &[]).expect("git");
+        assert_eq!(
+            out.code,
+            0,
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo(dir: &Path) -> String {
+        git_ok(dir, &["init", "-q", "-b", "main"]);
+        fs::write(dir.join("app.py"), "def add(a, b):\n    return a + b\n").expect("write");
+        git_ok(dir, &["add", "-A"]);
+        git_ok(
+            dir,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        git_ok(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn h04_confines_contract_path_and_rejects_option_base() {
+        let tmp = TempDir::new().expect("tmp");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir");
+        let base_sha = init_repo(&repo);
+
+        let outside = tmp.path().join("outside-secret.md");
+        fs::write(&outside, "# Secret\n").expect("write");
+        let inside = repo.join("spec.md");
+        fs::write(&inside, "# Spec\n- AC-1: ok\n").expect("write");
+
+        let mk_args = |base: &str, contract: &str| SoloReviewArgs {
+            base: base.to_string(),
+            root: tmp.path().to_path_buf(),
+            repo: repo.clone(),
+            contract_path: contract.to_string(),
+            builder_harness: String::new(),
+            manifest: String::new(),
+            lighting: "auto".to_string(),
+            nc_command: String::new(),
+            no_gh: true,
+            transcript_out: String::new(),
+            transcript_key: String::new(),
+            packet_out: String::new(),
+        };
+
+        // Option-like base rejected.
+        assert!(run_solo_review(&mk_args("--all", "")).is_err());
+        // Absolute path outside repo rejected.
+        assert!(run_solo_review(&mk_args(&base_sha, &outside.to_string_lossy())).is_err());
+        // Parent-dir traversal rejected.
+        assert!(run_solo_review(&mk_args(&base_sha, "../outside-secret.md")).is_err());
+
+        // Symlink inside repo escaping outside repo rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("link-spec.md")).expect("symlink");
+            assert!(run_solo_review(&mk_args(&base_sha, "link-spec.md")).is_err());
+        }
+
+        // Valid relative and absolute in-repo contract paths succeed.
+        assert!(run_solo_review(&mk_args(&base_sha, "spec.md")).is_ok());
+        assert!(run_solo_review(&mk_args(&base_sha, &inside.to_string_lossy())).is_ok());
+    }
+
+    #[test]
+    fn h04_manifest_pins_diff_scope_floor_guard_and_lighting_to_head_sha() {
+        let tmp = TempDir::new().expect("tmp");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir");
+        let base_sha = init_repo(&repo);
+
+        // Commit B (manifest.head_sha): touches AUTH surface AND adds a floor-guard violation!
+        fs::write(
+            repo.join("auth_guard.py"),
+            "def authorize(tok):\n    return bool(tok)  # no\x71a\n",
+        )
+        .expect("write");
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "commit B with AUTH and floor violation",
+            ],
+        );
+        let commit_b = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Commit C (current HEAD): removes auth_guard.py so unpinned HEAD looks completely clean!
+        fs::remove_file(repo.join("auth_guard.py")).expect("rm");
+        fs::write(
+            repo.join("app.py"),
+            "def add(a, b):\n    return a + b + 0\n",
+        )
+        .expect("write");
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "commit C clean decoy HEAD",
+            ],
+        );
+
+        let manifest_path = tmp.path().join("m.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&json!({
+                "unit": "u1",
+                "head_sha": commit_b,
+                "base_sha": base_sha,
+            }))
+            .unwrap(),
+        )
+        .expect("write manifest");
+
+        // Auto lighting with manifest pinned to commit B must inspect base..B (not clean HEAD C):
+        // - AUTH must be triggered in diff_scope
+        // - floor_guard must FAIL on commit B's silenced checker
+        // - effective lighting must be "lit" (not dark-eligible)
+        let res = run_solo_review(&SoloReviewArgs {
+            base: base_sha.clone(),
+            root: tmp.path().to_path_buf(),
+            repo: repo.clone(),
+            contract_path: String::new(),
+            builder_harness: String::new(),
+            manifest: manifest_path.to_string_lossy().into_owned(),
+            lighting: "auto".to_string(),
+            nc_command: "pytest".to_string(),
+            no_gh: true,
+            transcript_out: String::new(),
+            transcript_key: String::new(),
+            packet_out: String::new(),
+        })
+        .expect("run_solo_review");
+
+        assert_eq!(res["git"]["head_sha"].as_str(), Some(commit_b.as_str()));
+        assert_eq!(res["lighting"]["effective"].as_str(), Some("lit"));
+        assert_eq!(res["lighting"]["dark_eligible"].as_bool(), Some(false));
+        let lit = res["diff_scope"]["lit_required_triggers"]
+            .as_array()
+            .expect("array");
+        assert!(lit.iter().any(|v| v.as_str() == Some("AUTH")), "{lit:?}");
+        assert_eq!(
+            res["floor_guard"]["ok"].as_bool(),
+            Some(false),
+            "floor_guard must evaluate commit B, not clean decoy HEAD C: {}",
+            res["floor_guard"]
+        );
+
+        // Forcing dark-eligible on pinned commit B must fail closed!
+        let forced = run_solo_review(&SoloReviewArgs {
+            base: base_sha,
+            root: tmp.path().to_path_buf(),
+            repo,
+            contract_path: String::new(),
+            builder_harness: String::new(),
+            manifest: manifest_path.to_string_lossy().into_owned(),
+            lighting: "dark-eligible".to_string(),
+            nc_command: "pytest".to_string(),
+            no_gh: true,
+            transcript_out: String::new(),
+            transcript_key: String::new(),
+            packet_out: String::new(),
+        });
+        assert!(
+            forced.is_err(),
+            "dark-eligible must fail closed on AUTH commit B"
+        );
+    }
 }

@@ -10,8 +10,8 @@ pub mod sig;
 use crate::base64_codec::{decode_strict, encode as b64_encode};
 use crate::diff_scope::is_test_path;
 use crate::dispatch_sign::{
-    canonical_record, publickey_bytes, read_seed, sign_bytes, verify_bytes, RECORD_FIELDS,
-    TOOLCHAIN_FILES, TRANSCRIPT_FIELDS,
+    canonical_record, current_engine_binary_sha256, find_scripts_dir, publickey_bytes, read_seed,
+    sign_bytes, verify_bytes, RECORD_FIELDS, TOOLCHAIN_FILES, TRANSCRIPT_FIELDS,
 };
 use crate::inventory::{
     find_signature, parse_receipt, resolve_entry, signer_id, verify_signature, RECEIPT_FIELDS,
@@ -1956,14 +1956,34 @@ fn check_redaction(ctx: &mut VerifyCtx, m: &mut EvidenceManifest) -> Vec<String>
     errs
 }
 
+pub fn normalize_base_ref(base: &str) -> (String, String) {
+    let b = base.trim();
+    if b.is_empty() || b.starts_with('-') {
+        return (b.to_string(), b.to_string());
+    }
+    let is_full_hex = (b.len() == 40 || b.len() == 64) && b.bytes().all(|c| c.is_ascii_hexdigit());
+    if is_full_hex {
+        return (b.to_ascii_lowercase(), b.to_string());
+    }
+    if let Some(short) = b.strip_prefix("refs/remotes/") {
+        return (b.to_string(), short.to_string());
+    }
+    if b.starts_with("refs/") {
+        return (b.to_string(), b.to_string());
+    }
+    if b.starts_with("origin/") {
+        return (format!("refs/remotes/{b}"), b.to_string());
+    }
+    (format!("refs/remotes/origin/{b}"), format!("origin/{b}"))
+}
+
 fn check_ancestry(ctx: &VerifyCtx, m: &Value, base: Option<&str>) -> Vec<String> {
     let Some(b) = base.filter(|s| !s.is_empty()) else {
         return vec![
             "NOTE: --base not given — ancestry check skipped (pre-merge/offline)".to_string(),
         ];
     };
-    let shown = format!("origin/{b}");
-    let full_ref = format!("refs/remotes/origin/{b}");
+    let (full_ref, shown) = normalize_base_ref(b);
     let (tip_opt, _, why_opt) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         let why = format!("{full_ref} {}", why_opt.unwrap_or_default());
@@ -2012,7 +2032,8 @@ fn check_base_binding(
         }
         return Vec::new();
     };
-    let (tip_opt, _, _) = ctx.anchor_commit(&format!("refs/remotes/origin/{b}"));
+    let (full_ref, shown) = normalize_base_ref(b);
+    let (tip_opt, _, _) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         return Vec::new();
     };
@@ -2021,9 +2042,9 @@ fn check_base_binding(
         .0
         != 0
     {
-        let short = &base_sha[..12.min(base_sha.len())];
+        let short: String = base_sha.chars().take(12).collect();
         return vec![format!(
-            "base_sha {short} is not an ancestor of origin/{b} — the control would restore content the integration branch never held, so the worker chose its own base (2026-10-26 review)"
+            "base_sha {short} is not an ancestor of {shown} — the control would restore content the integration branch never held, so the worker chose its own base (2026-10-26 review)"
         )];
     }
     Vec::new()
@@ -2036,18 +2057,18 @@ fn check_symbol_on_base(ctx: &VerifyCtx, symbol: Option<&str>, base: Option<&str
     ) else {
         return Vec::new();
     };
-    let full_ref = format!("refs/remotes/origin/{b}");
+    let (full_ref, shown) = normalize_base_ref(b);
     let (tip_opt, _, why_opt) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         return vec![format!(
-            "symbol '{sym}' not found on origin/{b}: the base does not resolve by its exact name ({full_ref} {})",
+            "symbol '{sym}' not found on {shown}: the base does not resolve by its exact name ({full_ref} {})",
             why_opt.unwrap_or_default()
         )];
     };
     let (code, out) = ctx.git_str(&["grep", "-l", "-e", sym, &tip], 20);
     if code != 0 || out.trim().is_empty() {
         return vec![format!(
-            "symbol '{sym}' not found on origin/{b} (change may not be on base)"
+            "symbol '{sym}' not found on {shown} (change may not be on base)"
         )];
     }
     Vec::new()
@@ -2440,13 +2461,13 @@ fn check_retention_receipt(
             m.path
         )];
     }
-    let rev_short = &r_rev[..12.min(r_rev.len())];
-    let dig_short = &digest[..12.min(digest.len())];
+    let rev_short: String = r_rev.chars().take(12).collect();
+    let dig_short: String = digest.chars().take(12).collect();
     let uuid = record
         .get("entry_uuid")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let uuid_short = &uuid[..16.min(uuid.len())];
+    let uuid_short: String = uuid.chars().take(16).collect();
     let log_idx = record
         .get("log_index")
         .and_then(|v| v.as_i64())
@@ -2787,34 +2808,8 @@ pub struct VerifyArgs {
     pub transcript_key: Option<String>,
 }
 
-fn find_scripts_dir() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("OPEN_FLEET_ROOT") {
-        let p = PathBuf::from(explicit).join("runtime/scripts");
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(d) = cur {
-            let p = d.join("runtime/scripts");
-            if p.join("verify.py").is_file() {
-                return Some(p);
-            }
-            cur = d.parent();
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        let p = cwd.join("runtime/scripts");
-        if p.join("verify.py").is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
 fn hash_toolchain_files() -> BTreeMap<String, Value> {
-    let dir = find_scripts_dir();
+    let dir = find_scripts_dir(None);
     let mut files = BTreeMap::new();
     for &name in TOOLCHAIN_FILES {
         let val = dir
@@ -2827,10 +2822,8 @@ fn hash_toolchain_files() -> BTreeMap<String, Value> {
     files
 }
 
-fn current_engine_binary_sha256() -> Option<String> {
-    let exe = env::current_exe().ok()?;
-    let bytes = fs::read(&exe).ok()?;
-    Some(sha256_hex(&bytes))
+fn engine_binary_drifted(pre: Option<&str>, post: Option<&str>) -> bool {
+    !matches!((pre, post), (Some(a), Some(b)) if a == b)
 }
 
 struct TranscriptInput<'a> {
@@ -2840,6 +2833,7 @@ struct TranscriptInput<'a> {
     notes: &'a [String],
     raw: Option<&'a [u8]>,
     files: &'a BTreeMap<String, Value>,
+    engine_binary_sha256: Option<&'a str>,
     skip_git: bool,
 }
 
@@ -2851,6 +2845,7 @@ fn build_transcript(ctx: &VerifyCtx, input: &TranscriptInput<'_>) -> Map<String,
         notes,
         raw,
         files,
+        engine_binary_sha256,
         skip_git,
     } = *input;
     let (manifest_sha, unit) = match raw {
@@ -2919,8 +2914,8 @@ fn build_transcript(ctx: &VerifyCtx, input: &TranscriptInput<'_>) -> Map<String,
     rec.insert("fatal".to_string(), json!(fatal));
     rec.insert("notes".to_string(), json!(notes));
     rec.insert("exit".to_string(), json!(exit_code));
-    let engine_bin_sha = current_engine_binary_sha256()
-        .map(Value::String)
+    let engine_bin_sha = engine_binary_sha256
+        .map(|s| Value::String(s.to_string()))
         .unwrap_or(Value::Null);
     rec.insert(
         "toolchain".to_string(),
@@ -3064,6 +3059,8 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
         }
     }
 
+    let pre_engine_sha = current_engine_binary_sha256();
+
     let early_lane: Option<String> = match args.provenance.as_deref() {
         Some(p) if SOUND_PROVENANCE.contains(&p) => Some(format!("provenance={p}")),
         _ => match (
@@ -3100,6 +3097,7 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
                         notes: &[],
                         raw: raw_m.as_deref(),
                         files: &files,
+                        engine_binary_sha256: pre_engine_sha.as_deref(),
                         skip_git: true,
                     },
                 );
@@ -3159,7 +3157,6 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
         args.repo.as_deref(),
     );
     let toolchain = hash_toolchain_files();
-    let pre_engine_sha = current_engine_binary_sha256();
 
     let mut m = match load_manifest(&args.manifest) {
         Ok(man) => man,
@@ -3171,7 +3168,8 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
                 .filter(|(k, v)| toolchain.get(*k) != Some(*v))
                 .map(|(k, _)| k.clone())
                 .collect();
-            if current_engine_binary_sha256() != pre_engine_sha {
+            let post_engine_sha = current_engine_binary_sha256();
+            if engine_binary_drifted(pre_engine_sha.as_deref(), post_engine_sha.as_deref()) {
                 drift.push("open-fleet".to_string());
             }
             if !drift.is_empty() {
@@ -3189,6 +3187,7 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
                         notes: &[],
                         raw: None,
                         files: &toolchain,
+                        engine_binary_sha256: pre_engine_sha.as_deref(),
                         skip_git: false,
                     },
                 );
@@ -3431,7 +3430,8 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
         .filter(|(k, v)| toolchain.get(*k) != Some(*v))
         .map(|(k, _)| k.clone())
         .collect();
-    if current_engine_binary_sha256() != pre_engine_sha {
+    let post_engine_sha = current_engine_binary_sha256();
+    if engine_binary_drifted(pre_engine_sha.as_deref(), post_engine_sha.as_deref()) {
         drift.push("open-fleet".to_string());
     }
     if !drift.is_empty() {
@@ -3451,6 +3451,7 @@ pub fn evaluate_args(args: &VerifyArgs) -> (i32, Vec<String>, Vec<String>, Optio
                 notes: &notes,
                 raw: Some(&raw_manifest),
                 files: &toolchain,
+                engine_binary_sha256: pre_engine_sha.as_deref(),
                 skip_git: false,
             },
         );
@@ -3612,4 +3613,89 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
         "notes": notes,
     });
     (code, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w3_11_engine_binary_drift_fails_closed_when_none() {
+        assert!(engine_binary_drifted(None, None));
+        assert!(engine_binary_drifted(None, Some("abc")));
+        assert!(engine_binary_drifted(Some("abc"), None));
+        assert!(engine_binary_drifted(Some("abc"), Some("def")));
+        assert!(!engine_binary_drifted(Some("abc"), Some("abc")));
+    }
+
+    #[test]
+    fn w3_11_build_transcript_uses_pre_run_engine_binary_sha() {
+        let ctx = VerifyCtx::new();
+        let args = VerifyArgs {
+            manifest: "m.json".to_string(),
+            ..VerifyArgs::default()
+        };
+        let files = BTreeMap::new();
+        let pre_sha = "1".repeat(64);
+        let rec = build_transcript(
+            &ctx,
+            &TranscriptInput {
+                args: &args,
+                exit_code: 0,
+                fatal: &[],
+                notes: &[],
+                raw: Some(br#"{"unit":"u1"}"#),
+                files: &files,
+                engine_binary_sha256: Some(&pre_sha),
+                skip_git: true,
+            },
+        );
+        let got = rec
+            .get("toolchain")
+            .and_then(|t| t.get("engine_binary_sha256"))
+            .and_then(|v| v.as_str());
+        assert_eq!(got, Some(pre_sha.as_str()));
+    }
+
+    #[test]
+    fn h03_normalize_base_ref_never_double_prefixes_origin() {
+        assert_eq!(
+            normalize_base_ref("origin/main"),
+            (
+                "refs/remotes/origin/main".to_string(),
+                "origin/main".to_string()
+            )
+        );
+        assert_eq!(
+            normalize_base_ref("refs/remotes/origin/main"),
+            (
+                "refs/remotes/origin/main".to_string(),
+                "origin/main".to_string()
+            )
+        );
+        assert_eq!(
+            normalize_base_ref("main"),
+            (
+                "refs/remotes/origin/main".to_string(),
+                "origin/main".to_string()
+            )
+        );
+        assert_eq!(
+            normalize_base_ref("fleet/integration"),
+            (
+                "refs/remotes/origin/fleet/integration".to_string(),
+                "origin/fleet/integration".to_string()
+            )
+        );
+        let sha = "a".repeat(40);
+        assert_eq!(normalize_base_ref(&sha), (sha.clone(), sha));
+        assert_eq!(
+            normalize_base_ref("refs/heads/main"),
+            ("refs/heads/main".to_string(), "refs/heads/main".to_string())
+        );
+        assert_eq!(
+            normalize_base_ref("--evil"),
+            ("--evil".to_string(), "--evil".to_string())
+        );
+    }
 }

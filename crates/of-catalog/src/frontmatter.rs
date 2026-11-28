@@ -100,7 +100,10 @@ fn parse_quoted(first: &str, rest: &[&str]) -> String {
     if !closed(&joined, quote) {
         return joined;
     }
-    let inner = &joined[1..joined.len() - 1];
+    let inner = joined
+        .strip_prefix(quote)
+        .and_then(|s| s.strip_suffix(quote))
+        .unwrap_or(&joined);
     if quote == '\'' {
         inner.replace("''", "'")
     } else {
@@ -186,9 +189,9 @@ fn parse_mapping(lines: &[String], top: bool) -> Result<BTreeMap<String, FmValue
         let trimmed_end = line.trim_end();
         let Some(caps) = key_re().captures(trimmed_end) else {
             if top {
+                let snippet: String = line.trim().chars().take(60).collect();
                 return Err(format!(
-                    "unreadable top-level frontmatter line: {:?}",
-                    &line.trim()[..line.trim().len().min(60)]
+                    "unreadable top-level frontmatter line: {snippet:?}"
                 ));
             }
             continue;
@@ -246,7 +249,9 @@ pub fn bare_md_stems(text: &str) -> Vec<String> {
         if tok.starts_with("//") || before_colon || tok.contains('/') {
             continue;
         }
-        let stem = &tok[..tok.len() - 3];
+        let Some(stem) = tok.strip_suffix(".md") else {
+            continue;
+        };
         if name_re().is_match(stem) {
             stems.push(stem.to_string());
         }
@@ -422,4 +427,38 @@ pub fn deferred_declared(body: &str) -> Vec<String> {
         }
     }
     refs.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_multibyte_utf8_frontmatter_line_returns_err_without_panicking() {
+        // Multi-byte UTF-8 characters crossing byte offset 60 must never panic.
+        let bad_utf8 = format!("a{}", "é".repeat(40));
+        assert!(bad_utf8.len() > 60 && !bad_utf8.is_char_boundary(60));
+        let doc = format!("---\n{bad_utf8}\n---\nbody\n");
+        let err = parse_frontmatter(&doc).expect_err("must fail cleanly on unreadable line");
+        assert!(err.contains("unreadable top-level frontmatter line"));
+
+        let emoji_line = "🔥".repeat(25);
+        assert!(emoji_line.len() > 60);
+        let doc_emoji = format!("---\n{emoji_line}\n---\nbody\n");
+        let err_emoji = parse_frontmatter(&doc_emoji).expect_err("must fail cleanly on emoji line");
+        assert!(err_emoji.contains("unreadable top-level frontmatter line"));
+    }
+
+    #[test]
+    fn valid_utf8_frontmatter_and_quoted_values_parse_cleanly() {
+        let doc = "---\nname: ship-it\ndescription: \"héllo — world 🔥\"\n---\nComposes `triage` and proof.md.\n";
+        let fm = parse_frontmatter(doc).expect("parses");
+        assert_eq!(fm.get("name").and_then(FmValue::as_str), Some("ship-it"));
+        assert_eq!(
+            fm.get("description").and_then(FmValue::as_str),
+            Some("héllo — world 🔥")
+        );
+        let body = split_body(doc);
+        assert_eq!(clause_refs(&body), vec!["proof", "triage"]);
+    }
 }

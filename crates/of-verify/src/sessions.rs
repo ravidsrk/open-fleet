@@ -60,7 +60,20 @@ const DISALLOWED_HUMAN_ACTORS: &[&str] = &[
 
 fn session_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$").expect("regex"))
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("regex"))
+}
+
+fn playbook_slug_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("regex"))
+}
+
+fn is_valid_playbook_slug(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && playbook_slug_re().is_match(name)
 }
 
 fn terminal_re() -> &'static Regex {
@@ -184,10 +197,65 @@ fn atomic_write_json(path: &Path, data: &Value) -> Result<(), String> {
 
 fn validate_session_id(session_id: &str) -> Result<String, String> {
     let sid = session_id.trim();
-    if !session_id_re().is_match(sid) {
+    if sid.is_empty()
+        || sid.contains("..")
+        || sid.contains('/')
+        || sid.contains('\\')
+        || !session_id_re().is_match(sid)
+    {
         return Err(format!("invalid session_id: {session_id:?}"));
     }
     Ok(sid.to_string())
+}
+
+fn resolve_session_file(sdir: &Path, sid: &str, create_dir: bool) -> Result<PathBuf, String> {
+    let clean_sid = validate_session_id(sid)?;
+    if create_dir {
+        fs::create_dir_all(sdir)
+            .map_err(|e| format!("cannot create sessions dir {}: {e}", sdir.display()))?;
+    }
+    let canon_dir =
+        fs::canonicalize(sdir).map_err(|_| format!("session not found: {clean_sid}"))?;
+    let target = canon_dir.join(format!("{clean_sid}.json"));
+    if target.parent() != Some(canon_dir.as_path()) {
+        return Err(format!("session path escapes sessions dir: {clean_sid:?}"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked session file: {}",
+                target.display()
+            ));
+        }
+        let canon_target = fs::canonicalize(&target)
+            .map_err(|e| format!("cannot canonicalize {}: {e}", target.display()))?;
+        if !canon_target.starts_with(&canon_dir) {
+            return Err(format!("session path escapes sessions dir: {clean_sid:?}"));
+        }
+    }
+    Ok(target)
+}
+
+fn validate_session_playbooks(map: &Map<String, Value>) -> Result<(), String> {
+    if let Some(phases) = map.get("phases").and_then(|v| v.as_array()) {
+        for phase in phases {
+            if let Some(pbs) = phase.get("playbooks").and_then(|v| v.as_array()) {
+                for item in pbs {
+                    let Some(slug) = item.as_str() else {
+                        return Err(format!(
+                            "invalid playbook entry in session phases: expected string slug, got {item}"
+                        ));
+                    };
+                    if !is_valid_playbook_slug(slug) {
+                        return Err(format!(
+                            "invalid playbook slug in session state (path traversal/non-slug refused): {slug:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn declared_terminals(mission: &Mission) -> Vec<String> {
@@ -308,36 +376,46 @@ pub fn build_phase_plan(mission: &Mission) -> Vec<Value> {
 }
 
 fn load_compact_doc_excerpt(root: &Path, bare_name: &str, max_chars: usize) -> Option<Value> {
+    if !is_valid_playbook_slug(bare_name) {
+        return None;
+    }
     for folder in ["playbooks", "runtime"] {
-        let cand = root.join(folder).join(format!("{bare_name}.md"));
-        if cand.is_file() {
-            let raw = fs::read_to_string(&cand).ok()?;
-            let lines: Vec<&str> = raw.lines().collect();
-            let title = lines
-                .first()
-                .map(|l| l.trim_start_matches(['#', ' ']).trim())
-                .unwrap_or(bare_name);
-            let mut parts: Vec<String> = Vec::new();
-            let mut total = 0usize;
-            for ln in lines {
-                let s = ln.trim_end();
-                if s.is_empty() && parts.last().map(|p| p.is_empty()).unwrap_or(false) {
-                    continue;
-                }
-                if total + s.len() + 1 > max_chars {
-                    parts.push("… [truncated; read full file only if needed]".to_string());
-                    break;
-                }
-                parts.push(s.to_string());
-                total += s.len() + 1;
-            }
-            return Some(json!({
-                "name": bare_name,
-                "path": format!("{folder}/{bare_name}.md"),
-                "title": title,
-                "excerpt": parts.join("\n").trim(),
-            }));
+        let Ok(base_dir) = fs::canonicalize(root.join(folder)) else {
+            continue;
+        };
+        let cand = base_dir.join(format!("{bare_name}.md"));
+        let Ok(canon_cand) = fs::canonicalize(&cand) else {
+            continue;
+        };
+        if !canon_cand.starts_with(&base_dir) || !canon_cand.is_file() {
+            continue;
         }
+        let raw = fs::read_to_string(&canon_cand).ok()?;
+        let lines: Vec<&str> = raw.lines().collect();
+        let title = lines
+            .first()
+            .map(|l| l.trim_start_matches(['#', ' ']).trim())
+            .unwrap_or(bare_name);
+        let mut parts: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        for ln in lines {
+            let s = ln.trim_end();
+            if s.is_empty() && parts.last().map(|p| p.is_empty()).unwrap_or(false) {
+                continue;
+            }
+            if total + s.len() + 1 > max_chars {
+                parts.push("… [truncated; read full file only if needed]".to_string());
+                break;
+            }
+            parts.push(s.to_string());
+            total += s.len() + 1;
+        }
+        return Some(json!({
+            "name": bare_name,
+            "path": format!("{folder}/{bare_name}.md"),
+            "title": title,
+            "excerpt": parts.join("\n").trim(),
+        }));
     }
     None
 }
@@ -427,6 +505,7 @@ pub fn build_phase_packet(state: &Map<String, Value>, root: &Path) -> Value {
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
+        .filter(|slug| is_valid_playbook_slug(slug))
         .collect();
     let per_doc_cap = (2600 / playbooks_in.len().max(1)).clamp(550, 1100);
     let mut docs = Vec::new();
@@ -584,7 +663,8 @@ pub fn start_session(args: &StartSessionArgs<'_>) -> Result<Value, String> {
         "updated_at": now,
         "full_activation_budget_tokens": mission_info.activation_budget_tokens,
     });
-    atomic_write_json(&sdir.join(format!("{session_id}.json")), &state_val)?;
+    let target_path = resolve_session_file(&sdir, &session_id, true)?;
+    atomic_write_json(&target_path, &state_val)?;
     let packet = state_val
         .as_object()
         .map(|m| build_phase_packet(m, args.root))
@@ -604,7 +684,7 @@ pub fn load_session(
     let sdir = sessions_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_sessions_dir(repo));
-    let path = sdir.join(format!("{sid}.json"));
+    let path = resolve_session_file(&sdir, &sid, false)?;
     if !path.is_file() {
         return Err(format!("session not found: {sid}"));
     }
@@ -624,6 +704,14 @@ pub fn load_session(
             path.display()
         ));
     }
+    if map.get("session_id").and_then(|v| v.as_str()) != Some(sid.as_str()) {
+        return Err(format!(
+            "session_id mismatch in {}: expected {sid:?}, found {:?}",
+            path.display(),
+            map.get("session_id")
+        ));
+    }
+    validate_session_playbooks(map)?;
     Ok(map.clone())
 }
 
@@ -693,15 +781,15 @@ pub struct ApproveGateArgs<'a> {
 }
 
 pub fn approve_gate(args: &ApproveGateArgs<'_>) -> Result<Value, String> {
+    let sid = validate_session_id(args.session_id)?;
     let sdir = args
         .sessions_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_sessions_dir(args.repo));
-    let mut state = load_session(args.session_id, args.repo, Some(&sdir))?;
+    let mut state = load_session(&sid, args.repo, Some(&sdir))?;
     if state.get("status").and_then(|v| v.as_str()) != Some("active") {
         return Err(format!(
-            "session {} is not active (status={:?})",
-            args.session_id,
+            "session {sid} is not active (status={:?})",
             state.get("status")
         ));
     }
@@ -802,13 +890,15 @@ pub fn approve_gate(args: &ApproveGateArgs<'_>) -> Result<Value, String> {
         }));
     }
     state.insert("updated_at".to_string(), json!(now));
-    let sid = state
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(args.session_id)
-        .to_string();
+    if state.get("session_id").and_then(|v| v.as_str()) != Some(sid.as_str()) {
+        return Err(format!(
+            "session_id mismatch in state: expected {sid:?}, found {:?}",
+            state.get("session_id")
+        ));
+    }
     let state_val = Value::Object(state.clone());
-    atomic_write_json(&sdir.join(format!("{sid}.json")), &state_val)?;
+    let target_path = resolve_session_file(&sdir, &sid, true)?;
+    atomic_write_json(&target_path, &state_val)?;
     let packet = build_phase_packet(&state, args.root);
     Ok(json!({
         "session": state_val,
@@ -827,15 +917,15 @@ pub struct AdvanceSessionArgs<'a> {
 }
 
 pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
+    let sid = validate_session_id(args.session_id)?;
     let sdir = args
         .sessions_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_sessions_dir(args.repo));
-    let mut state = load_session(args.session_id, args.repo, Some(&sdir))?;
+    let mut state = load_session(&sid, args.repo, Some(&sdir))?;
     if state.get("status").and_then(|v| v.as_str()) != Some("active") {
         return Err(format!(
-            "session {} is already {:?} (terminal={:?})",
-            args.session_id,
+            "session {sid} is already {:?} (terminal={:?})",
             state.get("status"),
             state.get("terminal_state")
         ));
@@ -878,11 +968,13 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
             .map(|m| m.insert(key, Value::Object(rec)));
     }
 
-    let sid = state
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(args.session_id)
-        .to_string();
+    if state.get("session_id").and_then(|v| v.as_str()) != Some(sid.as_str()) {
+        return Err(format!(
+            "session_id mismatch in state: expected {sid:?}, found {:?}",
+            state.get("session_id")
+        ));
+    }
+    let target_path = resolve_session_file(&sdir, &sid, true)?;
     let is_final = idx + 1 == phases.len();
     if is_final {
         let term = if !args.terminal_state.trim().is_empty() {
@@ -964,7 +1056,7 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
         }
         state.insert("updated_at".to_string(), json!(now));
         let state_val = Value::Object(state.clone());
-        atomic_write_json(&sdir.join(format!("{sid}.json")), &state_val)?;
+        atomic_write_json(&target_path, &state_val)?;
         let packet = build_phase_packet(&state, args.root);
         return Ok(json!({
             "advanced": true,
@@ -978,7 +1070,7 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
     if !blockers.is_empty() {
         state.insert("updated_at".to_string(), json!(now));
         let state_val = Value::Object(state);
-        atomic_write_json(&sdir.join(format!("{sid}.json")), &state_val)?;
+        atomic_write_json(&target_path, &state_val)?;
         return Err(format!(
             "cannot advance past phase {phase_id:?}: {}",
             blockers.join("; ")
@@ -1007,7 +1099,7 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
     }
     state.insert("updated_at".to_string(), json!(now));
     let state_val = Value::Object(state.clone());
-    atomic_write_json(&sdir.join(format!("{sid}.json")), &state_val)?;
+    atomic_write_json(&target_path, &state_val)?;
     let packet = build_phase_packet(&state, args.root);
     Ok(json!({
         "advanced": true,
@@ -1085,4 +1177,144 @@ pub fn benchmark_progressive_savings(root: &Path) -> Value {
         "avg_reduction_pct": avg_reduction,
         "missions": rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn planted_traversal_session_id_and_playbooks_rejected_without_escape() {
+        let tmp = TempDir::new().expect("tmp");
+        let root = tmp.path().join("catalog");
+        let sdir = tmp.path().join("nested").join("sessions");
+        fs::create_dir_all(root.join("playbooks")).expect("mkdir");
+        fs::create_dir_all(root.join("runtime")).expect("mkdir");
+        fs::create_dir_all(&sdir).expect("mkdir");
+
+        // Plant a decoy secret file above root/playbooks that traversal would try to read.
+        let secret_md = tmp.path().join("secret.md");
+        fs::write(&secret_md, "# TOP SECRET\nDO_NOT_LEAK\n").expect("write");
+
+        // 1. Planted session JSON whose internal session_id tries to write ../../evil.json.
+        let evil_state = json!({
+            "schema_version": SCHEMA_VERSION,
+            "session_id": "../../evil",
+            "mission": "ship-it",
+            "status": "active",
+            "current_phase_index": 0,
+            "current_phase": "freeze",
+            "phases": [{
+                "id": "freeze",
+                "requires_human_gate": true,
+                "gate_name": "freeze",
+                "requires_receipt": "freeze_contract",
+                "playbooks": ["decide-and-freeze"]
+            }],
+            "approvals": {},
+            "receipts": {},
+            "history": []
+        });
+        fs::write(
+            sdir.join("legit-1.json"),
+            serde_json::to_string_pretty(&evil_state).unwrap(),
+        )
+        .expect("write");
+
+        assert!(load_session("legit-1", tmp.path(), Some(&sdir)).is_err());
+        assert!(approve_gate(&ApproveGateArgs {
+            session_id: "legit-1",
+            gate: "freeze",
+            actor: "Alice Maintainer",
+            rationale: "Reviewed spec thoroughly",
+            contract_digest: "",
+            root: &root,
+            repo: tmp.path(),
+            sessions_dir: Some(&sdir),
+        })
+        .is_err());
+        assert!(advance_session(&AdvanceSessionArgs {
+            session_id: "legit-1",
+            receipt: Some(Map::new()),
+            terminal_state: "",
+            root: &root,
+            repo: tmp.path(),
+            sessions_dir: Some(&sdir),
+        })
+        .is_err());
+        assert!(
+            !tmp.path().join("evil.json").exists(),
+            "planted ../../evil session_id must NEVER write outside sessions_dir"
+        );
+
+        // 2. Planted playbooks traversal (../../etc/passwd and ../../secret) rejected in load_session
+        // AND blocked in build_phase_packet / load_compact_doc_excerpt.
+        let pb_state = json!({
+            "schema_version": SCHEMA_VERSION,
+            "session_id": "legit-2",
+            "mission": "ship-it",
+            "status": "active",
+            "current_phase_index": 0,
+            "current_phase": "preflight",
+            "phases": [{
+                "id": "preflight",
+                "requires_human_gate": false,
+                "gate_name": Value::Null,
+                "requires_receipt": "preflight",
+                "playbooks": ["../../etc/passwd", "../../secret"]
+            }],
+            "approvals": {},
+            "receipts": {},
+            "history": []
+        });
+        fs::write(
+            sdir.join("legit-2.json"),
+            serde_json::to_string_pretty(&pb_state).unwrap(),
+        )
+        .expect("write");
+        assert!(load_session("legit-2", tmp.path(), Some(&sdir)).is_err());
+        assert!(load_compact_doc_excerpt(&root, "../../etc/passwd", 1000).is_none());
+        assert!(load_compact_doc_excerpt(&root, "../../secret", 1000).is_none());
+        let pkt = build_phase_packet(pb_state.as_object().expect("obj"), &root);
+        let pbs = pkt
+            .get("phase_playbooks")
+            .and_then(|v| v.as_array())
+            .expect("array");
+        assert!(
+            pbs.is_empty(),
+            "traversal playbooks must yield zero reads: {pbs:?}"
+        );
+
+        // 3. Invalid session_id arguments rejected in all entry points.
+        for bad in ["", "../evil", "a/b", "a\\b", "a..b"] {
+            assert!(load_session(bad, tmp.path(), Some(&sdir)).is_err(), "{bad}");
+            assert!(
+                approve_gate(&ApproveGateArgs {
+                    session_id: bad,
+                    gate: "freeze",
+                    actor: "Alice Maintainer",
+                    rationale: "Reviewed spec",
+                    contract_digest: "",
+                    root: &root,
+                    repo: tmp.path(),
+                    sessions_dir: Some(&sdir),
+                })
+                .is_err(),
+                "{bad}"
+            );
+            assert!(
+                advance_session(&AdvanceSessionArgs {
+                    session_id: bad,
+                    receipt: None,
+                    terminal_state: "",
+                    root: &root,
+                    repo: tmp.path(),
+                    sessions_dir: Some(&sdir),
+                })
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
 }

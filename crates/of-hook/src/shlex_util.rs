@@ -61,7 +61,20 @@ const ENV_OPERAND_FLAGS: &[&str] = &["-u", "--unset", "-a", "--argv0", "-C", "--
 const NICE_OPERAND_FLAGS: &[&str] = &["-n", "--adjustment"];
 const TIME_OPERAND_FLAGS: &[&str] = &["-o", "--output", "-f", "--format"];
 const NOHUP_OPERAND_FLAGS: &[&str] = &[];
-const SUDO_OPERAND_FLAGS: &[&str] = &["-u", "-U", "-g", "-h", "-p", "-C", "-T", "-R", "-t"];
+const SUDO_SHORT_OPERAND_CHARS: &str = "uUghpCDTRrt";
+const SUDO_LONG_OPERAND_FLAGS: &[&str] = &[
+    "--user",
+    "--other-user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--close-from",
+    "--chdir",
+    "--command-timeout",
+    "--chroot",
+    "--role",
+    "--type",
+];
 
 const RECEIPT_LAUNCHERS: &[&str] = &["timeout", "stdbuf", "ionice", "chrt", "taskset", "doas"];
 const KEYWORDS: &[&str] = &["if", "then", "elif", "else", "do", "while", "until"];
@@ -440,6 +453,65 @@ pub fn shlex_join(words: &[String]) -> String {
         .join(" ")
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PosixClass {
+    Alpha,
+    Alnum,
+    Digit,
+    Lower,
+    Upper,
+    Space,
+    Blank,
+    Punct,
+    Xdigit,
+    Graph,
+    Print,
+    Cntrl,
+    Ascii,
+    Word,
+}
+
+impl PosixClass {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "alpha" => Some(Self::Alpha),
+            "alnum" => Some(Self::Alnum),
+            "digit" => Some(Self::Digit),
+            "lower" => Some(Self::Lower),
+            "upper" => Some(Self::Upper),
+            "space" => Some(Self::Space),
+            "blank" => Some(Self::Blank),
+            "punct" => Some(Self::Punct),
+            "xdigit" => Some(Self::Xdigit),
+            "graph" => Some(Self::Graph),
+            "print" => Some(Self::Print),
+            "cntrl" => Some(Self::Cntrl),
+            "ascii" => Some(Self::Ascii),
+            "word" => Some(Self::Word),
+            _ => None,
+        }
+    }
+
+    fn matches(self, ch: char) -> bool {
+        match self {
+            Self::Alpha => ch.is_ascii_alphabetic(),
+            Self::Alnum => ch.is_ascii_alphanumeric(),
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Lower => ch.is_ascii_lowercase(),
+            Self::Upper => ch.is_ascii_uppercase(),
+            Self::Space => matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'),
+            Self::Blank => matches!(ch, ' ' | '\t'),
+            Self::Punct => ch.is_ascii_punctuation(),
+            Self::Xdigit => ch.is_ascii_hexdigit(),
+            Self::Graph => ch.is_ascii_graphic(),
+            Self::Print => ch.is_ascii_graphic() || ch == ' ',
+            Self::Cntrl => ch.is_ascii_control(),
+            Self::Ascii => ch.is_ascii(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum GlobAtom {
     Literal(char),
@@ -448,6 +520,7 @@ enum GlobAtom {
     Class {
         negated: bool,
         ranges: Vec<(char, char)>,
+        classes: Vec<PosixClass>,
     },
 }
 
@@ -471,7 +544,7 @@ fn compile_fnmatch(pat: &str) -> Vec<GlobAtom> {
             }
             '[' => {
                 let mut j = i + 1;
-                let negated = if j < n && chars[j] == '!' {
+                let negated = if j < n && (chars[j] == '!' || chars[j] == '^') {
                     j += 1;
                     true
                 } else {
@@ -482,6 +555,16 @@ fn compile_fnmatch(pat: &str) -> Vec<GlobAtom> {
                     k += 1;
                 }
                 while k < n && chars[k] != ']' {
+                    if chars[k] == '[' && k + 1 < n && chars[k + 1] == ':' {
+                        let mut m = k + 2;
+                        while m + 1 < n && !(chars[m] == ':' && chars[m + 1] == ']') {
+                            m += 1;
+                        }
+                        if m + 1 < n {
+                            k = m + 2;
+                            continue;
+                        }
+                    }
                     k += 1;
                 }
                 if k >= n {
@@ -489,8 +572,23 @@ fn compile_fnmatch(pat: &str) -> Vec<GlobAtom> {
                     i += 1;
                 } else {
                     let mut ranges = Vec::new();
+                    let mut classes = Vec::new();
                     let mut p = j;
                     while p < k {
+                        if chars[p] == '[' && p + 1 < k && chars[p + 1] == ':' {
+                            let mut m = p + 2;
+                            while m + 1 < k && !(chars[m] == ':' && chars[m + 1] == ']') {
+                                m += 1;
+                            }
+                            if m + 1 < k {
+                                let cname: String = chars[p + 2..m].iter().collect();
+                                if let Some(pc) = PosixClass::from_name(&cname) {
+                                    classes.push(pc);
+                                    p = m + 2;
+                                    continue;
+                                }
+                            }
+                        }
                         if p + 2 < k && chars[p + 1] == '-' {
                             ranges.push((chars[p], chars[p + 2]));
                             p += 3;
@@ -499,7 +597,11 @@ fn compile_fnmatch(pat: &str) -> Vec<GlobAtom> {
                             p += 1;
                         }
                     }
-                    atoms.push(GlobAtom::Class { negated, ranges });
+                    atoms.push(GlobAtom::Class {
+                        negated,
+                        ranges,
+                        classes,
+                    });
                     i = k + 1;
                 }
             }
@@ -513,7 +615,7 @@ fn compile_fnmatch(pat: &str) -> Vec<GlobAtom> {
     atoms
 }
 
-/// Exact Python `fnmatch.fnmatchcase(name, pat)` parity (`*`, `?`, `[seq]`, `[!seq]`).
+/// Bash/POSIX fnmatch (`*`, `?`, `[seq]`, `[!seq]`, `[^seq]`, `[[:class:]]`).
 pub fn fnmatchcase(name: &str, pat: &str) -> bool {
     let atoms = compile_fnmatch(pat);
     let chars: Vec<char> = name.chars().collect();
@@ -548,11 +650,16 @@ pub fn fnmatchcase(name: &str, pat: &str) -> bool {
                     }
                 }
             }
-            GlobAtom::Class { negated, ranges } => {
+            GlobAtom::Class {
+                negated,
+                ranges,
+                classes,
+            } => {
                 for j in 0..m {
                     if dp[j] {
                         let ch = chars[j];
-                        let in_set = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
+                        let in_set = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi)
+                            || classes.iter().any(|c| c.matches(ch));
                         if in_set != *negated {
                             next[j + 1] = true;
                         }
@@ -1269,6 +1376,7 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
         let mut quote: Option<char> = None;
         let mut ansi = false;
         let mut dollar = false;
+        let mut extglob_depth = 0usize;
         let mut cuts: Vec<(usize, usize)> = Vec::new();
 
         while i < n {
@@ -1288,6 +1396,18 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
                 ansi = ch == SQ && dollar;
             } else if is_blank(ch) || matches!(ch, '<' | '>' | '&') {
                 break;
+            } else if target
+                && ch == '('
+                && i > start
+                && matches!(chars[i - 1], '@' | '?' | '*' | '+' | '!')
+            {
+                extglob_depth += 1;
+            } else if target && ch == ')' {
+                if extglob_depth > 0 {
+                    extglob_depth -= 1;
+                } else if i > start {
+                    break;
+                }
             } else if ch == '$' {
                 if let Some(end) = match_ifs_expansion(&chars, i) {
                     cuts.push((i, end));
@@ -1536,17 +1656,385 @@ pub(crate) fn peel_sudo(ws: &[String]) -> (Vec<String>, bool) {
             i += 1;
         } else if word == "--" {
             return (ws[i + 1..].to_vec(), false);
-        } else if word.starts_with("--") && word.contains('=') {
-            i += 1;
-        } else if SUDO_OPERAND_FLAGS.contains(&word) && i + 1 < ws.len() {
-            i += 2;
-        } else if word.starts_with('-') && word != "-" {
-            i += 1;
+        } else if word.starts_with("--") {
+            if word.contains('=') {
+                i += 1;
+            } else if word.len() > 2
+                && SUDO_LONG_OPERAND_FLAGS.iter().any(|f| f.starts_with(word))
+                && i + 1 < ws.len()
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if word.starts_with('-') && word.len() > 1 {
+            let cluster: Vec<char> = word[1..].chars().collect();
+            let mut used = 1;
+            for (k, &flag) in cluster.iter().enumerate() {
+                if SUDO_SHORT_OPERAND_CHARS.contains(flag) {
+                    used = if k + 1 == cluster.len() && i + 1 < ws.len() {
+                        2
+                    } else {
+                        1
+                    };
+                    break;
+                }
+            }
+            i += used;
         } else {
             return (ws[i..].to_vec(), false);
         }
     }
     (Vec::new(), false)
+}
+
+pub(crate) fn peel_wrapper_word(ws: &[String], head: &str, extended: bool) -> (Vec<String>, bool) {
+    let mut i = 1usize;
+    while i < ws.len() {
+        let w = ws[i].as_str();
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if extended
+            && head == "command"
+            && w.starts_with('-')
+            && w.len() > 1
+            && !w.starts_with("--")
+        {
+            if w[1..].contains('v') || w[1..].contains('V') {
+                return (ws.to_vec(), true);
+            }
+            if w[1..].bytes().all(|b| b == b'p') {
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    (ws[i..].to_vec(), false)
+}
+
+pub(crate) struct ShellInvocation {
+    pub has_c: bool,
+    pub from_stdin: bool,
+    pub operand_idx: usize,
+    pub rcfiles: Vec<String>,
+}
+
+pub(crate) fn is_shell_short_opts(word: &str) -> bool {
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
+    matches!(first, '-' | '+')
+        && word.len() > 1
+        && word[1..].bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
+    let mut has_c = false;
+    let mut from_stdin = false;
+    let mut rcfiles = Vec::new();
+    let mut i = 1usize;
+    while i < ws.len() {
+        let word = ws[i].as_str();
+        if word == "--" {
+            i += 1;
+            break;
+        }
+        if word == "-" {
+            if !has_c {
+                from_stdin = true;
+            }
+            i += 1;
+            break;
+        }
+        if matches!(word, "--rcfile" | "--init-file") {
+            if i + 1 < ws.len() {
+                rcfiles.push(ws[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = word
+            .strip_prefix("--rcfile=")
+            .or_else(|| word.strip_prefix("--init-file="))
+        {
+            if !val.is_empty() {
+                rcfiles.push(val.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(word, "-o" | "+o" | "-O" | "+O") {
+            i += 2;
+            continue;
+        }
+        if is_shell_short_opts(word) {
+            let neg = word.starts_with('-');
+            if neg && word[1..].contains('c') {
+                has_c = true;
+            }
+            if neg && word[1..].contains('s') {
+                from_stdin = true;
+            }
+            let takes_opt = word[1..].ends_with('o') || word[1..].ends_with('O');
+            i += if takes_opt { 2 } else { 1 };
+            continue;
+        }
+        if word.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    ShellInvocation {
+        has_c,
+        from_stdin,
+        operand_idx: i,
+        rcfiles,
+    }
+}
+
+pub(crate) fn is_sed_in_place_long(word: &str) -> bool {
+    let Some(after) = word.strip_prefix("--") else {
+        return false;
+    };
+    let name = after.split('=').next().unwrap_or("");
+    !name.is_empty() && "in-place".starts_with(name)
+}
+
+fn sed_long_opt_prefix(word: &str, canonical: &str, min_len: usize) -> (bool, Option<String>) {
+    let Some(after) = word.strip_prefix("--") else {
+        return (false, None);
+    };
+    let (name, eq_val) = match after.split_once('=') {
+        Some((n, v)) => (n, Some(v.to_string())),
+        None => (after, None),
+    };
+    if name.len() >= min_len && canonical.starts_with(name) {
+        (true, eq_val)
+    } else {
+        (false, None)
+    }
+}
+
+pub(crate) fn sed_scripts(rest: &[String]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let mut saw_script_flag = false;
+    let mut i = 0usize;
+    let mut end_opts = false;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if !end_opts && w == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && w.starts_with("--") {
+            let (is_expr, eq_expr) = sed_long_opt_prefix(w, "expression", 1);
+            if is_expr {
+                saw_script_flag = true;
+                if let Some(val) = eq_expr {
+                    scripts.push(val);
+                } else if i + 1 < rest.len() {
+                    i += 1;
+                    scripts.push(rest[i].clone());
+                }
+                i += 1;
+                continue;
+            }
+            let (is_file, eq_file) = sed_long_opt_prefix(w, "file", 2);
+            if is_file {
+                saw_script_flag = true;
+                if eq_file.is_none() && i + 1 < rest.len() {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            let (is_ll, eq_ll) = sed_long_opt_prefix(w, "line-length", 1);
+            if is_ll {
+                if eq_ll.is_none() && i + 1 < rest.len() {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !end_opts && w.starts_with('-') && w.len() > 1 {
+            for (byte_idx, flag) in w[1..].char_indices() {
+                if matches!(flag, 'e' | 'f' | 'l') {
+                    let after = 1 + byte_idx + flag.len_utf8();
+                    let mut operand = w[after..].to_string();
+                    if operand.is_empty() && i + 1 < rest.len() {
+                        i += 1;
+                        operand = rest[i].clone();
+                    }
+                    if flag == 'e' {
+                        scripts.push(operand);
+                        saw_script_flag = true;
+                    } else if flag == 'f' {
+                        saw_script_flag = true;
+                    }
+                    break;
+                }
+                if flag == 'i' {
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !saw_script_flag {
+            scripts.push(w.to_string());
+        }
+        break;
+    }
+    scripts
+}
+
+pub(crate) fn sed_w_targets(script: &str) -> Vec<String> {
+    let chars: Vec<char> = script.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        while i < n {
+            let c = chars[i];
+            if matches!(
+                c,
+                ' ' | '\t' | '\n' | '\r' | ';' | '{' | '}' | '!' | ',' | '+' | '~' | '$'
+            ) || c.is_ascii_digit()
+            {
+                i += 1;
+                continue;
+            }
+            if c == '/' || (c == '\\' && i + 1 < n && !matches!(chars[i + 1], '\n' | '\r')) {
+                let delim = if c == '/' {
+                    i += 1;
+                    '/'
+                } else {
+                    let d = chars[i + 1];
+                    i += 2;
+                    d
+                };
+                while i < n && chars[i] != delim && chars[i] != '\n' {
+                    if chars[i] == '\\' && i + 1 < n {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < n && chars[i] == delim {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if i >= n {
+            break;
+        }
+        let cmd = chars[i];
+        match cmd {
+            '#' => {
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            'w' | 'W' => {
+                i += 1;
+                let start = i;
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+                let target: String = chars[start..i].iter().collect();
+                let trimmed = target.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            's' | 'y' => {
+                if i + 1 >= n
+                    || chars[i + 1].is_alphanumeric()
+                    || matches!(chars[i + 1], ' ' | '\t' | '\n')
+                {
+                    i += 1;
+                    continue;
+                }
+                let delim = chars[i + 1];
+                let mut j = i + 2;
+                let mut seps = 0usize;
+                while j < n && seps < 2 {
+                    if chars[j] == '\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == '\n' {
+                        break;
+                    }
+                    if chars[j] == delim {
+                        seps += 1;
+                    }
+                    j += 1;
+                }
+                if cmd == 's' && seps == 2 {
+                    while j < n && !matches!(chars[j], '\n' | ';') {
+                        if chars[j] == 'w' || chars[j] == 'W' {
+                            j += 1;
+                            let start = j;
+                            while j < n && chars[j] != '\n' {
+                                j += 1;
+                            }
+                            let target: String = chars[start..j].iter().collect();
+                            let trimmed = target.trim();
+                            if !trimmed.is_empty() {
+                                out.push(trimmed.to_string());
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                i = j;
+            }
+            'a' | 'i' | 'c' | 'r' | 'R' | 'e' => {
+                i += 1;
+                while i < n {
+                    if chars[i] == '\\' && i + 1 < n && chars[i + 1] == '\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            'b' | 't' | 'T' | ':' => {
+                i += 1;
+                while i < n && !matches!(chars[i], '\n' | ';' | '}') {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn sed_write_targets(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for script in sed_scripts(rest) {
+        out.extend(sed_w_targets(&script));
+    }
+    out
 }
 
 pub(crate) fn peel_launcher(
@@ -1644,14 +2132,11 @@ pub(crate) fn plain_words(
             }
             ws = peeled;
         } else if is_wrapper_word(&head) {
-            if extended && ws.get(1).is_some_and(|w| matches!(w.as_str(), "-v" | "-V")) {
+            let (peeled, stopped) = peel_wrapper_word(&ws, &head, extended);
+            if stopped {
                 return Ok(ws);
             }
-            if extended && ws.get(1).is_some_and(|w| w == "-p") {
-                ws = ws[2.min(ws.len())..].to_vec();
-            } else {
-                ws = ws[1..].to_vec();
-            }
+            ws = peeled;
         } else if extended
             && (mode != PeelMode::Receipt || is_receipt_launcher(&head))
             && launcher_spec(&head).is_some()
@@ -2129,6 +2614,72 @@ mod tests {
         assert!(!fnmatchcase("a", "[!]"));
         assert!(fnmatchcase("[!]", "[!]"));
         assert!(!fnmatchcase("Foo", "foo"));
+
+        // Bash [^...] negation and POSIX [[:class:]] support.
+        assert!(fnmatchcase("settings.json", "[^x]ettings.json"));
+        assert!(!fnmatchcase("xettings.json", "[^x]ettings.json"));
+        assert!(fnmatchcase("link", "[^x]ink"));
+        assert!(fnmatchcase("settings.json", "[[:lower:]]ettings.json"));
+        assert!(!fnmatchcase("Settings.json", "[[:lower:]]ettings.json"));
+        assert!(fnmatchcase("Settings.json", "[[:upper:]]ettings.json"));
+        assert!(fnmatchcase("7", "[[:digit:]]"));
+        assert!(fnmatchcase("a", "[[:alpha:]]"));
+        assert!(fnmatchcase("9", "[[:alnum:]]"));
+        assert!(fnmatchcase("f", "[[:xdigit:]]"));
+        assert!(fnmatchcase(" ", "[[:space:]]"));
+        assert!(fnmatchcase("\t", "[[:blank:]]"));
+        assert!(fnmatchcase(".", "[[:punct:]]"));
+        assert!(fnmatchcase("!", "[[:graph:]]"));
+        assert!(fnmatchcase(" ", "[[:print:]]"));
+        assert!(fnmatchcase("\x01", "[[:cntrl:]]"));
+        assert!(fnmatchcase("z", "[[:ascii:]]"));
+        assert!(fnmatchcase("_", "[[:word:]]"));
+        assert!(fnmatchcase("s", "[^[:upper:]]"));
+        assert!(!fnmatchcase("S", "[^[:upper:]]"));
+        assert!(fnmatchcase("5", "[a[:digit:]z]"));
+    }
+
+    #[test]
+    fn wrapper_peeling_sudo_long_and_redirect_subshell_paren() {
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            try_command_words_with_assigns(&sv(&["command", "--", "rm", "-rf", "/"]))
+                .unwrap()
+                .1,
+            sv(&["rm", "-rf", "/"])
+        );
+        assert_eq!(
+            try_command_words_with_assigns(&sv(&["command", "-p", "--", "rm", "-rf", "/"]))
+                .unwrap()
+                .1,
+            sv(&["rm", "-rf", "/"])
+        );
+        assert_eq!(
+            try_command_words_with_assigns(&sv(&["builtin", "--", "eval", "rm -rf /"]))
+                .unwrap()
+                .1,
+            sv(&["eval", "rm -rf /"])
+        );
+        assert_eq!(
+            try_command_words_with_assigns(&sv(&["command", "-pv", "rm"]))
+                .unwrap()
+                .1,
+            sv(&["command", "-pv", "rm"])
+        );
+        assert_eq!(
+            try_command_words_with_assigns(&sv(&["sudo", "--user", "root", "rm", "-rf", "/"]))
+                .unwrap()
+                .1,
+            sv(&["rm", "-rf", "/"])
+        );
+        assert_eq!(
+            try_command_words_with_assigns(&sv(&["sudo", "--user=root", "rm", "-rf", "/"]))
+                .unwrap()
+                .1,
+            sv(&["rm", "-rf", "/"])
+        );
+        let (_, writes) = try_tokenize_seg("(echo '{}' > .claude/settings.json)").unwrap();
+        assert_eq!(writes, vec![".claude/settings.json"]);
     }
 
     #[test]
