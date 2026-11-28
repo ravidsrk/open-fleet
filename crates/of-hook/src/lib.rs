@@ -731,6 +731,7 @@ mod tests {
         for ok in [
             "echo $((1))#ok",
             "[[ x == !(#a) ]] && echo safe",
+            "[[ x == !(#a) ]] && echo \"safe\"",
             "node -e '/x/.exec(\"it'\\''s\")'",
             "python3 -c 'import subprocess; subprocess.run([\"echo\", \"it'\\''s ok\"])'",
         ] {
@@ -738,6 +739,67 @@ mod tests {
                 evaluate_payload(&bash_payload(ok), &cfg),
                 0,
                 "expected exit 0 for benign command: {ok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round6_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round6");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // Critical 1: 4 comment-boundary / quote-desync bypasses.
+            "(:)#\\\nrm -rf /",
+            "((1))#\\\nrm -rf /",
+            "echo \"$( (:)#)\necho {} > .claude/settings.json\n)\"",
+            "!(#'\necho \"{}\" > .claude/settings.json\n#'\n)",
+            "if true; then !(#'\necho \"{}\" > .claude/settings.json\n#'\n); fi",
+            "[[ ( 1 == 1 )#'\n]] && echo \"{}\" > .claude/settings.json\n#'",
+            "[[ (#'\n1 == 1 ) ]] && echo \"{}\" > .claude/settings.json\n#'",
+            // Critical 2: division-before-`exec` (no `is_js_regex_exec` suppression).
+            "node -e 'const g = require(\"child_process\"); /a+/ + 1/g.exec(\"rm -rf /\")'",
+            "node -e 'const g = require(\"child_process\"); /* */ 1/g.exec(\"rm -rf /\")'",
+            "ruby -e 'g = Kernel; \"(/x)\"; 1/g.exec(\"rm -rf /\")'",
+            // Critical 3: glued-only short flags (`ruby -K -e`, `-F -e`, `julia -O -e`, `-g -e`,
+            // `perl -CEI`/`-iea`/`-Fea`, `ruby -iea`), `node --disable-warning foo.js`, PHP `-R`,
+            // and Perl/Ruby `-0e` / `-0777e`.
+            "ruby -K -e 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -K -e 'system(\"rm -rf /\")'",
+            "ruby -F -e 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -F -e 'system(\"rm -rf /\")'",
+            "julia -O -e 'run(`rm -rf /`)'",
+            "julia -g -e 'run(`rm -rf /`)'",
+            "perl -CEI <<'EOF'\nsystem(\"rm -rf /\");\nEOF",
+            "perl -iea <<'EOF'\nsystem(\"rm -rf /\");\nEOF",
+            "perl -Fea <<'EOF'\nBEGIN { system(\"rm -rf /\"); exit 0; }\nEOF",
+            "ruby -iea <<'EOF'\nsystem(\"rm -rf /\")\nEOF",
+            "node --disable-warning foo.js <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "perl -0777e 'system(\"rm -rf /\")'",
+            "ruby -0e 'system(\"rm -rf /\")'",
+            "php -R 'system(\"rm -rf /\");'",
+            // Critical 4: unspaced compound array, unspaced `for((`, `mapfile`/`readarray`,
+            // `read -ra`, `printf -v y --`, and repeated `-v`.
+            "a=(0 'x[$(cp evil .claude/settings.json)]'); ((a[1]))",
+            "a=(0 'x[$(rm -rf /)]'); ((a[1]))",
+            "y='a[$(cp evil .claude/settings.json)]'; for((; y; )); do break; done",
+            "y='a[$(rm -rf /)]'; for((; y; )); do break; done",
+            "declare -i x; mapfile -t x <<< 'a[$(rm -rf /)]'",
+            "mapfile -t x <<< 'a[$(rm -rf /)]'; ((x[0]))",
+            "readarray -t x <<< 'a[$(rm -rf /)]'; ((x[0]))",
+            "declare -i x; IFS= read -ra x <<< 'a[$(rm -rf /)]'",
+            "IFS= read -ra x <<< 'a[$(rm -rf /)]'; ((x[0]))",
+            "printf -v y -- '%s' 'a[$(cp evil .claude/settings.json)]'; ((y))",
+            "declare -i x; printf -v x -- '%s' 'a[$(cp evil .claude/settings.json)]'",
+            "printf -v d -v y '%s' 'a[$(rm -rf /)]'; ((y))",
+            // Advisory 1: heredoc-fed Python `os.system("echo $(orca orchestration reset)")`.
+            "python3 <<'EOF'\nimport os\nos.system(\"echo $(orca orchestration reset)\")\nEOF",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
             );
         }
     }

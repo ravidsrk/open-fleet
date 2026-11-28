@@ -2651,7 +2651,7 @@ fn inline_flags(key: &str) -> Option<&'static str> {
         "perl" | "julia" => Some("eE"),
         "ruby" | "bun" | "lua" | "luajit" | "Rscript" | "R" => Some("e"),
         "node" | "nodejs" => Some("ep"),
-        "php" => Some("r"),
+        "php" => Some("rBRE"),
         _ => None,
     }
 }
@@ -2685,19 +2685,25 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
             codes.push(rest[i + 1].clone());
             i += 1;
         } else if !w.starts_with("--") && w.starts_with('-') && w.len() > 1 {
-            // Walk the short-flag cluster left-to-right checking BOTH inline-code flags and
-            // non-inline arg-taking flags in the same loop so glued option values like
-            // `python3 -Xc`, `python3 -Wonce`, `perl -Iea`, `ruby -Iea`, `php -dra` never
-            // falsely trigger inline-code extraction and skip the real `-c`/stdin payload.
-            let non_inline_args = match key {
+            // Walk the short-flag cluster left-to-right distinguishing:
+            //  - `takes_next_or_glued`: stops cluster AND consumes `rest[i + 1]` if at end
+            //  - `glued_only`: stops cluster WITHOUT consuming `rest[i + 1]` (e.g. `ruby -K -e`,
+            //    `ruby -F -e`, `julia -O -e`, `julia -g -e`, `perl -CEI`, `perl -iea`, `ruby -iea`)
+            let takes_next_or_glued = match key {
                 "python" => "WXm",
-                "perl" => "IMm",
-                "ruby" => "IrCEKF",
+                "perl" => "I",
+                "ruby" => "IrCE",
                 "node" | "nodejs" => "rC",
-                "php" => "dczBRFE",
+                "php" => "dczF",
                 "lua" | "luajit" => "l",
-                "julia" => "LCJtpOg",
+                "julia" => "LCJtp",
                 "bun" => "rc",
+                _ => "",
+            };
+            let glued_only = match key {
+                "perl" => "MmCiFxdD",
+                "ruby" => "KFiWx",
+                "julia" => "Og",
                 _ => "",
             };
             let cluster = &w[1..];
@@ -2716,7 +2722,7 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                     }
                     break;
                 }
-                if non_inline_args.contains(ch) {
+                if takes_next_or_glued.contains(ch) {
                     if key == "python" && ch == 'm' {
                         stop_python = true;
                         break;
@@ -2725,6 +2731,12 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                         i += 1;
                     }
                     break;
+                }
+                if glued_only.contains(ch) {
+                    break;
+                }
+                if matches!(key, "perl" | "ruby") && ch.is_ascii_digit() {
+                    continue;
                 }
                 if !ch.is_ascii_alphabetic() {
                     break;
