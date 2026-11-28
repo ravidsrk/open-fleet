@@ -1367,7 +1367,6 @@ impl OpenFleetMcpServer {
                                 .filter(|s| !s.is_empty());
                             let cs_res: Result<Option<String>, String> = match cs_raw {
                                 None => Ok(None),
-                                Some(src) if src.contains("://") => Ok(Some(src.to_string())),
                                 Some(src) => confine_path(&repo, src).map(|p| {
                                     let rel = p
                                         .strip_prefix(&repo)
@@ -1537,7 +1536,13 @@ impl OpenFleetMcpServer {
                         is_error = true;
                         json!({"ok": false, "present": present, "errors": errors, "violations": []})
                     } else if !present {
-                        json!({"ok": true, "present": false, "violations": []})
+                        is_error = true;
+                        json!({
+                            "ok": false,
+                            "present": false,
+                            "errors": ["runtime/quarantine.json not found — failing closed"],
+                            "violations": []
+                        })
                     } else {
                         let view_res = match mission {
                             Some(m) => of_verify::quarantine::mission_view(&root, m),

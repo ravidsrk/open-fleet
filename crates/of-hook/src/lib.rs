@@ -175,6 +175,11 @@ mod tests {
             "( (echo '{}' > .claude/settings.json); :)",
             ": $((rm -rf /); :)",
             "(( '$(rm -rf /)' ))",
+            "declare -A a; ((a['))']=1)); true $(rm -rf /)",
+            "echo $((a['))'])); true $(rm -rf /)",
+            "sh -c '((python3 <<EOF\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF\n))'",
+            "sh -c '((python3 <<EOF\nimport shutil\nshutil.rmtree(\"/\")\nEOF\n))'",
+            "sh -c '((python3 <<1\nimport shutil\nshutil.rmtree(\"/\")\n1\n))'",
         ];
         for cmd in attacks {
             let code = evaluate_payload(&bash_payload(cmd), &cfg);
