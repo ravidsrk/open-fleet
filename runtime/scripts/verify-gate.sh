@@ -62,6 +62,158 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # git and python3 are resolved ONCE, to absolute paths, the way verify.py pins its authorities
 # (h409 R2): every later use runs that path, never a bare name a later PATH entry could shadow.
 _abs() { case "$1" in /*) printf '%s\n' "$1" ;; "") : ;; *) printf '%s/%s\n' "$(pwd)" "$1" ;; esac; }
+# _realpath PATH — POSIX symlink-resolving canonical path (max 40 hops, fails closed on loops).
+_realpath() {
+  _rp="$1"
+  [ -n "$_rp" ] || return 1
+  _rp_hops=0
+  while :; do
+    case "$_rp" in
+      /*) ;;
+      *) _rp="$(pwd -P)/$_rp" ;;
+    esac
+    _rp_dir=$(dirname -- "$_rp")
+    _rp_base=$(basename -- "$_rp")
+    _rp_dir=$(CDPATH= cd -P -- "$_rp_dir" 2>/dev/null && pwd -P) || return 1
+    if [ "$_rp_base" = "/" ] || [ "$_rp_base" = "." ]; then
+      _rp="$_rp_dir"
+    elif [ "$_rp_dir" = "/" ]; then
+      _rp="/$_rp_base"
+    else
+      _rp="$_rp_dir/$_rp_base"
+    fi
+    if [ -L "$_rp" ]; then
+      _rp_hops=$((_rp_hops + 1))
+      [ "$_rp_hops" -le 40 ] || return 1
+      _rp_link=$(readlink "$_rp" 2>/dev/null) || return 1
+      case "$_rp_link" in
+        /*) _rp="$_rp_link" ;;
+        *)  _rp="$_rp_dir/$_rp_link" ;;
+      esac
+      continue
+    fi
+    if [ -d "$_rp" ]; then
+      _rp=$(CDPATH= cd -P -- "$_rp" 2>/dev/null && pwd -P) || return 1
+    fi
+    printf '%s\n' "$_rp"
+    return 0
+  done
+}
+# _c18_bin_ok RAW_PATH TOP — canonicalize an executable and apply C18 custody: refuse if
+# unresolvable, non-executable, inside $TOP or temp dir, or if any directory/symlink hop or
+# target node is worker-controlled / group- or world-writable / unsafe parent dir. Prints the
+# canonical binary path on stdout when trusted; returns non-zero otherwise.
+_c18_bin_ok() {
+  _c18_raw="$1"
+  _c18_top="${2:-}"
+  [ -n "$_c18_raw" ] || return 1
+  _c18_real=$(_realpath "$_c18_raw" 2>/dev/null) || return 1
+  [ -f "$_c18_real" ] && [ -x "$_c18_real" ] || return 1
+  if [ -n "$_c18_top" ]; then
+    case "$_c18_raw" in "$_c18_top"|$_c18_top/*) return 1 ;; esac
+    case "$_c18_real" in "$_c18_top"|$_c18_top/*) return 1 ;; esac
+  fi
+  if [ -n "${PY_BIN:-}" ]; then
+    _c18_py_ok=1
+    if [ -n "$_c18_top" ]; then
+      case "$PY_BIN" in "$_c18_top"|$_c18_top/*) _c18_py_ok=0 ;; esac
+    fi
+    if [ "$_c18_py_ok" -eq 1 ]; then
+      "$PY_BIN" -I -c 'import os, stat, sys, tempfile
+from pathlib import Path
+
+raw, top = sys.argv[1], sys.argv[2]
+
+def nodes(p_str, seen=None):
+    seen = set() if seen is None else seen
+    parts = Path(p_str).parts
+    if not parts:
+        raise OSError("empty path")
+    cur = Path(parts[0])
+    yield cur, os.lstat(cur)
+    for i, part in enumerate(parts[1:], start=1):
+        if part == ".":
+            continue
+        cur = cur.parent if part == ".." else cur / part
+        st = os.lstat(cur)
+        yield cur, st
+        if stat.S_ISLNK(st.st_mode):
+            if str(cur) in seen or len(seen) >= 40:
+                raise OSError("symlink loop or too many hops")
+            seen.add(str(cur))
+            target = os.path.join(str(cur.parent), os.readlink(cur))
+            yield from nodes(os.path.join(target, *parts[i + 1:]), seen)
+            return
+
+def worker_controls(node, st):
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    euid = os.geteuid()
+    if euid != 0 and st.st_uid == euid:
+        return True
+    if st.st_uid != 0:
+        return True
+    if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+        return True
+    return euid != 0 and os.access(node, os.W_OK)
+
+try:
+    hops = list(nodes(os.path.abspath(raw)))
+    real = Path(raw).resolve(strict=True)
+except (OSError, RuntimeError):
+    sys.exit(1)
+if not (real.is_file() and os.access(real, os.X_OK)):
+    sys.exit(1)
+if any(worker_controls(n, st) for n, st in hops):
+    sys.exit(1)
+roots = [tempfile.gettempdir(), os.getcwd()]
+if top:
+    roots.append(top)
+for root in roots:
+    if not root:
+        continue
+    try:
+        r = Path(root).resolve()
+    except OSError:
+        continue
+    if r == Path(r.anchor):
+        continue
+    if real == r or r in real.parents or any(n == r or r in n.parents for n, _ in hops):
+        sys.exit(1)
+print(str(real))' "$_c18_raw" "$_c18_top" 2>/dev/null
+      return $?
+    fi
+  fi
+  # Pure-POSIX fallback when python3 is unavailable: check target and every ancestor dir.
+  _c18_tmp=$(_realpath "${TMPDIR:-/tmp}" 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")
+  _c18_cwd=$(pwd -P 2>/dev/null || pwd)
+  for _c18_root in "$_c18_tmp" "$_c18_cwd" "$_c18_top"; do
+    [ -n "$_c18_root" ] && [ "$_c18_root" != "/" ] || continue
+    case "$_c18_raw" in "$_c18_root"|$_c18_root/*) return 1 ;; esac
+    case "$_c18_real" in "$_c18_root"|$_c18_root/*) return 1 ;; esac
+  done
+  _c18_uid=$(id -u 2>/dev/null || printf '1')
+  for _c18_chk in "$_c18_raw" "$_c18_real"; do
+    _c18_cur="$_c18_chk"
+    while :; do
+      if [ ! -L "$_c18_cur" ]; then
+        if [ "$_c18_uid" != "0" ] && [ -w "$_c18_cur" ]; then
+          return 1
+        fi
+        _c18_perm=$(ls -ld "$_c18_cur" 2>/dev/null | awk '{print $1}') || return 1
+        case "$_c18_perm" in
+          ?????w*|????????w*) return 1 ;;
+        esac
+      fi
+      [ "$_c18_cur" = "/" ] && break
+      _c18_next=$(dirname -- "$_c18_cur")
+      [ "$_c18_next" != "$_c18_cur" ] || break
+      _c18_cur="$_c18_next"
+    done
+  done
+  printf '%s\n' "$_c18_real"
+  return 0
+}
 GIT_BIN=$(_abs "$(command -v git 2>/dev/null || true)")
 PY_BIN=$(_abs "$(command -v python3 2>/dev/null || true)")
 SETSID_BIN=$(_abs "$(command -v setsid 2>/dev/null || true)")
@@ -272,9 +424,27 @@ _remote_target() {
 }
 KEY_BASE="$BASE"
 [ -n "$KEY_BASE" ] || [ "${GITHUB_ACTIONS:-}" != "true" ] || KEY_BASE="${GITHUB_BASE_REF:-}"
-if [ -z "$PUBKEY" ] && [ -n "$GIT_BIN" ]; then
-  TOP="$(_hgit rev-parse --show-toplevel 2>/dev/null || true)"
-  if [ -n "$TOP" ]; then
+# Compute canonical TOP unconditionally (not only when PUBKEY is unset) so C18 custody checks on
+# OF_BIN / SETSID_BIN always know the repository worktree boundary even when ORCA_DISPATCH_PUBKEY
+# is explicitly supplied off-worker.
+TOP=""
+if [ -n "$GIT_BIN" ]; then
+  _raw_top="$(_hgit rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$_raw_top" ]; then
+    TOP="$(_realpath "$_raw_top" 2>/dev/null || printf '%s' "$_raw_top")"
+  fi
+fi
+if [ -z "$TOP" ]; then
+  _walk="$(pwd -P 2>/dev/null || pwd)"
+  while [ -n "$_walk" ] && [ "$_walk" != "/" ]; do
+    if [ -e "$_walk/.git" ]; then
+      TOP="$_walk"
+      break
+    fi
+    _walk=$(dirname -- "$_walk")
+  done
+fi
+if [ -z "$PUBKEY" ] && [ -n "$GIT_BIN" ] && [ -n "$TOP" ]; then
     PR_BASE="$(_gh_pr_base || true)"
     DEF_REF="$(_remote_target refs/remotes/origin/HEAD || true)"
     BASE_REF=""
@@ -299,7 +469,6 @@ if [ -z "$PUBKEY" ] && [ -n "$GIT_BIN" ]; then
         PUBKEY=".orca/dispatch-pubkey"
       fi
     fi
-  fi
 fi
 # This does NOT make the native in-session path sound: the worker controls ORCA_PROVENANCE, any env
 # key, and `origin`/local refs, so no in-session key is trustworthy (the #112 result). The record's
@@ -363,15 +532,43 @@ esac
 # Any nonzero from the verifier (2 = invariant failed, 1 = usage/dep) is a BLOCK: an un-runnable or
 # failing verifier is never a green light. Capture the REAL exit in the else branch — `$?` after a
 # bare `fi` is the if-statement's status (0 when the condition fails with no else), not verify's.
-# Never run a worker-writable `open-fleet` binary located inside the target repository ($TOP).
-if [ -n "$OF_BIN" ] && [ -n "${TOP:-}" ]; then
-  case "$OF_BIN" in
-    "$TOP"|"$TOP"/*) OF_BIN="" ;;
-  esac
-fi
+# C18 custody: canonicalize OF_BIN and SETSID_BIN and refuse any binary inside $TOP, worker-writable,
+# or reachable through an unsafe symlink/parent dir before ever invoking it (including probes).
 if [ -n "$OF_BIN" ]; then
-  if [ -n "$SETSID_BIN" ]; then
-    "$SETSID_BIN" "$OF_BIN" verify "$@" &
+  _of_checked=$(_c18_bin_ok "$OF_BIN" "$TOP" || true)
+  if [ -n "$_of_checked" ]; then
+    OF_BIN="$_of_checked"
+  else
+    echo "verify-gate: NOTE — refusing open-fleet binary '$OF_BIN' (failed C18 custody: inside worktree, worker-writable, or unsafe parent dir); falling back to verify.py" >&2
+    OF_BIN=""
+  fi
+fi
+if [ -n "$SETSID_BIN" ]; then
+  _setsid_checked=$(_c18_bin_ok "$SETSID_BIN" "$TOP" || true)
+  if [ -n "$_setsid_checked" ]; then
+    SETSID_BIN="$_setsid_checked"
+  else
+    echo "verify-gate: NOTE — refusing setsid binary '$SETSID_BIN' (failed C18 custody)" >&2
+    SETSID_BIN=""
+  fi
+fi
+_vpid=""
+_kill_verifier() {
+  [ -n "${_vpid:-}" ] || return 0
+  kill -TERM "-$_vpid" 2>/dev/null || true
+  kill -TERM "$_vpid" 2>/dev/null || true
+  sleep 1
+  kill -KILL "-$_vpid" 2>/dev/null || true
+  kill -KILL "$_vpid" 2>/dev/null || true
+  wait "$_vpid" 2>/dev/null || true
+}
+trap '_kill_verifier; exit 2' INT TERM HUP
+if [ -n "$OF_BIN" ]; then
+  # C-05: NEVER invoke `setsid` without `--wait`: under `set -m` / `SHELLOPTS=monitor` (or when
+  # already a process group leader), `setsid` without `--wait` forks and exits 0 immediately,
+  # turning a RED verifier verdict into exit 0 (fail-OPEN).
+  if [ -n "$SETSID_BIN" ] && "$SETSID_BIN" --wait true >/dev/null 2>&1; then
+    "$SETSID_BIN" --wait "$OF_BIN" verify "$@" &
   elif [ -n "$PY_BIN" ]; then
     "$PY_BIN" -I -c 'import os, sys
 try:
@@ -408,10 +605,8 @@ fi
 _waited=0
 while kill -0 "$_vpid" 2>/dev/null; do
   if [ "$_waited" -ge "$GATE_TIMEOUT" ]; then
-    kill -TERM "-$_vpid" 2>/dev/null || kill "$_vpid" 2>/dev/null || true
-    sleep 1
-    kill -KILL "-$_vpid" 2>/dev/null || kill -9 "$_vpid" 2>/dev/null || true
-    wait "$_vpid" 2>/dev/null || true
+    _kill_verifier
+    trap - INT TERM HUP
     echo "verify-gate: the verifier ran past ${GATE_TIMEOUT}s (ORCA_GATE_TIMEOUT_S) and was stopped — BLOCKING (fail-closed: a verdict that never arrived is not a pass; the host would have discarded a timed-out hook and let the turn end)" >&2
     exit 2
   fi
@@ -420,6 +615,7 @@ while kill -0 "$_vpid" 2>/dev/null; do
 done
 rc=0
 wait "$_vpid" || rc=$?
+trap - INT TERM HUP
 [ "$rc" -eq 0 ] && exit 0
 echo "verify-gate: verifier returned $rc — BLOCKING completion" >&2
 exit 2

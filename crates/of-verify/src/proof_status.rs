@@ -21,6 +21,54 @@ pub struct ProofRecord {
     pub error: Option<String>,
 }
 
+fn embedded_evidence_resolves(resolved_root: &Path, ev: &str) -> bool {
+    if !resolved_root.join(".embedded-catalog-complete").is_file() {
+        return false;
+    }
+    let Some(report_name) = ev.strip_prefix("docs/runs/") else {
+        return false;
+    };
+    if report_name.is_empty()
+        || report_name.contains('/')
+        || report_name.contains('\\')
+        || report_name.contains("..")
+    {
+        return false;
+    }
+    let Some(stem) = report_name.strip_suffix(".md") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let Ok(index_dir) = fs::canonicalize(resolved_root.join("docs/runs/index")) else {
+        return false;
+    };
+    if !index_dir.starts_with(resolved_root) {
+        return false;
+    }
+    let idx_path = index_dir.join(format!("{stem}.json"));
+    let Ok(resolved_idx) = fs::canonicalize(&idx_path) else {
+        return false;
+    };
+    if !resolved_idx.starts_with(&index_dir) || !resolved_idx.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&resolved_idx) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let report_ok = val.get("report").and_then(|v| v.as_str()) == Some(report_name);
+    let binds_ok = val
+        .get("binds")
+        .and_then(|v| v.as_str())
+        .map(|b| b.trim().to_ascii_lowercase().starts_with("yes"))
+        .unwrap_or(false);
+    report_ok && binds_ok
+}
+
 pub fn collect(skills_dir: &Path, root: &Path) -> Vec<ProofRecord> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(skills_dir)
         .ok()
@@ -81,10 +129,13 @@ pub fn collect(skills_dir: &Path, root: &Path) -> Vec<ProofRecord> {
                 if !ev.is_empty() && ev != "<object>" {
                     rec.proof_evidence = Some(ev.to_string());
                     let joined = root.join(ev);
-                    if let Ok(resolved_ev) = fs::canonicalize(&joined) {
-                        rec.evidence_resolves =
-                            resolved_ev.starts_with(&resolved_root) && resolved_ev.is_file();
-                    }
+                    let direct_ok = fs::canonicalize(&joined)
+                        .map(|resolved_ev| {
+                            resolved_ev.starts_with(&resolved_root) && resolved_ev.is_file()
+                        })
+                        .unwrap_or(false);
+                    rec.evidence_resolves =
+                        direct_ok || embedded_evidence_resolves(&resolved_root, ev);
                 }
             }
         }
@@ -252,4 +303,58 @@ pub fn run_cli(args: &ProofStatusArgs) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn h13_proof_status_check_passes_on_embedded_catalog() {
+        let tmp = TempDir::new().expect("tmp");
+        let embedded_root =
+            of_install::embedded::materialize_catalog(Some(tmp.path()), env!("CARGO_PKG_VERSION"))
+                .expect("materialize embedded catalog");
+        let records = collect(&embedded_root.join("skills"), &embedded_root);
+        assert!(!records.is_empty());
+        let failures = check_failures(&records);
+        assert!(
+            failures.is_empty(),
+            "embedded catalog proof-status --check failed: {failures:?}"
+        );
+        let rc = run_cli(&ProofStatusArgs {
+            json: false,
+            check: true,
+            root: Some(embedded_root),
+        });
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn h13_proof_status_rejects_missing_evidence_and_traversal_escapes() {
+        let tmp = TempDir::new().expect("tmp");
+        let root = tmp.path().join("cat");
+        fs::create_dir_all(root.join("skills/bad-mission")).expect("mkdir");
+        fs::write(
+            root.join("skills/bad-mission/SKILL.md"),
+            "---\nname: bad-mission\nmetadata:\n  proof: self-run\n  proof_evidence: docs/runs/missing.md\n---\n# body\n",
+        )
+        .expect("write");
+        let rc = run_cli(&ProofStatusArgs {
+            json: false,
+            check: true,
+            root: Some(root.clone()),
+        });
+        assert_eq!(rc, 1);
+
+        // Even with embedded stamp, traversal outside docs/runs/ must never resolve.
+        fs::write(root.join(".embedded-catalog-complete"), "stamp\n").expect("write");
+        fs::write(tmp.path().join("outside.md"), "outside\n").expect("write");
+        assert!(!embedded_evidence_resolves(&root, "../outside.md"));
+        assert!(!embedded_evidence_resolves(
+            &root,
+            "docs/runs/../outside.md"
+        ));
+    }
 }

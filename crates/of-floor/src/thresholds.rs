@@ -1,13 +1,22 @@
 //! Constraints-row key extraction, Unicode NFKC folding, and threshold-lowering detection,
-//! mirroring `runtime/scripts/floor_guard.py:526-718`.
+//! mirroring `runtime/scripts/floor_guard.py:526-718` with hardened unit normalization,
+//! signed/leading-decimal parsing, ceiling comparators, and pairwise/by-unit matching.
 
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
-fn nfkc(s: &str) -> String {
-    s.nfkc().collect()
+pub fn normalize_text(s: &str) -> String {
+    s.replace('\u{FF5C}', "|")
+        .replace('\u{2212}', "-")
+        .nfkc()
+        .collect()
+}
+
+pub fn is_table_row(text: &str) -> bool {
+    normalize_text(text).trim().starts_with('|')
 }
 
 fn not_a_threshold_re() -> &'static Regex {
@@ -18,21 +27,18 @@ fn not_a_threshold_re() -> &'static Regex {
     })
 }
 
-fn number_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d+(?:\.\d+)?").expect("regex"))
-}
-
 fn number_unit_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s?(%|[A-Za-z]+)?").expect("regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"(-)?(\d+(?:\.\d+)?|\.\d+)([ \t]?)(%|[A-Za-zµμ]+)?").expect("regex")
+    })
 }
 
 fn floor_words_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)>=|<=|≥|≤|\bfloor\b|\bthreshold\b|\beffective\b|\bminimum\b|\bat least\b|\bno (?:lower|less|fewer)\b",
+            r"(?i)>=|<=|≥|≤|\bfloor\b|\bceiling\b|\bthreshold\b|\beffective\b|\bmin(?:imum)?\b|\bmax(?:imum)?\b|\bat least\b|\bat most\b|\bunder\b|\bbelow\b|\bno (?:lower|less|fewer|higher|more|greater)\b",
         )
         .expect("regex")
     })
@@ -45,17 +51,192 @@ fn comparator_re() -> &'static Regex {
 
 fn comparator_numeric_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*\d").expect("regex"))
+    RE.get_or_init(|| Regex::new(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*-?(?:\d|\.\d)").expect("regex"))
 }
 
-fn comparator_number_re() -> &'static Regex {
+fn dir_cue_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*(\d+(?:\.\d+)?)").expect("regex"))
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(<=|≤|<|>=|≥|>|\b(?:max|maximum|at\s+most|under|below|ceiling|upper\s+bound|no\s+(?:more|greater|higher)\s+than|min|minimum|at\s+least|above|over|floor|lower\s+bound|no\s+(?:less|lower|fewer)\s+than)\b)",
+        )
+        .expect("regex")
+    })
+}
+
+fn label_dir_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(<=|≤|<|>=|≥|>|\b(?:max|maximum|at\s+most|ceiling|upper\s+bound|min|minimum|at\s+least|floor|lower\s+bound)\b)",
+        )
+        .expect("regex")
+    })
+}
+
+fn trailing_comparator_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*$").expect("regex"))
+}
+
+fn leading_number_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[ \t]+-?(?:\d|\.\d)").expect("regex"))
 }
 
 fn row_bullet_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[-*#\s]*([A-Za-z0-9_.][A-Za-z0-9_.-]*)").expect("regex"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum UnitDim {
+    None,
+    Percent,
+    Bytes,
+    Duration,
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Floor,
+    Ceiling,
+}
+
+#[derive(Debug, Clone)]
+struct Measure {
+    raw_val: f64,
+    unit: String,
+    dim: UnitDim,
+    norm_val: f64,
+    dir: Direction,
+    has_comparator: bool,
+}
+
+fn is_known_unit_strict(raw_unit: &str) -> bool {
+    if raw_unit == "B" || raw_unit == "%" {
+        return true;
+    }
+    let low = raw_unit.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "byte"
+            | "bytes"
+            | "kb"
+            | "kib"
+            | "mb"
+            | "mib"
+            | "gb"
+            | "gib"
+            | "tb"
+            | "tib"
+            | "ns"
+            | "nsec"
+            | "nsecs"
+            | "us"
+            | "µs"
+            | "μs"
+            | "usec"
+            | "usecs"
+            | "ms"
+            | "msec"
+            | "msecs"
+            | "s"
+            | "sec"
+            | "secs"
+            | "second"
+            | "seconds"
+            | "m"
+            | "min"
+            | "mins"
+            | "minute"
+            | "minutes"
+            | "h"
+            | "hr"
+            | "hrs"
+            | "hour"
+            | "hours"
+    )
+}
+
+fn classify_unit(unit_lower: &str) -> (UnitDim, f64) {
+    match unit_lower {
+        "" => (UnitDim::None, 1.0),
+        "%" => (UnitDim::Percent, 1.0),
+        "b" | "byte" | "bytes" => (UnitDim::Bytes, 1.0),
+        "kb" => (UnitDim::Bytes, 1_000.0),
+        "kib" => (UnitDim::Bytes, 1_024.0),
+        "mb" => (UnitDim::Bytes, 1_000_000.0),
+        "mib" => (UnitDim::Bytes, 1_048_576.0),
+        "gb" => (UnitDim::Bytes, 1_000_000_000.0),
+        "gib" => (UnitDim::Bytes, 1_073_741_824.0),
+        "tb" => (UnitDim::Bytes, 1_000_000_000_000.0),
+        "tib" => (UnitDim::Bytes, 1_099_511_627_776.0),
+        "ns" | "nsec" | "nsecs" => (UnitDim::Duration, 1.0),
+        "us" | "µs" | "μs" | "usec" | "usecs" => (UnitDim::Duration, 1_000.0),
+        "ms" | "msec" | "msecs" => (UnitDim::Duration, 1_000_000.0),
+        "s" | "sec" | "secs" | "second" | "seconds" => (UnitDim::Duration, 1_000_000_000.0),
+        "m" | "min" | "mins" | "minute" | "minutes" => (UnitDim::Duration, 60_000_000_000.0),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (UnitDim::Duration, 3_600_000_000_000.0),
+        other => (UnitDim::Other(other.to_string()), 1.0),
+    }
+}
+
+fn cue_direction(cue: &str) -> Direction {
+    let low = cue.to_ascii_lowercase();
+    if low == "<="
+        || low == "≤"
+        || low == "<"
+        || low == "max"
+        || low == "maximum"
+        || low == "ceiling"
+        || low == "under"
+        || low == "below"
+        || low.starts_with("at most")
+        || low.starts_with("upper")
+        || low.starts_with("no more")
+        || low.starts_with("no greater")
+        || low.starts_with("no higher")
+    {
+        Direction::Ceiling
+    } else {
+        Direction::Floor
+    }
+}
+
+fn last_direction_in(slice: &str) -> Option<Direction> {
+    let mut found = None;
+    for m in dir_cue_re().find_iter(slice) {
+        let tok = m.as_str();
+        // Avoid matching arrows like `->` or `<-` as comparators.
+        if tok == ">" && slice[..m.start()].ends_with('-') {
+            continue;
+        }
+        if tok == "<" && slice[m.end()..].starts_with('-') {
+            continue;
+        }
+        found = Some(cue_direction(tok));
+    }
+    found
+}
+
+fn row_context_direction(cells_before: &[String]) -> Direction {
+    let mut dir = None;
+    for cell in cells_before {
+        let folded = normalize_text(cell);
+        for m in label_dir_re().find_iter(&folded) {
+            let tok = m.as_str();
+            if tok == ">" && folded[..m.start()].ends_with('-') {
+                continue;
+            }
+            if tok == "<" && folded[m.end()..].starts_with('-') {
+                continue;
+            }
+            dir = Some(cue_direction(tok));
+        }
+    }
+    dir.unwrap_or(Direction::Floor)
 }
 
 pub fn is_constraints(path: &str, constraints_name: &str) -> bool {
@@ -81,7 +262,8 @@ pub fn fmt_g(v: f64) -> String {
 }
 
 fn count_ge_comp(text: &str) -> usize {
-    let chars: Vec<char> = text.chars().collect();
+    let folded = normalize_text(text);
+    let chars: Vec<char> = folded.chars().collect();
     let mut count = 0usize;
     let mut i = 0usize;
     while i < chars.len() {
@@ -106,7 +288,8 @@ fn count_ge_comp(text: &str) -> usize {
 }
 
 fn count_le_comp(text: &str) -> usize {
-    let chars: Vec<char> = text.chars().collect();
+    let folded = normalize_text(text);
+    let chars: Vec<char> = folded.chars().collect();
     let mut count = 0usize;
     let mut i = 0usize;
     while i < chars.len() {
@@ -135,45 +318,87 @@ fn comparator_flipped(bcell: &str, acell: &str) -> bool {
     let a_ge = count_ge_comp(acell);
     let b_le = count_le_comp(bcell);
     let a_le = count_le_comp(acell);
-    b_ge > 0 && a_ge < b_ge && a_le > b_le
+    (b_ge > 0 && a_ge < b_ge && a_le > b_le) || (b_le > 0 && a_le < b_le && a_ge > b_ge)
 }
 
-fn comparator_numbers(text: &str) -> Vec<f64> {
-    let folded = nfkc(text);
+fn parse_measures(text: &str, default_dir: Direction) -> Vec<Measure> {
+    let folded = normalize_text(text);
     let cleaned = not_a_threshold_re().replace_all(&folded, " ");
-    comparator_number_re()
-        .captures_iter(&cleaned)
-        .filter_map(|c| c[1].parse::<f64>().ok())
-        .collect()
+    let mut out = Vec::new();
+    let mut prev_end = 0usize;
+    let mut active_dir = default_dir;
+
+    for caps in number_unit_re().captures_iter(&cleaned) {
+        let full = caps.get(0).expect("full match");
+        let has_sign = caps.get(1).is_some();
+        let num_str = &caps[2];
+        let had_space = !caps.get(3).map(|m| m.as_str()).unwrap_or("").is_empty();
+        let raw_unit = caps.get(4).map(|m| m.as_str());
+
+        let prev_char = cleaned[..full.start()].chars().next_back();
+        let prev_is_ident = prev_char.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+
+        // Ignore trailing version fragments like `.3` in `1.2.3`.
+        if num_str.starts_with('.') && prev_is_ident {
+            continue;
+        }
+
+        let Ok(mut val) = num_str.parse::<f64>() else {
+            continue;
+        };
+        if has_sign && !prev_is_ident && val != 0.0 {
+            val = -val;
+        }
+
+        let unit = match raw_unit {
+            Some(u) => {
+                let tail = &cleaned[full.end()..];
+                if had_space && leading_number_re().is_match(tail) && !is_known_unit_strict(u) {
+                    String::new()
+                } else {
+                    u.to_lowercase()
+                }
+            }
+            None => String::new(),
+        };
+
+        let between = &cleaned[prev_end..full.start()];
+        if let Some(d) = last_direction_in(between) {
+            active_dir = d;
+        }
+        let has_comparator = trailing_comparator_re().is_match(between);
+        let (dim, scale) = classify_unit(&unit);
+        let norm_val = val * scale;
+
+        out.push(Measure {
+            raw_val: val,
+            unit,
+            dim,
+            norm_val,
+            dir: active_dir,
+            has_comparator,
+        });
+        prev_end = full.end();
+    }
+    out
 }
 
 pub fn numbers(text: &str) -> Vec<f64> {
-    let folded = nfkc(text);
-    let cleaned = not_a_threshold_re().replace_all(&folded, " ");
-    number_re()
-        .find_iter(&cleaned)
-        .filter_map(|m| m.as_str().parse::<f64>().ok())
+    parse_measures(text, Direction::Floor)
+        .into_iter()
+        .map(|m| m.raw_val)
         .collect()
 }
 
 pub fn numbers_with_units(text: &str) -> Vec<(f64, String)> {
-    let folded = nfkc(text);
-    let cleaned = not_a_threshold_re().replace_all(&folded, " ");
-    number_unit_re()
-        .captures_iter(&cleaned)
-        .filter_map(|c| {
-            let val = c[1].parse::<f64>().ok()?;
-            let unit = c
-                .get(2)
-                .map(|m| m.as_str().to_ascii_lowercase())
-                .unwrap_or_default();
-            Some((val, unit))
-        })
+    parse_measures(text, Direction::Floor)
+        .into_iter()
+        .map(|m| (m.raw_val, m.unit))
         .collect()
 }
 
 pub fn cells(text: &str) -> Vec<String> {
-    let folded = nfkc(text);
+    let folded = normalize_text(text);
     let trimmed = folded.trim();
     if trimmed.starts_with('|') {
         trimmed
@@ -187,7 +412,7 @@ pub fn cells(text: &str) -> Vec<String> {
 }
 
 pub fn row_key(text: &str) -> String {
-    let folded = nfkc(text);
+    let folded = normalize_text(text);
     let trimmed = folded.trim();
     if !trimmed.starts_with('|') {
         return row_bullet_key_re()
@@ -212,11 +437,244 @@ pub fn shape_key(text: &str) -> String {
     if key.is_empty() {
         return String::new();
     }
-    if text.trim().starts_with('|') {
+    if is_table_row(text) {
         format!("row:{key}")
     } else {
         format!("line:{key}")
     }
+}
+
+fn is_weaker(old: &Measure, new: &Measure) -> bool {
+    let (ov, nv) = if old.dim == new.dim {
+        (old.norm_val, new.norm_val)
+    } else {
+        (old.raw_val, new.raw_val)
+    };
+    match old.dir {
+        Direction::Floor => nv < ov,
+        Direction::Ceiling => nv > ov,
+    }
+}
+
+fn same_value(a: &Measure, b: &Measure) -> bool {
+    a.dim == b.dim && (a.norm_val - b.norm_val).abs() <= 1e-12 * a.norm_val.abs().max(1.0)
+}
+
+fn format_change(old: &Measure, new: &Measure) -> String {
+    if old.unit != new.unit && (!old.unit.is_empty() || !new.unit.is_empty()) {
+        format!(
+            "{}{} -> {}{}",
+            fmt_g(old.raw_val),
+            old.unit,
+            fmt_g(new.raw_val),
+            new.unit
+        )
+    } else {
+        format!("{} -> {}", fmt_g(old.raw_val), fmt_g(new.raw_val))
+    }
+}
+
+fn compare_single_cell(bcell: &str, acell: &str, default_dir: Direction) -> Option<String> {
+    let b_folded = normalize_text(bcell);
+    let a_folded = normalize_text(acell);
+    if comparator_flipped(&b_folded, &a_folded) {
+        return Some("comparator direction flipped".to_string());
+    }
+    let b_meas = parse_measures(&b_folded, default_dir);
+    let a_meas = parse_measures(&a_folded, default_dir);
+
+    if !b_meas.is_empty()
+        && comparator_re().is_match(&b_folded)
+        && !comparator_numeric_re().is_match(&a_folded)
+    {
+        return Some("criterion no longer compares against a number".to_string());
+    }
+    if b_meas.is_empty() {
+        return None;
+    }
+    if a_meas.is_empty() {
+        return Some(format!("{} -> (no number)", fmt_g(b_meas[0].raw_val)));
+    }
+
+    // Fast path: equal number of measurements whose dimensions line up pairwise.
+    if b_meas.len() == a_meas.len()
+        && b_meas
+            .iter()
+            .zip(a_meas.iter())
+            .all(|(b, a)| b.dim == a.dim)
+    {
+        for (old, new) in b_meas.iter().zip(a_meas.iter()) {
+            if is_weaker(old, new) {
+                return Some(format_change(old, new));
+            }
+        }
+        return None;
+    }
+
+    // Group measurements by normalized unit dimension so unrelated numbers in the same cell
+    // (e.g. `80% across 10` -> `10% across 100`) never mask one another.
+    let mut b_by_dim: BTreeMap<UnitDim, Vec<&Measure>> = BTreeMap::new();
+    let mut a_by_dim: BTreeMap<UnitDim, Vec<&Measure>> = BTreeMap::new();
+    for m in &b_meas {
+        b_by_dim.entry(m.dim.clone()).or_default().push(m);
+    }
+    for m in &a_meas {
+        a_by_dim.entry(m.dim.clone()).or_default().push(m);
+    }
+
+    let mut dim_order: Vec<UnitDim> = Vec::new();
+    for m in &b_meas {
+        if !dim_order.contains(&m.dim) {
+            dim_order.push(m.dim.clone());
+        }
+    }
+
+    let a_has_constraint =
+        floor_words_re().is_match(&a_folded) || comparator_re().is_match(&a_folded);
+
+    for dim in dim_order {
+        let bs = &b_by_dim[&dim];
+        let as_vec = a_by_dim.get(&dim).map(Vec::as_slice).unwrap_or(&[]);
+
+        if as_vec.is_empty() {
+            // Unit disappeared (e.g. `80%` -> `60` or `80%` -> word).
+            if b_meas.len() == 1 && a_meas.len() == 1 {
+                if is_weaker(bs[0], &a_meas[0]) {
+                    return Some(format_change(bs[0], &a_meas[0]));
+                }
+                continue;
+            }
+            if a_meas.len() < b_meas.len() {
+                return Some(format!("{} -> (no number)", fmt_g(bs[0].raw_val)));
+            }
+            // Fallback to comparing against remaining numbers of any dimension.
+            let mut weaker: Vec<&Measure> =
+                a_meas.iter().filter(|new| is_weaker(bs[0], new)).collect();
+            if !weaker.is_empty() {
+                weaker.sort_by(|x, y| {
+                    x.raw_val
+                        .partial_cmp(&y.raw_val)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let picked = match bs[0].dir {
+                    Direction::Floor => weaker[weaker.len() - 1],
+                    Direction::Ceiling => weaker[0],
+                };
+                return Some(format_change(bs[0], picked));
+            }
+            continue;
+        }
+
+        // Multiset 1-to-1 cancellation within the SAME unit dimension only.
+        let mut used_a = vec![false; as_vec.len()];
+        let mut gone: Vec<&Measure> = Vec::new();
+        for &old in bs {
+            if let Some(idx) = as_vec
+                .iter()
+                .enumerate()
+                .position(|(i, new)| !used_a[i] && same_value(old, new))
+            {
+                used_a[idx] = true;
+            } else {
+                gone.push(old);
+            }
+        }
+        let fresh: Vec<&Measure> = as_vec
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| if !used_a[i] { Some(m) } else { None })
+            .collect();
+
+        if gone.is_empty() {
+            if !fresh.is_empty() {
+                for &old in bs {
+                    for &new in &fresh {
+                        if new.has_comparator && is_weaker(old, new) {
+                            return Some(format_change(old, new));
+                        }
+                    }
+                    let mut weaker: Vec<&Measure> = fresh
+                        .iter()
+                        .copied()
+                        .filter(|new| is_weaker(old, new))
+                        .collect();
+                    if !weaker.is_empty() && (old.dim != UnitDim::None || a_has_constraint) {
+                        weaker.sort_by(|x, y| {
+                            x.norm_val
+                                .partial_cmp(&y.norm_val)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        let picked = match old.dir {
+                            Direction::Floor => weaker[0],
+                            Direction::Ceiling => weaker[weaker.len() - 1],
+                        };
+                        return Some(format_change(old, picked));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if fresh.is_empty() {
+            return Some(format!("{} -> (no number)", fmt_g(gone[0].raw_val)));
+        }
+
+        if gone.len() == fresh.len() {
+            for (old, new) in gone.iter().zip(fresh.iter()) {
+                if is_weaker(old, new) {
+                    return Some(format_change(old, new));
+                }
+            }
+            continue;
+        }
+
+        for &old in &gone {
+            let mut weaker: Vec<&Measure> = fresh
+                .iter()
+                .copied()
+                .filter(|new| is_weaker(old, new))
+                .collect();
+            if !weaker.is_empty() {
+                weaker.sort_by(|x, y| {
+                    x.norm_val
+                        .partial_cmp(&y.norm_val)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let picked = match old.dir {
+                    Direction::Floor => weaker[weaker.len() - 1],
+                    Direction::Ceiling => weaker[0],
+                };
+                return Some(format_change(old, picked));
+            }
+        }
+
+        for &old in bs {
+            for &new in &fresh {
+                if new.has_comparator && is_weaker(old, new) {
+                    return Some(format_change(old, new));
+                }
+            }
+            let mut weaker: Vec<&Measure> = fresh
+                .iter()
+                .copied()
+                .filter(|new| is_weaker(old, new))
+                .collect();
+            if !weaker.is_empty() && (old.dim != UnitDim::None || a_has_constraint) {
+                weaker.sort_by(|x, y| {
+                    x.norm_val
+                        .partial_cmp(&y.norm_val)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let picked = match old.dir {
+                    Direction::Floor => weaker[0],
+                    Direction::Ceiling => weaker[weaker.len() - 1],
+                };
+                return Some(format_change(old, picked));
+            }
+        }
+    }
+
+    None
 }
 
 pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
@@ -224,171 +682,41 @@ pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
     let a_cells = cells(after_text);
 
     if b_cells.len() == 1 && a_cells.len() == 1 {
-        let bcell = &b_cells[0];
-        let acell = &a_cells[0];
-        let b_units = numbers_with_units(bcell);
-        let a_units = numbers_with_units(acell);
-        let before: Vec<f64> = b_units.iter().map(|(v, _)| *v).collect();
-        let after: Vec<f64> = a_units.iter().map(|(v, _)| *v).collect();
-        if comparator_flipped(bcell, acell) {
-            return Some("comparator direction flipped".to_string());
-        }
-        if !before.is_empty()
-            && comparator_re().is_match(bcell)
-            && !comparator_numeric_re().is_match(acell)
-        {
-            return Some("criterion no longer compares against a number".to_string());
-        }
-        let gone: Vec<(f64, String)> = b_units
-            .iter()
-            .filter(|(v, _)| !after.contains(v))
-            .cloned()
-            .collect();
-        let fresh: Vec<(f64, String)> = a_units
-            .iter()
-            .filter(|(v, _)| !before.contains(v))
-            .cloned()
-            .collect();
-        if gone.is_empty() {
-            if !fresh.is_empty() {
-                let a_comp: Vec<f64> = comparator_numbers(acell)
-                    .into_iter()
-                    .filter(|v| !before.contains(v))
-                    .collect();
-                for (old, unit) in &b_units {
-                    for &new in &a_comp {
-                        if new < *old {
-                            return Some(format!("{} -> {}", fmt_g(*old), fmt_g(new)));
-                        }
-                    }
-                    let same_unit: Vec<f64> = fresh
-                        .iter()
-                        .filter(|(new, u)| u == unit && *new < *old)
-                        .map(|(new, _)| *new)
-                        .collect();
-                    if !same_unit.is_empty()
-                        && (!unit.is_empty()
-                            || floor_words_re().is_match(acell)
-                            || comparator_re().is_match(acell))
-                    {
-                        let min_v = same_unit.iter().copied().fold(f64::INFINITY, f64::min);
-                        return Some(format!("{} -> {}", fmt_g(*old), fmt_g(min_v)));
-                    }
-                }
-            }
-            return None;
-        }
-        if fresh.is_empty() {
-            return Some(format!("{} -> (no number)", fmt_g(gone[0].0)));
-        }
-        if fresh.len() == gone.len() {
-            for ((old, _), (new, _)) in gone.iter().zip(fresh.iter()) {
-                if new < old {
-                    return Some(format!("{} -> {}", fmt_g(*old), fmt_g(*new)));
-                }
-            }
-            return None;
-        }
-        for (old, unit) in &gone {
-            let same: Vec<f64> = fresh
-                .iter()
-                .filter(|(_, u)| u == unit)
-                .map(|(v, _)| *v)
-                .collect();
-            let candidates: Vec<f64> = if !same.is_empty() {
-                same
-            } else {
-                fresh.iter().map(|(v, _)| *v).collect()
-            };
-            let lower: Vec<f64> = candidates.into_iter().filter(|new| new < old).collect();
-            if !lower.is_empty() {
-                let max_l = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                return Some(format!("{} -> {}", fmt_g(*old), fmt_g(max_l)));
-            }
-        }
-        let a_comp: Vec<f64> = comparator_numbers(acell)
-            .into_iter()
-            .filter(|v| !before.contains(v))
-            .collect();
-        for (old, unit) in &b_units {
-            for &new in &a_comp {
-                if new < *old {
-                    return Some(format!("{} -> {}", fmt_g(*old), fmt_g(new)));
-                }
-            }
-            let same_unit: Vec<f64> = fresh
-                .iter()
-                .filter(|(new, u)| u == unit && *new < *old)
-                .map(|(new, _)| *new)
-                .collect();
-            if !same_unit.is_empty()
-                && (!unit.is_empty()
-                    || floor_words_re().is_match(acell)
-                    || comparator_re().is_match(acell))
-            {
-                let min_v = same_unit.iter().copied().fold(f64::INFINITY, f64::min);
-                return Some(format!("{} -> {}", fmt_g(*old), fmt_g(min_v)));
-            }
-        }
-        return None;
+        return compare_single_cell(&b_cells[0], &a_cells[0], Direction::Floor);
     }
 
     for (i, bcell) in b_cells.iter().enumerate() {
         let acell = a_cells.get(i).map(|s| s.as_str()).unwrap_or("");
-        if comparator_flipped(bcell, acell) {
+        let b_folded = normalize_text(bcell);
+        let a_folded = normalize_text(acell);
+        if comparator_flipped(&b_folded, &a_folded) {
             return Some("comparator direction flipped".to_string());
         }
-        let before = numbers(bcell);
-        let after = numbers(acell);
-        for (j, &value) in before.iter().enumerate() {
-            if j >= after.len() {
-                return Some(format!("{} -> (no number)", fmt_g(value)));
-            }
-            if after[j] < value {
-                return Some(format!("{} -> {}", fmt_g(value), fmt_g(after[j])));
+        let default_dir = row_context_direction(&b_cells[..i]);
+        let b_meas = parse_measures(&b_folded, default_dir);
+        let a_meas = parse_measures(&a_folded, default_dir);
+
+        if !b_meas.is_empty() {
+            if let Some(detail) = compare_single_cell(bcell, acell, default_dir) {
+                return Some(detail);
             }
         }
-        if !before.is_empty()
-            && comparator_re().is_match(bcell)
-            && !comparator_numeric_re().is_match(acell)
-        {
-            return Some("criterion no longer compares against a number".to_string());
-        }
-        if after.len() > before.len()
-            && (floor_words_re().is_match(acell) || comparator_re().is_match(acell))
+        if a_meas.len() > b_meas.len()
+            && (floor_words_re().is_match(&a_folded) || comparator_re().is_match(&a_folded))
         {
             return Some(format!(
                 "a floor-shaped number was added: {}",
-                fmt_g(after[before.len()])
+                fmt_g(a_meas[b_meas.len()].raw_val)
             ));
         }
-        if after.len() > before.len() && !before.is_empty() {
-            let b_units = numbers_with_units(bcell);
-            let a_units = numbers_with_units(acell);
-            let fresh: Vec<(f64, String)> = a_units
-                .into_iter()
-                .filter(|(v, _)| !before.contains(v))
-                .collect();
-            for (old, unit) in &b_units {
-                if unit.is_empty() {
-                    continue;
-                }
-                let same: Vec<f64> = fresh
-                    .iter()
-                    .filter(|(new, u)| u == unit && *new < *old)
-                    .map(|(new, _)| *new)
-                    .collect();
-                if !same.is_empty() {
-                    let min_v = same.iter().copied().fold(f64::INFINITY, f64::min);
-                    return Some(format!("{} -> {}", fmt_g(*old), fmt_g(min_v)));
-                }
-            }
-        }
     }
+
     let extra_start = b_cells.len().min(a_cells.len());
     for acell in &a_cells[extra_start..] {
-        let nums = numbers(acell);
-        if !nums.is_empty() && (floor_words_re().is_match(acell) || comparator_re().is_match(acell))
+        let a_folded = normalize_text(acell);
+        let nums = numbers(&a_folded);
+        if !nums.is_empty()
+            && (floor_words_re().is_match(&a_folded) || comparator_re().is_match(&a_folded))
         {
             return Some(format!(
                 "a floor-shaped number was added: {}",
@@ -397,4 +725,145 @@ pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullwidth_pipes_normalize_across_cells_row_key_and_shape_key() {
+        let ascii = "| D1 | coverage | 85 |";
+        let fullwidth = "\u{FF5C} D1 \u{FF5C} coverage \u{FF5C} 60 \u{FF5C}";
+        assert!(is_table_row(fullwidth));
+        assert_eq!(row_key(fullwidth), "d1");
+        assert_eq!(shape_key(fullwidth), "row:d1");
+        assert_eq!(shape_key(ascii), shape_key(fullwidth));
+        assert_eq!(cells(fullwidth), vec!["D1", "coverage", "60"]);
+        assert_eq!(lowering(ascii, fullwidth).as_deref(), Some("85 -> 60"));
+    }
+
+    #[test]
+    fn signed_and_leading_decimal_numbers_are_preserved() {
+        assert_eq!(numbers("-50"), vec![-50.0]);
+        assert_eq!(numbers(".50"), vec![0.5]);
+        assert_eq!(numbers("-.50"), vec![-0.5]);
+        assert_eq!(numbers("v1.2 and 3"), vec![1.2, 3.0]);
+        assert_eq!(
+            numbers_with_units("min -10 dB and .75"),
+            vec![(-10.0, "db".to_string()), (0.75, String::new())]
+        );
+        // Floor lowered with negative numbers: -10 -> -50 is weaker
+        assert_eq!(
+            lowering("| D1 | min score | -10 |", "| D1 | min score | -50 |").as_deref(),
+            Some("-10 -> -50")
+        );
+        // Floor lowered with leading decimals: .80 -> .50 is weaker
+        assert_eq!(
+            lowering("| D1 | ratio | .80 |", "| D1 | ratio | .50 |").as_deref(),
+            Some("0.8 -> 0.5")
+        );
+        assert!(lowering("| D1 | ratio | .50 |", "| D1 | ratio | .80 |").is_none());
+    }
+
+    #[test]
+    fn unit_normalization_catches_data_size_and_duration_weakening() {
+        // Data size floor weakened by unit downgrade (same raw number 10)
+        assert_eq!(
+            lowering("| D1 | buffer | 10 MB |", "| D1 | buffer | 10 B |").as_deref(),
+            Some("10mb -> 10b")
+        );
+        assert!(lowering("| D1 | buffer | 10 KB |", "| D1 | buffer | 10 MB |").is_none());
+        assert_eq!(
+            lowering("| D1 | buffer | 1 GiB |", "| D1 | buffer | 500 MiB |").as_deref(),
+            Some("1gib -> 500mib")
+        );
+
+        // Duration ceiling relaxed across units: 1s -> 2000ms
+        assert_eq!(
+            lowering("| P1 | p95 | <= 1s |", "| P1 | p95 | <= 2000ms |").as_deref(),
+            Some("1s -> 2000ms")
+        );
+        // Duration ceiling tightened across units: 1s -> 500ms
+        assert!(lowering("| P1 | p95 | <= 1s |", "| P1 | p95 | <= 500ms |").is_none());
+        // Microsecond unit normalization (`µs` vs `ms`)
+        assert_eq!(
+            lowering("latency <= 500µs", "latency <= 1ms").as_deref(),
+            Some("500μs -> 1ms")
+        );
+    }
+
+    #[test]
+    fn ceiling_comparators_flag_increases_and_allow_decreases() {
+        for (before, after) in [
+            ("| P1 | p95 | <= 200ms |", "| P1 | p95 | <= 99999ms |"),
+            ("| P1 | p95 | < 200ms |", "| P1 | p95 | < 500ms |"),
+            ("| P1 | p95 | ≤ 200ms |", "| P1 | p95 | ≤ 400ms |"),
+            ("max latency 200ms", "max latency 500ms"),
+            ("at most 5 errors", "at most 10 errors"),
+            ("under 100ms", "under 250ms"),
+            ("below 50 KB", "below 1 MB"),
+            (
+                "| P1 | max memory | 100 MB |",
+                "| P1 | max memory | 500 MB |",
+            ),
+            (
+                "| P1 | p95 | <= 200ms |",
+                "| P1 | p95 | <= 99999ms (was 200ms) |",
+            ),
+        ] {
+            assert!(
+                lowering(before, after).is_some(),
+                "expected ceiling relaxation to flag: {before:?} -> {after:?}"
+            );
+        }
+        // Tightening a ceiling must stay silent
+        assert!(lowering("| P1 | p95 | <= 200ms |", "| P1 | p95 | <= 100ms |").is_none());
+        assert!(lowering(
+            "| P1 | max memory | 100 MB |",
+            "| P1 | max memory | 50 MB |"
+        )
+        .is_none());
+        // Flipping ceiling to floor must flag
+        assert_eq!(
+            lowering("| P1 | p95 | <= 200ms |", "| P1 | p95 | >= 200ms |").as_deref(),
+            Some("comparator direction flipped")
+        );
+    }
+
+    #[test]
+    fn single_cell_multi_number_masking_is_blocked() {
+        // Adversarial bypass: `10` in before used to mask `10%` in after.
+        assert_eq!(
+            lowering("80% across 10", "10% across 100").as_deref(),
+            Some("80 -> 10")
+        );
+        // Even if reordered inside the same cell:
+        assert_eq!(
+            lowering("80% across 10", "across 100, 10%").as_deref(),
+            Some("80 -> 10")
+        );
+        // Preserves existing legitimate behavior:
+        assert_eq!(
+            lowering("| D | a 10 b 20 |", "| D | a 10 b 15 |").as_deref(),
+            Some("20 -> 15")
+        );
+        assert!(lowering("| D | a 10 |", "| D | a 10 b 5 |").is_none());
+        assert!(lowering(
+            "| D9 | coverage | line >= 80% | `coverage report` | validate.yml | **75% (6058 stmts, 1541 missed) — BELOW BAR** | FROZEN-BELOW-BAR |",
+            "| D9 | coverage | line >= 80% | `coverage report` | validate.yml | **76% (6100 stmts, 1600 missed) — BELOW BAR** | FROZEN-BELOW-BAR |"
+        ).is_none());
+        assert_eq!(
+            lowering(
+                "| D9 | coverage | line >= 80% | `coverage report` | validate.yml | **75% (6058 stmts, 1541 missed) — BELOW BAR** | FROZEN-BELOW-BAR |",
+                "| D9 | coverage | line >= 80% | `coverage report` | validate.yml | **74% (6100 stmts, 1600 missed) — BELOW BAR** | FROZEN-BELOW-BAR |"
+            ).as_deref(),
+            Some("75 -> 74")
+        );
+        assert!(lowering(
+            "- D9: the human froze 80% against an UNMEASURED dimension",
+            "- D9: the human froze 85% against an UNMEASURED dimension (3 modules)"
+        )
+        .is_none());
+    }
 }

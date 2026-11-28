@@ -1029,59 +1029,161 @@ pub fn write_receipt(params: &WriteReceiptParams<'_>) -> Result<EgressRecord, St
 
     #[cfg(not(unix))]
     {
-        use std::io::Write;
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                fs::create_dir(parent).map_err(|e| {
-                    format!(
-                        "the ledger's directory {} does not exist and could not be created: {e}",
-                        parent.display()
-                    )
-                })?;
-            }
-        }
-        let data = if path.exists() {
-            fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?
-        } else {
-            Vec::new()
-        };
-        let scanned = scan(&data);
-        if let Some(broken) = scanned.broken_line {
-            let reason = scanned.reason.unwrap_or_default();
-            return Err(format!(
-                "{}:{broken} fails verification ({reason}); refusing to chain a receipt onto a ledger the verifier refuses. Repair it, and record why, before sending",
-                path.display()
-            ));
-        }
-        let prev = scanned
-            .receipts
-            .last()
-            .map(|(_, raw, _)| sha256_hex(raw))
-            .unwrap_or_default();
-        let mut rec = EgressRecord {
-            version: FORMAT_VERSION,
-            id: String::new(),
-            ts: ts_str,
+        write_receipt_portable(&PortableReceiptInput {
+            path,
+            ts_str,
             sink,
             host,
             payload_class,
-            bytes: nbytes,
-            payload_sha256: payload_sha256.map(|s| s.to_string()),
+            nbytes,
+            payload_sha256,
             consent,
-            prev,
-        };
-        rec.id = rec.compute_id();
-        let line = format!("{}\n", rec.canonical_line());
-        let mut fh = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("receipt could not be written to {}: {e}", path.display()))?;
-        fh.write_all(line.as_bytes())
-            .and_then(|_| fh.sync_all())
-            .map_err(|e| format!("receipt could not be written to {}: {e}", path.display()))?;
-        Ok(rec)
+        })
     }
+}
+
+#[cfg(any(not(unix), test))]
+struct PortableReceiptInput<'a> {
+    path: &'a Path,
+    ts_str: String,
+    sink: String,
+    host: String,
+    payload_class: String,
+    nbytes: u64,
+    payload_sha256: Option<&'a str>,
+    consent: String,
+}
+
+#[cfg(any(not(unix), test))]
+fn write_receipt_portable(input: &PortableReceiptInput<'_>) -> Result<EgressRecord, String> {
+    use std::io::Write;
+
+    let path = input.path;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir(parent).map_err(|e| {
+            format!(
+                "the ledger's directory {} does not exist and could not be created: {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let data = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "receipt ledger {} is a symlink; refusing to write",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "receipt ledger {} is not a regular file",
+                    path.display()
+                ));
+            }
+            fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "receipt could not be written to {}: {e}",
+                path.display()
+            ));
+        }
+    };
+
+    let scanned = scan(&data);
+    if let Some(broken) = scanned.broken_line {
+        let reason = scanned.reason.unwrap_or_default();
+        return Err(format!(
+            "{}:{broken} fails verification ({reason}); refusing to chain a receipt onto a ledger the verifier refuses. Repair it, and record why, before sending",
+            path.display()
+        ));
+    }
+
+    let prev = scanned
+        .receipts
+        .last()
+        .map(|(_, raw, _)| sha256_hex(raw))
+        .unwrap_or_default();
+    let mut rec = EgressRecord {
+        version: FORMAT_VERSION,
+        id: String::new(),
+        ts: input.ts_str.clone(),
+        sink: input.sink.clone(),
+        host: input.host.clone(),
+        payload_class: input.payload_class.clone(),
+        bytes: input.nbytes,
+        payload_sha256: input.payload_sha256.map(|s| s.to_string()),
+        consent: input.consent.clone(),
+        prev,
+    };
+    rec.id = rec.compute_id();
+    let line = format!("{}\n", rec.canonical_line());
+
+    let mut rand_bytes = [0u8; 12];
+    getrandom::getrandom(&mut rand_bytes).map_err(|e| format!("rng failed: {e}"))?;
+    let tmp_name = format!(
+        ".egress-{}-{}.tmp",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut fh = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if !data.is_empty() {
+            fh.write_all(&data)?;
+        }
+        fh.write_all(line.as_bytes())?;
+        fh.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "receipt could not be written to {}: {e}",
+            path.display()
+        ));
+    }
+
+    // Re-check target via symlink_metadata right before atomic rename.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "receipt ledger {} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "receipt could not be written to {}: {e}",
+                path.display()
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "receipt could not be written to {}: {e}",
+            path.display()
+        ));
+    }
+
+    Ok(rec)
 }
 
 pub struct LoadedLedger {
@@ -1140,15 +1242,17 @@ pub fn load_ledger(path: &Path) -> Result<LoadedLedger, String> {
 
     #[cfg(not(unix))]
     {
-        if !path.exists() {
-            return Ok(LoadedLedger {
-                exists: false,
-                scan: scan(&[]),
-            });
-        }
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("{} is unreadable: {e}", path.display()))?;
-        if !meta.file_type().is_file() {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoadedLedger {
+                    exists: false,
+                    scan: scan(&[]),
+                });
+            }
+            Err(e) => return Err(format!("{} is unreadable: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(format!("{} is not a regular file", path.display()));
         }
         let data = fs::read(path).map_err(|e| format!("{} is unreadable: {e}", path.display()))?;
@@ -1608,4 +1712,123 @@ pub fn cmd_grants(args: &GrantsArgs) -> i32 {
         }
     }
     EXIT_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(label: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let mut rand_bytes = [0u8; 6];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        p.push(format!(
+            "of-egress-test-{label}-{}-{}",
+            std::process::id(),
+            hex::encode(rand_bytes)
+        ));
+        fs::create_dir_all(&p).expect("mkdir test dir");
+        p
+    }
+
+    #[test]
+    fn portable_write_chains_atomically_via_temp_file_and_rename() {
+        let dir = test_dir("portable-atomic");
+        let ledger = dir.join("egress.jsonl");
+
+        let r1 = write_receipt_portable(&PortableReceiptInput {
+            path: &ledger,
+            ts_str: "2026-09-01T00:00:00Z".to_string(),
+            sink: "github".to_string(),
+            host: "api.github.com".to_string(),
+            payload_class: "pr-body".to_string(),
+            nbytes: 128,
+            payload_sha256: None,
+            consent: "human:lia".to_string(),
+        })
+        .expect("first receipt writes");
+        assert!(r1.prev.is_empty());
+
+        let r2 = write_receipt_portable(&PortableReceiptInput {
+            path: &ledger,
+            ts_str: "2026-09-01T00:05:00Z".to_string(),
+            sink: "github".to_string(),
+            host: "api.github.com".to_string(),
+            payload_class: "pr-comment".to_string(),
+            nbytes: 64,
+            payload_sha256: None,
+            consent: "human:lia".to_string(),
+        })
+        .expect("second receipt chains");
+        assert!(!r2.prev.is_empty());
+
+        let data = fs::read(&ledger).expect("read ledger");
+        let scanned = scan(&data);
+        assert!(scanned.broken_line.is_none());
+        assert_eq!(scanned.receipts.len(), 2);
+
+        // No leftover temp files in directory.
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["egress.jsonl".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_write_refuses_symlink_target_via_symlink_metadata() {
+        let dir = test_dir("portable-symlink");
+        let real_target = dir.join("real.jsonl");
+        fs::write(&real_target, "sentinel\n").expect("write target");
+        let link = dir.join("egress.jsonl");
+        std::os::unix::fs::symlink(&real_target, &link).expect("symlink");
+
+        let err = write_receipt_portable(&PortableReceiptInput {
+            path: &link,
+            ts_str: "2026-09-01T00:00:00Z".to_string(),
+            sink: "github".to_string(),
+            host: "api.github.com".to_string(),
+            payload_class: "pr-body".to_string(),
+            nbytes: 12,
+            payload_sha256: None,
+            consent: "human:lia".to_string(),
+        })
+        .expect_err("symlink target must be refused");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_to_string(&real_target).expect("read target"),
+            "sentinel\n",
+            "symlink target must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_write_refuses_corrupt_ledger_without_modifying_it() {
+        let dir = test_dir("portable-corrupt");
+        let ledger = dir.join("egress.jsonl");
+        let bad = "{corrupt json\n";
+        fs::write(&ledger, bad).expect("write corrupt");
+
+        let err = write_receipt_portable(&PortableReceiptInput {
+            path: &ledger,
+            ts_str: "2026-09-01T00:00:00Z".to_string(),
+            sink: "github".to_string(),
+            host: "api.github.com".to_string(),
+            payload_class: "pr-body".to_string(),
+            nbytes: 12,
+            payload_sha256: None,
+            consent: "human:lia".to_string(),
+        })
+        .expect_err("corrupt ledger must be refused");
+        assert!(
+            err.contains("fails verification"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read_to_string(&ledger).expect("read"), bad);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

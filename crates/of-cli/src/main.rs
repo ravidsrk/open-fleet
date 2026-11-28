@@ -621,6 +621,16 @@ enum Commands {
         allow_static_nc: bool,
         #[arg(long = "no-gh")]
         no_gh: bool,
+        #[arg(long, default_value = "")]
+        provenance: String,
+        #[arg(long = "github-repo", default_value = "")]
+        github_repo: String,
+        #[arg(long = "unit-class", default_value = "")]
+        unit_class: String,
+        #[arg(long, default_value = "")]
+        lighting: String,
+        #[arg(long, default_value = "")]
+        lane: String,
         #[arg(long = "workflow-snippet")]
         workflow_snippet: bool,
         #[arg(long = "workflow-base", default_value = "main")]
@@ -674,8 +684,15 @@ enum Commands {
         home: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        with_hooks: bool,
+        #[arg(
+            long = "with-hooks",
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true
+        )]
+        with_hooks: Option<bool>,
+        #[arg(long = "no-hooks", conflicts_with = "with_hooks")]
+        no_hooks: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -739,14 +756,39 @@ fn require_catalog(repo: &Path) -> Result<PathBuf, i32> {
         })
 }
 
-fn delegate_python(subcmd: &[OsString]) -> i32 {
+fn resolve_standalone_doors(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    // Resolve default one-way-doors.json strictly through the trusted catalog chain
+    // (OPEN_FLEET_ROOT -> current_exe() checkout -> embedded catalog); never walk untrusted cwd.
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Some(root) = of_install::find_catalog_root(&cwd) else {
-        eprintln!(
-            "open-fleet: subcommand {:?} requires the open-fleet catalog checkout (set OPEN_FLEET_ROOT or run inside the repo)",
-            subcmd.first().map(|s| s.to_string_lossy()).unwrap_or_default()
-        );
-        return 2;
+    if let Ok((catalog_root, _)) = of_install::resolve_catalog_root(&cwd) {
+        let doors_path = catalog_root.join("runtime/one-way-doors.json");
+        if doors_path.is_file() {
+            return Some(doors_path);
+        }
+    }
+    None
+}
+
+fn delegate_python(subcmd: &[OsString]) -> i32 {
+    let root = match of_install::find_trusted_catalog_root() {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            eprintln!(
+                "open-fleet: subcommand {:?} requires a trusted open-fleet catalog checkout (set OPEN_FLEET_ROOT or run from an installed checkout)",
+                subcmd
+                    .first()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default()
+            );
+            return 2;
+        }
+        Err(err) => {
+            eprintln!("open-fleet: {err}");
+            return 2;
+        }
     };
     let name = subcmd
         .first()
@@ -765,14 +807,11 @@ fn delegate_python(subcmd: &[OsString]) -> i32 {
     if let Some((_, rel)) = script_map.iter().find(|(k, _)| *k == name) {
         cmd.arg("-I").arg(root.join(rel)).args(&subcmd[1..]);
     } else {
-        cmd.arg("-m").arg("open_fleet").args(subcmd);
-        let existing = env::var_os("PYTHONPATH").unwrap_or_default();
-        let mut py_path = OsString::from(root.as_os_str());
-        if !existing.is_empty() {
-            py_path.push(if cfg!(windows) { ";" } else { ":" });
-            py_path.push(existing);
-        }
-        cmd.env("PYTHONPATH", py_path);
+        cmd.arg("-I")
+            .arg("-c")
+            .arg("import sys, runpy; sys.path.insert(0, sys.argv[1]); sys.argv = ['open_fleet'] + sys.argv[2:]; runpy.run_module('open_fleet', run_name='__main__')")
+            .arg(&root)
+            .args(subcmd);
     }
 
     match cmd.status() {
@@ -866,7 +905,7 @@ fn run() -> i32 {
                     ts,
                 } => dec_append(&DecAppendArgs {
                     file: log_file,
-                    doors,
+                    doors: resolve_standalone_doors(doors),
                     pin_ref,
                     id,
                     klass,
@@ -881,7 +920,7 @@ fn run() -> i32 {
                 DecisionsCmd::Tally { lens, json } => dec_tally(&log_file, &lens, json),
                 DecisionsCmd::Check { since, base } => dec_check(&DecCheckArgs {
                     file: log_file,
-                    doors,
+                    doors: resolve_standalone_doors(doors),
                     pin_ref,
                     since,
                     base,
@@ -1585,6 +1624,11 @@ fn run() -> i32 {
             nc_command,
             allow_static_nc,
             no_gh,
+            provenance,
+            github_repo,
+            unit_class,
+            lighting,
+            lane,
             workflow_snippet,
             workflow_base,
             with_manifest_example,
@@ -1618,51 +1662,14 @@ fn run() -> i32 {
                 nc_command,
                 allow_static_nc,
                 no_gh,
+                provenance,
+                github_repo,
+                unit_class,
+                lighting,
+                lane,
             }) {
                 Ok(res) => {
                     let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if let Ok(out_path) = env::var("GITHUB_OUTPUT") {
-                        let out_trimmed = out_path.trim();
-                        if !out_trimmed.is_empty() {
-                            let lenses: Vec<&str> = res
-                                .get("triggered_lenses")
-                                .and_then(|v| v.as_array())
-                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                                .unwrap_or_default();
-                            let fg_st = res["floor_guard"]["status"].as_str().unwrap_or("skipped");
-                            let ds_st = res["diff_scope"]["status"].as_str().unwrap_or("skipped");
-                            let vf_st = res["verify"]["status"].as_str().unwrap_or("skipped");
-                            if let Ok(mut fh) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(out_trimmed)
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    fh,
-                                    "overall-ok={}",
-                                    if ok { "true" } else { "false" }
-                                );
-                                let _ = writeln!(fh, "floor-guard-status={fg_st}");
-                                let _ = writeln!(fh, "diff-scope-status={ds_st}");
-                                let _ = writeln!(fh, "verify-status={vf_st}");
-                                let _ = writeln!(fh, "triggered-lenses={}", lenses.join(","));
-                            }
-                        }
-                    }
-                    if let Ok(sum_path) = env::var("GITHUB_STEP_SUMMARY") {
-                        let sum_trimmed = sum_path.trim();
-                        if !sum_trimmed.is_empty() {
-                            if let Ok(mut fh) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(sum_trimmed)
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(fh, "{}", ci_render_summary(&res));
-                            }
-                        }
-                    }
                     if json {
                         if let Ok(s) = serde_json::to_string_pretty(&res) {
                             println!("{s}");
@@ -1848,16 +1855,22 @@ fn run() -> i32 {
             home,
             repo,
             with_hooks,
+            no_hooks,
             dry_run,
             json,
         } => {
+            let effective_with_hooks = if no_hooks {
+                false
+            } else {
+                with_hooks.unwrap_or(true)
+            };
             let cfg = InstallConfig {
                 harness,
                 scope,
                 mode,
                 home: home.unwrap_or_else(default_home),
                 repo,
-                with_hooks,
+                with_hooks: effective_with_hooks,
                 dry_run,
                 json,
             };
@@ -1975,11 +1988,22 @@ fn run() -> i32 {
         Commands::Ui { host, port, repo } => {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let target_repo = repo.unwrap_or(cwd);
-            let catalog_root = match require_catalog(&target_repo) {
-                Ok(r) => r,
-                Err(code) => return code,
-            };
-            ui::serve_ui(catalog_root, target_repo, &host, port, ENGINE_VERSION)
+            let (catalog_root, catalog_source) =
+                match of_install::resolve_catalog_root(&target_repo) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("open-fleet: could not resolve open-fleet catalog: {err}");
+                        return 2;
+                    }
+                };
+            ui::serve_ui(
+                catalog_root,
+                catalog_source,
+                target_repo,
+                &host,
+                port,
+                ENGINE_VERSION,
+            )
         }
         Commands::Demo { json } => {
             let res = run_negative_control_demo();
@@ -2011,4 +2035,144 @@ fn run() -> i32 {
 fn main() -> ExitCode {
     let code = run();
     ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c01_h13_init_with_hooks_and_no_hooks_flag_parsing() {
+        // Default: hooks enabled
+        let cli = Cli::try_parse_from(["open-fleet", "init", "--dry-run"]).expect("default init");
+        match cli.command {
+            Commands::Init {
+                with_hooks,
+                no_hooks,
+                ..
+            } => {
+                assert_eq!(with_hooks, None);
+                assert!(!no_hooks);
+            }
+            _ => panic!("expected Init"),
+        }
+
+        // Bare --with-hooks flag
+        let cli = Cli::try_parse_from([
+            "open-fleet",
+            "init",
+            "--harness",
+            "claude",
+            "--with-hooks",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("init --with-hooks");
+        match cli.command {
+            Commands::Init {
+                with_hooks,
+                no_hooks,
+                dry_run,
+                json,
+                ..
+            } => {
+                assert_eq!(with_hooks, Some(true));
+                assert!(!no_hooks);
+                assert!(dry_run);
+                assert!(json);
+            }
+            _ => panic!("expected Init"),
+        }
+
+        // Explicit --with-hooks=false
+        let cli = Cli::try_parse_from(["open-fleet", "init", "--with-hooks=false", "--dry-run"])
+            .expect("init --with-hooks=false");
+        match cli.command {
+            Commands::Init {
+                with_hooks,
+                no_hooks,
+                ..
+            } => {
+                assert_eq!(with_hooks, Some(false));
+                assert!(!no_hooks);
+            }
+            _ => panic!("expected Init"),
+        }
+
+        // --no-hooks flag
+        let cli = Cli::try_parse_from(["open-fleet", "init", "--no-hooks", "--dry-run", "--json"])
+            .expect("init --no-hooks");
+        match cli.command {
+            Commands::Init {
+                with_hooks,
+                no_hooks,
+                ..
+            } => {
+                assert_eq!(with_hooks, None);
+                assert!(no_hooks);
+            }
+            _ => panic!("expected Init"),
+        }
+
+        // Conflicting --with-hooks and --no-hooks must fail
+        assert!(Cli::try_parse_from(["open-fleet", "init", "--with-hooks", "--no-hooks"]).is_err());
+    }
+
+    #[test]
+    fn c04_ci_check_parses_all_soundness_flags() {
+        let cli = Cli::try_parse_from([
+            "open-fleet",
+            "ci-check",
+            "--base",
+            "origin/main",
+            "--manifest",
+            "docs/u1.json",
+            "--provenance",
+            "ci",
+            "--github-repo",
+            "owner/repo",
+            "--unit-class",
+            "mutation",
+            "--lighting",
+            "dark-eligible",
+            "--lane",
+            "A",
+            "--json",
+        ])
+        .expect("ci-check parse");
+        match cli.command {
+            Commands::CiCheck {
+                provenance,
+                github_repo,
+                unit_class,
+                lighting,
+                lane,
+                ..
+            } => {
+                assert_eq!(provenance, "ci");
+                assert_eq!(github_repo, "owner/repo");
+                assert_eq!(unit_class, "mutation");
+                assert_eq!(lighting, "dark-eligible");
+                assert_eq!(lane, "A");
+            }
+            _ => panic!("expected CiCheck"),
+        }
+    }
+
+    #[test]
+    fn h13_resolve_standalone_doors_preserves_explicit_and_checkout() {
+        let explicit = PathBuf::from("/tmp/custom-doors.json");
+        assert_eq!(
+            resolve_standalone_doors(Some(explicit.clone())),
+            Some(explicit)
+        );
+        // Without explicit --doors, resolves strictly from the trusted catalog chain
+        // (never from an untrusted cwd).
+        let resolved = resolve_standalone_doors(None).expect("trusted doors path");
+        assert!(
+            resolved.ends_with("runtime/one-way-doors.json") && resolved.is_file(),
+            "unexpected doors path: {}",
+            resolved.display()
+        );
+    }
 }

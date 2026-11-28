@@ -36,6 +36,7 @@ const RESERVED_HUMAN_NAMES: &[&str] = &[
     "agent",
     "ai",
     "anonymous",
+    "assistant",
     "auto",
     "automatic",
     "bot",
@@ -319,23 +320,20 @@ pub fn door_hits(text: &str, net: &[(String, String)]) -> Vec<String> {
 
 fn find_default_doors() -> Option<PathBuf> {
     if let Ok(root) = env::var("OPEN_FLEET_ROOT") {
-        let p = PathBuf::from(root).join("runtime/one-way-doors.json");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        let mut cur: Option<&Path> = Some(cwd.as_path());
-        while let Some(d) = cur {
-            let p = d.join("runtime/one-way-doors.json");
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join("runtime/one-way-doors.json");
             if p.is_file() {
                 return Some(p);
             }
-            cur = d.parent();
         }
     }
+    // Mirror runtime/scripts/decisions.py: never walk untrusted `cwd` ahead of the
+    // trusted binary checkout, otherwise a target repo could plant a dummy
+    // runtime/one-way-doors.json to neutralize the one-way-door governance net.
     if let Ok(exe) = env::current_exe() {
-        let mut cur = exe.parent();
+        let canon = fs::canonicalize(&exe).unwrap_or(exe);
+        let mut cur = canon.parent();
         while let Some(d) = cur {
             let p = d.join("runtime/one-way-doors.json");
             if p.is_file() {

@@ -403,7 +403,74 @@ fn py_suffix(low: &str) -> String {
     }
 }
 
-pub fn classify(repo: &Path, raw_path: &[u8]) -> BTreeSet<&'static str> {
+fn read_blob_at(repo: &Path, rev: &str, raw_path: &[u8]) -> String {
+    let path_str = String::from_utf8_lossy(raw_path);
+    let spec = format!("{rev}:{path_str}");
+    let Ok(out) = run_git_repo(repo, &["cat-file", "blob", &spec], &[]) else {
+        return String::new();
+    };
+    if out.code != 0 {
+        return String::new();
+    }
+    let slice = &out.stdout[..out.stdout.len().min(CONTENT_CAP)];
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+pub fn changed_files_range(
+    repo: &Path,
+    base_commit_sha: &str,
+    head_sha: &str,
+) -> Result<Vec<Vec<u8>>, ScopeError> {
+    if head_sha.is_empty()
+        || head_sha.starts_with('-')
+        || head_sha.contains('\0')
+        || head_sha.contains('\n')
+        || head_sha.contains('\r')
+    {
+        return Err(ScopeError::new(
+            format!("invalid head ref {head_sha:?}"),
+            "diff_failed",
+            Some(base_commit_sha.to_string()),
+        ));
+    }
+    let mb_out = run_git_repo(repo, &["merge-base", base_commit_sha, head_sha], &[])
+        .map_err(|e| ScopeError::new(e, "diff_failed", Some(base_commit_sha.to_string())))?;
+    let mb = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
+    if mb_out.code != 0 || mb.is_empty() {
+        return Err(ScopeError::new(
+            format!("no merge-base between {base_commit_sha} and {head_sha}"),
+            "diff_failed",
+            Some(base_commit_sha.to_string()),
+        ));
+    }
+    let blanks = driver_blanks(repo)
+        .map_err(|e| ScopeError::new(e, "diff_failed", Some(base_commit_sha.to_string())))?;
+    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let range = format!("{mb}..{head_sha}");
+    let committed = run_git_repo(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "-z",
+            "--name-only",
+            &range,
+            "--",
+        ],
+        &blanks,
+    );
+    absorb_nul_paths(
+        committed,
+        "committed range diff",
+        base_commit_sha,
+        &mut names,
+    )?;
+    Ok(names.into_iter().collect())
+}
+
+pub fn classify_with_content(raw_path: &[u8], text: &str) -> BTreeSet<&'static str> {
     let path_str = String::from_utf8_lossy(raw_path);
     let low = path_str.to_lowercase();
     let suffix = py_suffix(&low);
@@ -431,15 +498,24 @@ pub fn classify(repo: &Path, raw_path: &[u8]) -> BTreeSet<&'static str> {
         hits.insert("BACKEND");
     }
 
-    let text = read_worktree(repo, raw_path);
     if !text.is_empty() {
         for (flag, re) in content_rules() {
-            if !hits.contains(*flag) && re.is_match(&text) {
+            if !hits.contains(*flag) && re.is_match(text) {
                 hits.insert(*flag);
             }
         }
     }
     hits
+}
+
+pub fn classify(repo: &Path, raw_path: &[u8]) -> BTreeSet<&'static str> {
+    let text = read_worktree(repo, raw_path);
+    classify_with_content(raw_path, &text)
+}
+
+pub fn classify_at(repo: &Path, rev: &str, raw_path: &[u8]) -> BTreeSet<&'static str> {
+    let text = read_blob_at(repo, rev, raw_path);
+    classify_with_content(raw_path, &text)
 }
 
 pub struct ScopeResult {
@@ -469,8 +545,37 @@ pub fn compute_scope(repo: &Path, base: Option<&str>) -> Result<ScopeResult, Sco
     })
 }
 
-pub fn scope_to_json(repo: &Path, base: Option<&str>, strict: bool) -> (i32, Value) {
-    match compute_scope(repo, base) {
+pub fn compute_scope_range(
+    repo: &Path,
+    base: Option<&str>,
+    head_sha: &str,
+) -> Result<ScopeResult, ScopeError> {
+    let (commit, shown) = resolve_base(repo, base)?;
+    let mut flags: BTreeMap<&'static str, bool> = FLAGS.iter().map(|&f| (f, false)).collect();
+    let mut unmatched = Vec::new();
+    for path in changed_files_range(repo, &commit, head_sha)? {
+        let hits = classify_at(repo, head_sha, &path);
+        if hits.is_empty() {
+            unmatched.push(path);
+            continue;
+        }
+        for f in hits {
+            flags.insert(f, true);
+        }
+    }
+    Ok(ScopeResult {
+        flags,
+        unmatched,
+        shown_base: shown,
+    })
+}
+
+fn scope_result_to_json(
+    res: Result<ScopeResult, ScopeError>,
+    base: Option<&str>,
+    strict: bool,
+) -> (i32, Value) {
+    match res {
         Err(err) => {
             let mut empty = Map::new();
             for &f in FLAGS {
@@ -531,6 +636,19 @@ pub fn scope_to_json(repo: &Path, base: Option<&str>, strict: bool) -> (i32, Val
             )
         }
     }
+}
+
+pub fn scope_to_json(repo: &Path, base: Option<&str>, strict: bool) -> (i32, Value) {
+    scope_result_to_json(compute_scope(repo, base), base, strict)
+}
+
+pub fn scope_range_to_json(
+    repo: &Path,
+    base: Option<&str>,
+    head_sha: &str,
+    strict: bool,
+) -> (i32, Value) {
+    scope_result_to_json(compute_scope_range(repo, base, head_sha), base, strict)
 }
 
 // --- fnmatchcase + glob intersection for --overlap ---------------------------------------------
