@@ -951,6 +951,7 @@ type RedirList = Vec<(RedirFd, String, String)>;
 struct SubResult {
     bodies: Vec<String>,
     surface: String,
+    flow_surface: String,
     patches: Vec<String>,
     docs: Vec<HeredocEntry>,
     paren_end: usize,
@@ -1294,10 +1295,11 @@ impl<'a> ParseCtx<'a> {
                 continue;
             }
             // In Bash arithmetic, `#` is only valid as radix (`16#ff`) or `${#var}`, never after
-            // whitespace or a shell separator at ANY nesting depth; otherwise it opens a comment
-            // inside a nested subshell (e.g. `(( ( : # "\n... ) ))`).
+            // whitespace or a shell separator (`(` and `)` included) at ANY nesting depth;
+            // otherwise it opens a comment inside a nested subshell (e.g. `(( ( (:)#"\n... ) ))`).
             if ch == '#'
-                && (j == 0 || matches!(norm[j - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '('))
+                && (j == 0
+                    || matches!(norm[j - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')'))
             {
                 return Ok(false);
             }
@@ -1363,10 +1365,16 @@ impl<'a> ParseCtx<'a> {
                                     return Ok(false);
                                 }
                                 let prefix = slice_chars(chars, 0, body_start);
-                                if prefix.contains("alias")
-                                    || prefix.contains("function")
-                                    || prefix.contains("()")
-                                    || prefix.contains("PATH")
+                                // Strip quoting/escaping characters so `'a'lias` or `a\lias` cannot
+                                // evade the prefix guard before a bare `((1 << 2))`.
+                                let norm_prefix: String = prefix
+                                    .chars()
+                                    .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+                                    .collect();
+                                if norm_prefix.contains("alias")
+                                    || norm_prefix.contains("function")
+                                    || norm_prefix.contains("()")
+                                    || norm_prefix.contains("PATH")
                                 {
                                     return Ok(false);
                                 }
@@ -1416,6 +1424,7 @@ impl<'a> ParseCtx<'a> {
 
         let mut out: Vec<String> = Vec::new();
         let mut surface: Vec<String> = Vec::new();
+        let mut flow_surface: Vec<String> = Vec::new();
         let mut patches: Vec<String> = Vec::new();
         let mut pending: Vec<((String, bool, bool), usize, usize)> = Vec::new();
         let mut contexts: Vec<ExpContext> = Vec::new();
@@ -1429,6 +1438,7 @@ impl<'a> ParseCtx<'a> {
         let mut bare_paren_depth = 0usize;
         let mut line_start = 0usize;
         let mut surface_start = 0usize;
+        let mut flow_surface_start = 0usize;
         let mut brackets = 0usize;
         let mut bracket_kind = "";
         let mut case_depth = 0usize;
@@ -1471,6 +1481,7 @@ impl<'a> ParseCtx<'a> {
                 let had_pending = !pending.is_empty();
                 if had_pending {
                     surface.push(slice_chars(&chars, surface_start, i + 1));
+                    flow_surface.push(slice_chars(&chars, flow_surface_start, i + 1));
                 }
                 let is_patch = apply_patch_opener_re().is_match(&opener);
                 let line_end = i;
@@ -1547,6 +1558,7 @@ impl<'a> ParseCtx<'a> {
                 }
                 if had_pending {
                     surface_start = i;
+                    flow_surface_start = i;
                 }
                 line_start = i;
                 continue;
@@ -1558,7 +1570,11 @@ impl<'a> ParseCtx<'a> {
                     pos.splice(i..i + 2, std::iter::empty());
                 }
                 n = chars.len();
-                if i > 0 && matches!(chars[i - 1], '$' | '<' | '>') {
+                if i > 0
+                    && i > surface_start
+                    && i > flow_surface_start
+                    && matches!(chars[i - 1], '$' | '<' | '>')
+                {
                     let mut k = i - 1;
                     while k > 0 && chars[k - 1] == '\\' {
                         k -= 1;
@@ -1702,7 +1718,11 @@ impl<'a> ParseCtx<'a> {
                 && !in_dq
                 && contexts.is_empty()
                 && ch == '#'
-                && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '('))
+                && (i == 0
+                    || matches!(
+                        chars[i - 1],
+                        ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')'
+                    ))
             {
                 i = find_char_from(&chars, '\n', i).unwrap_or(n);
                 continue;
@@ -1724,6 +1744,11 @@ impl<'a> ParseCtx<'a> {
                 out.push(body);
                 surface.push(format!("{}{mark}", slice_chars(&chars, surface_start, i)));
                 surface_start = j;
+                flow_surface.push(format!(
+                    "{}{mark}",
+                    slice_chars(&chars, flow_surface_start, i)
+                ));
+                flow_surface_start = j;
                 i = j;
                 continue;
             } else if !in_sq
@@ -1869,6 +1894,7 @@ impl<'a> ParseCtx<'a> {
                     return Ok(SubResult {
                         bodies: Vec::new(),
                         surface: String::new(),
+                        flow_surface: String::new(),
                         patches: Vec::new(),
                         docs: Vec::new(),
                         paren_end: end_pos,
@@ -1936,6 +1962,11 @@ impl<'a> ParseCtx<'a> {
                 out.push(body);
                 surface.push(format!("{}{mark}", slice_chars(&chars, surface_start, i)));
                 surface_start = j + 1;
+                flow_surface.push(format!(
+                    "{}{mark}",
+                    slice_chars(&chars, flow_surface_start, i)
+                ));
+                flow_surface_start = j + 1;
                 i = j;
             } else if !in_sq && !in_dq && contexts.is_empty() && starts_with_chars(&chars, i, "<<")
             {
@@ -1954,6 +1985,20 @@ impl<'a> ParseCtx<'a> {
                     i = next_i;
                 }
                 continue;
+            } else if !in_sq
+                && !in_dq
+                && !contexts.is_empty()
+                && starts_with_chars(&chars, i, "<<")
+                && !starts_with_chars(&chars, i, "<<<")
+            {
+                // Authoritative neutralization of arithmetic/expansion `<<` shifts inside
+                // non-empty `contexts` (exact complement of real heredocs opened at
+                // `contexts.is_empty()` above), keeping `surface` verbatim while preventing
+                // `flow()` from miscounting validated shifts as opened heredocs.
+                flow_surface.push(format!("{}+ ", slice_chars(&chars, flow_surface_start, i)));
+                flow_surface_start = i + 2;
+                i += 2;
+                continue;
             } else if !in_sq && matches!(ch, '$' | '<' | '>') && chars.get(i + 1) == Some(&'(') {
                 if ch != '$' && (in_dq || param_quoted) {
                     i += 1;
@@ -1969,6 +2014,11 @@ impl<'a> ParseCtx<'a> {
                 out.push(body);
                 surface.push(format!("{}{mark}", slice_chars(&chars, surface_start, i)));
                 surface_start = j;
+                flow_surface.push(format!(
+                    "{}{mark}",
+                    slice_chars(&chars, flow_surface_start, i)
+                ));
+                flow_surface_start = j;
                 i = j.saturating_sub(1);
             }
 
@@ -1982,6 +2032,7 @@ impl<'a> ParseCtx<'a> {
             return Ok(SubResult {
                 bodies: Vec::new(),
                 surface: String::new(),
+                flow_surface: String::new(),
                 patches: Vec::new(),
                 docs: Vec::new(),
                 paren_end: source_length,
@@ -2013,9 +2064,15 @@ impl<'a> ParseCtx<'a> {
             surface.concat(),
             slice_chars(&chars, surface_start, n)
         );
+        let full_flow_surface = format!(
+            "{}{}",
+            flow_surface.concat(),
+            slice_chars(&chars, flow_surface_start, n)
+        );
         Ok(SubResult {
             bodies,
             surface: full_surface,
+            flow_surface: full_flow_surface,
             patches,
             docs,
             paren_end: 0,
@@ -2035,7 +2092,7 @@ impl<'a> ParseCtx<'a> {
     fn note_assigns(&mut self, assigns: &[String], ws: &[String]) {
         let mut words: Vec<String> = assigns.to_vec();
         if ws.first().is_some_and(|w| DECLARERS.contains(&w.as_str())) {
-            let mut is_int_decl = false;
+            let mut is_arith_decl = false;
             let mut past_opts = false;
             for w in &ws[1..] {
                 if !past_opts && w == "--" {
@@ -2043,18 +2100,30 @@ impl<'a> ParseCtx<'a> {
                     continue;
                 }
                 if !past_opts && (w.starts_with('-') || w.starts_with('+')) {
-                    if w.starts_with('-') && w[1..].contains('i') {
-                        is_int_decl = true;
+                    // Track both integer (`-i`) and nameref (`-n`) variables whose values are
+                    // re-evaluated as arithmetic/subscript expressions by Bash.
+                    if w.starts_with('-') && (w[1..].contains('i') || w[1..].contains('n')) {
+                        is_arith_decl = true;
                     }
                     continue;
                 }
-                if is_int_decl {
+                if is_arith_decl {
                     let base = w.split(['=', '[', '+']).next().unwrap_or("");
                     if is_ident(base) {
                         self.int_vars.insert(base.to_string());
                     }
                 }
                 words.push(w.clone());
+            }
+        }
+        // Also record bare `x+=...` / `a[0]=...` assignments that `plain_words` left in `ws`.
+        for w in ws {
+            if let Some(eq_idx) = w.find('=') {
+                let lhs_raw = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
+                let base = lhs_raw.split('[').next().unwrap_or(lhs_raw);
+                if is_ident(base) && !words.contains(w) {
+                    words.push(w.clone());
+                }
             }
         }
         if ws.len() > 3 && ws[0] == "printf" && ws[1] == "-v" {
@@ -2070,32 +2139,46 @@ impl<'a> ParseCtx<'a> {
         for w in words {
             if let Some(eq_idx) = w.find('=') {
                 let lhs = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
-                if is_ident(lhs) {
+                let base = lhs.split('[').next().unwrap_or(lhs);
+                if is_ident(base) {
                     let val = w[eq_idx + 1..].replace(QNL, " ");
-                    self.assign(lhs, val);
+                    self.assign(base, val);
                 }
             }
         }
     }
 
     /// Collect shell expressions that Bash evaluates as arithmetic/array subscripts after outer
-    /// quote removal (e.g. `let 'a[$(...)]=1'`, `declare 'a[$(...)]=1'`, `unset 'a[$(...)]'`,
-    /// `[[ -v 'a[$(...)]' ]]`, `[[ 0 -eq 'a[$(...)]' ]]`, `declare -i x; x='a[$(...)]'`, and
-    /// indirect variable references like `y='a[$(...)]'; let 'x = y'` / `echo $((y))`).
-    fn arith_eval_bodies(&self, assigns: &[String], ws: &[String]) -> Vec<String> {
+    /// quote removal — including `let`, `declare`/`typeset`/`local`/`readonly`/`export` (`-i` and
+    /// `-n` namerefs), `unset`, `printf -v`, `read`/`mapfile`/`readarray`, `test`/`[`/`[[`,
+    /// `+=` and indexed assignments (`x+=...`, `a[0]=...`, `a[y]=1`), raw pre-peel `((y))`,
+    /// `${a[y]}`, `${HOME:0:y}`, `$((y))`, `$[y]`, and multi-hop indirect variable chains.
+    fn arith_eval_bodies(
+        &self,
+        raw_args: &[String],
+        assigns: &[String],
+        ws: &[String],
+    ) -> Vec<String> {
         let mut exprs: Vec<String> = Vec::new();
-        for a in assigns {
-            if let Some((lhs_raw, rhs)) = a.split_once('=') {
+        let mut indirect_seeds: Vec<String> = Vec::new();
+
+        // Check assignments in both `assigns` and bare assignment words left in `ws`
+        // (covers `x+=...`, `a[0]=...`, `a[y]=1`, `declare -i x; x+='...'`, `declare -n r; r='...'`).
+        for tok in assigns.iter().chain(ws.iter()) {
+            if let Some((lhs_raw, rhs)) = tok.split_once('=') {
                 let lhs = lhs_raw.strip_suffix('+').unwrap_or(lhs_raw);
-                if lhs.contains('[') {
-                    exprs.push(lhs.to_string());
-                }
                 let base = lhs.split('[').next().unwrap_or(lhs);
-                if self.int_vars.contains(base) {
-                    exprs.push(rhs.to_string());
+                if is_ident(base) {
+                    if lhs.contains('[') {
+                        exprs.push(lhs.to_string());
+                    }
+                    if self.int_vars.contains(base) {
+                        exprs.push(rhs.to_string());
+                    }
                 }
             }
         }
+
         if let Some(first) = ws.first() {
             let head = basename(first);
             match head {
@@ -2107,7 +2190,7 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
                 "declare" | "typeset" | "local" | "readonly" | "export" => {
-                    let mut is_int = false;
+                    let mut is_arith = false;
                     let mut past_opts = false;
                     for w in &ws[1..] {
                         if !past_opts && w == "--" {
@@ -2115,13 +2198,16 @@ impl<'a> ParseCtx<'a> {
                             continue;
                         }
                         if !past_opts && (w.starts_with('-') || w.starts_with('+')) {
-                            if w.starts_with('-') && w[1..].contains('i') {
-                                is_int = true;
+                            if w.starts_with('-') && (w[1..].contains('i') || w[1..].contains('n'))
+                            {
+                                is_arith = true;
                             }
                             continue;
                         }
-                        if is_int || w.contains('[') {
+                        if is_arith || w.contains('[') {
                             exprs.push(w.clone());
+                        } else if w.contains('$') {
+                            indirect_seeds.push(w.clone());
                         }
                     }
                 }
@@ -2137,6 +2223,8 @@ impl<'a> ParseCtx<'a> {
                         }
                         if w.contains('[') {
                             exprs.push(w.clone());
+                        } else if w.contains('$') {
+                            indirect_seeds.push(w.clone());
                         }
                     }
                 }
@@ -2149,13 +2237,19 @@ impl<'a> ParseCtx<'a> {
                         if ws[k] == "-v" && k + 1 < ws.len() {
                             if ws[k + 1].contains('[') {
                                 exprs.push(ws[k + 1].clone());
+                            } else if ws[k + 1].contains('$') {
+                                indirect_seeds.push(ws[k + 1].clone());
                             }
                             k += 2;
                             continue;
                         }
                         if let Some(target) = ws[k].strip_prefix("-v") {
-                            if !target.is_empty() && target.contains('[') {
-                                exprs.push(target.to_string());
+                            if !target.is_empty() {
+                                if target.contains('[') {
+                                    exprs.push(target.to_string());
+                                } else if target.contains('$') {
+                                    indirect_seeds.push(target.to_string());
+                                }
                             }
                         }
                         k += 1;
@@ -2168,6 +2262,8 @@ impl<'a> ParseCtx<'a> {
                             if let Some(target) = ops.get(idx + 1) {
                                 if target.contains('[') {
                                     exprs.push(target.clone());
+                                } else if target.contains('$') {
+                                    indirect_seeds.push(target.clone());
                                 }
                             }
                         }
@@ -2184,36 +2280,63 @@ impl<'a> ParseCtx<'a> {
                 _ => {}
             }
         }
-        // Expand any identifier inside collected arithmetic expressions (and inline `$((...))` /
-        // `$[...]` / `((...))` words) that was assigned a value carrying command substitution
-        // syntax (`$(` or `` ` ``), e.g. `y='a[$(rm -rf /)]'; echo $((y))`.
-        let mut indirect: Vec<String> = Vec::new();
-        let arith_words = ws
+
+        // Capture pre-peel `((y))` / `(( y ))` as well as inline `$((...))`, `$[...]`,
+        // `${a[y]}`, and `${HOME:0:y}` words for transitive indirect variable dereference.
+        if raw_args.first().is_some_and(|w| w.starts_with("((")) {
+            for tok in raw_args {
+                indirect_seeds.push(tok.clone());
+            }
+        }
+        let mut saw_arith_open = false;
+        for tok in raw_args.iter().chain(ws.iter()) {
+            if tok.contains("$((") || tok.contains("$[") || tok.starts_with("((") {
+                saw_arith_open = true;
+            }
+            if saw_arith_open || (tok.contains("${") && (tok.contains('[') || tok.contains(':'))) {
+                indirect_seeds.push(tok.clone());
+            }
+        }
+
+        // Transitively resolve identifiers in `self.assigned` up to 8 hops so chains like
+        // `z='a[$(...)]'; y=z; echo $((y))` or `y='a[$(...)]'; unset "$y"` are caught.
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut worklist: Vec<(String, usize)> = exprs
             .iter()
-            .filter(|w| w.contains("$((") || w.contains("$[") || w.starts_with("(("));
-        for expr in exprs.iter().chain(arith_words) {
-            for tok in expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                if tok.is_empty() {
+            .chain(indirect_seeds.iter())
+            .map(|s| (s.clone(), 0usize))
+            .collect();
+        let mut direct_eval: Vec<String> = exprs
+            .into_iter()
+            .filter(|e| e.contains("$(") || e.contains('`'))
+            .collect();
+
+        while let Some((text, hops)) = worklist.pop() {
+            if hops >= 8 {
+                continue;
+            }
+            for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if tok.is_empty() || !visited.insert(tok.to_string()) {
                     continue;
                 }
                 if let Some(vals) = self.assigned.get(tok) {
                     for v in vals {
                         if v.contains("$(") || v.contains('`') {
-                            indirect.push(v.clone());
+                            if !direct_eval.contains(v) {
+                                direct_eval.push(v.clone());
+                            }
+                        } else if hops + 1 < 8 {
+                            worklist.push((v.clone(), hops + 1));
                         }
                     }
                 }
             }
         }
-        exprs.extend(indirect);
 
-        let mut out = Vec::new();
-        for expr in exprs {
-            if expr.contains("$(") || expr.contains('`') {
-                out.push(format!(": $(( {} ))", expr.replace(QNL, "\n")));
-            }
-        }
-        out
+        direct_eval
+            .into_iter()
+            .map(|expr| format!(": $(( {} ))", expr.replace(QNL, "\n")))
+            .collect()
     }
 
     fn head_bodies(&mut self, ws: &[String]) -> Vec<String> {
@@ -2528,17 +2651,24 @@ impl<'a> ParseCtx<'a> {
     fn flow(
         &mut self,
         surface: &str,
+        flow_surface: &str,
         docs: &[HeredocEntry],
         inherit: &[(String, bool)],
         written: &mut BTreeMap<String, Vec<String>>,
     ) -> Result<Vec<(String, Vec<Stage>)>, String> {
-        let mut parsed = Vec::new();
-        for (join, seg) in split_segments(surface) {
-            // Neutralize arithmetic `<<` shifts inside already-validated `((...))`, `$((...))`,
-            // `$[...]` and `${...}` constructs so `redirs()` does not miscount them as opened
-            // heredocs and desync a subsequent genuine heredoc (e.g. `((1 << 2))\npython3 <<'EOF'`).
-            let redir_seg = strip_arith_shifts(&seg);
-            let (words, seg_redirs) = redirs(&redir_seg)?;
+        let orig_segs = split_segments(surface);
+        let flow_segs = split_segments(flow_surface);
+        let use_flow_redirs = flow_segs.len() == orig_segs.len();
+        let mut parsed = Vec::with_capacity(orig_segs.len());
+        for (idx, (join, seg)) in orig_segs.into_iter().enumerate() {
+            // Always derive command words from the original `seg` so neutralization of validated
+            // arithmetic `<<` shifts in `flow_surface` can never alter `words` or hide heredocs.
+            let (words, orig_redirs) = redirs(&seg)?;
+            let seg_redirs = if use_flow_redirs && flow_segs[idx].1 != seg {
+                redirs(&flow_segs[idx].1)?.1
+            } else {
+                orig_redirs
+            };
             parsed.push((join, seg, words, seg_redirs));
         }
 
@@ -2709,17 +2839,27 @@ impl<'a> ParseCtx<'a> {
                 }
                 if let Some(script) = self.script_operand(&ws) {
                     if !STDIN_FILES.contains(&script.as_str()) {
+                        let script_kind = if is_posix_shell_head(basename(&peel_shell(&ws)[0])) {
+                            "posix_shell"
+                        } else {
+                            "shell"
+                        };
                         for (t, a) in self.file_texts(&script, &local) {
-                            feeds.push(("shell", t, a));
+                            feeds.push((script_kind, t, a));
                         }
                     }
                 }
                 if !ws.is_empty() && SHELLS.contains(&basename(&peel_shell(&ws)[0])) {
                     let sh_ws = peel_shell(&ws);
+                    let rc_kind = if is_posix_shell_head(basename(&sh_ws[0])) {
+                        "posix_shell"
+                    } else {
+                        "shell"
+                    };
                     for rc in parse_shell_invocation(&sh_ws).rcfiles {
                         if !STDIN_FILES.contains(&rc.as_str()) {
                             for (t, a) in self.file_texts(&rc, &local) {
-                                feeds.push(("shell", t, a));
+                                feeds.push((rc_kind, t, a));
                             }
                         }
                     }
@@ -2766,7 +2906,7 @@ impl<'a> ParseCtx<'a> {
                 if kind == Some("interp") && stage_missing_heredoc {
                     return Err("unreadable heredoc body fed to interpreter".to_string());
                 }
-                let fed_blind = kind == Some("shell")
+                let fed_blind = matches!(kind, Some("shell" | "posix_shell"))
                     && (blind
                         || stdin.is_empty()
                         || stdin.iter().any(|(t, _)| self.unread_heads(t)));
@@ -2847,7 +2987,13 @@ impl<'a> ParseCtx<'a> {
                 flat: false,
             },
         ) {
-            Ok(sub) => match self.flow(&sub.surface, &sub.docs, inherit, &mut scratch) {
+            Ok(sub) => match self.flow(
+                &sub.surface,
+                &sub.flow_surface,
+                &sub.docs,
+                inherit,
+                &mut scratch,
+            ) {
                 Ok(pipes) => pipes
                     .into_iter()
                     .filter_map(|(_, stages)| stages.last().map(|s| s.out.clone()))
@@ -2871,15 +3017,20 @@ impl<'a> ParseCtx<'a> {
     fn fed_code(
         &mut self,
         surface: &str,
+        flow_surface: &str,
         docs: &[HeredocEntry],
         written: &mut BTreeMap<String, Vec<String>>,
     ) -> Result<Vec<(&'static str, String)>, String> {
-        let pipes = self.flow(surface, docs, &[], written)?;
+        let pipes = self.flow(surface, flow_surface, docs, &[], written)?;
         let mut out: Vec<(&'static str, String)> = Vec::new();
         for (_, stages) in pipes {
             for st in stages {
                 for (kind, prog, _) in st.feeds {
-                    let norm_kind = if kind == "interp" { "interp" } else { "shell" };
+                    let norm_kind = match kind {
+                        "interp" => "interp",
+                        "posix_shell" => "posix_shell",
+                        _ => "shell",
+                    };
                     let pair = (norm_kind, prog);
                     if !out.contains(&pair) {
                         out.push(pair);
@@ -2932,9 +3083,17 @@ impl<'a> ParseCtx<'a> {
         }
 
         if depth < 3 {
-            for (kind, code) in self.fed_code(&sub.surface, &sub.docs, written)? {
-                if kind == "shell" {
-                    let (more, more_patches) = self.expand(&code, depth + 1, 0, written)?;
+            for (kind, code) in
+                self.fed_code(&sub.surface, &sub.flow_surface, &sub.docs, written)?
+            {
+                if matches!(kind, "shell" | "posix_shell") {
+                    let prev_posix = self.in_posix_sh;
+                    if kind == "posix_shell" {
+                        self.in_posix_sh = true;
+                    }
+                    let res = self.expand(&code, depth + 1, 0, written);
+                    self.in_posix_sh = prev_posix;
+                    let (more, more_patches) = res?;
                     parts.extend(more);
                     patches.extend(more_patches);
                 } else {
@@ -3051,7 +3210,7 @@ impl<'a> ParseCtx<'a> {
         self.note_assigns(&assigns, &ws);
         let mut out = vec![(assigns.clone(), ws.clone())];
         if depth < 3 {
-            let arith_bodies = self.arith_eval_bodies(&assigns, &ws);
+            let arith_bodies = self.arith_eval_bodies(args, &assigns, &ws);
             for abody in arith_bodies {
                 let pairs = self.body_pairs(&abody, texts.as_deref_mut())?;
                 for (_, inner) in pairs {
@@ -3069,7 +3228,7 @@ impl<'a> ParseCtx<'a> {
             let is_posix_child = sh_ws
                 .first()
                 .map(|w| basename(w))
-                .is_some_and(|h| matches!(h, "sh" | "dash" | "ash" | "hush"));
+                .is_some_and(|h| is_posix_shell_head(h) || BODY_LAUNCHERS.contains(&h));
             let prev_posix = self.in_posix_sh;
             if is_posix_child {
                 self.in_posix_sh = true;
@@ -3527,7 +3686,13 @@ impl<'a> ParseCtx<'a> {
             },
         )?;
         let mut scratch = BTreeMap::new();
-        let pipes = self.flow(&sub.surface, &sub.docs, &[], &mut scratch)?;
+        let pipes = self.flow(
+            &sub.surface,
+            &sub.flow_surface,
+            &sub.docs,
+            &[],
+            &mut scratch,
+        )?;
         let pipe_refs: Vec<(&str, Vec<Stage>)> = pipes
             .into_iter()
             .map(|(j, s)| {
@@ -4253,11 +4418,26 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                 i += 1;
                 continue;
             }
+            if key == "python" {
+                let mut skip_next = false;
+                for (idx, &ch) in chars.iter().enumerate() {
+                    if matches!(ch, 'W' | 'X') {
+                        if idx + 1 == chars.len() && i + 1 < prest.len() {
+                            skip_next = true;
+                        }
+                        break;
+                    }
+                    if !ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                if skip_next {
+                    i += 2;
+                    continue;
+                }
+            }
         }
-        if key == "python"
-            && matches!(w, "-W" | "-X" | "--check-hash-based-pycs")
-            && i + 1 < prest.len()
-        {
+        if key == "python" && w == "--check-hash-based-pycs" && i + 1 < prest.len() {
             i += 2;
             continue;
         }
@@ -4300,6 +4480,29 @@ fn call_args(code: &str, open_paren_byte: usize) -> &str {
     &code[open_paren_byte + 1..]
 }
 
+/// Return true when a matched `.exec(` call is a JS `RegExp.prototype.exec(...)` on a regex
+/// literal such as `/x/.exec("it's")` or `/pat/gi.exec(s)`, not a shell exec call.
+fn is_js_regex_exec(code: &str, match_start: usize, matched: &str) -> bool {
+    if !matched.ends_with("exec(") {
+        return false;
+    }
+    let before = code[..match_start].trim_end();
+    let Some(before_dot) = before.strip_suffix('.') else {
+        return false;
+    };
+    let trimmed = before_dot.trim_end();
+    let no_flags = trimmed.trim_end_matches(['d', 'g', 'i', 'm', 's', 'u', 'v', 'y']);
+    let Some(body) = no_flags.strip_suffix('/') else {
+        return false;
+    };
+    // Require a matching opening `/` on the same line (not `*/` or `//`).
+    if body.ends_with('*') || body.ends_with('/') {
+        return false;
+    }
+    let line_part = body.rsplit('\n').next().unwrap_or(body);
+    line_part.contains('/')
+}
+
 fn code_commands(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let code_bytes = code.as_bytes();
@@ -4309,6 +4512,9 @@ fn code_commands(code: &str) -> Vec<String> {
             if prev.is_ascii_alphanumeric() || prev == b'_' {
                 continue;
             }
+        }
+        if is_js_regex_exec(code, m.start(), m.as_str()) {
+            continue;
         }
         let argtext = call_args(code, m.end() - 1);
         let ab = argtext.as_bytes();
@@ -4333,9 +4539,9 @@ fn code_commands(code: &str) -> Vec<String> {
                             let a = c.get(1).map(|m| m.as_str()).unwrap_or("");
                             let b_s = c.get(2).map(|m| m.as_str()).unwrap_or("");
                             if !a.is_empty() {
-                                a.to_string()
+                                unescape_code_literal(a)
                             } else {
-                                b_s.to_string()
+                                unescape_code_literal(b_s)
                             }
                         })
                         .collect();
@@ -4396,31 +4602,25 @@ fn unescape_code_literal(raw: &str) -> String {
     out
 }
 
-/// Preserve valid shell commands scraped from interpreter source verbatim, while preventing
-/// benign apostrophes in scraped Python/Node string literals (e.g. `subprocess.run(["echo",
-/// "it's ok"])`, `/x/.exec("it's")`) from triggering unclosed-quote parse failures. Multi-line
-/// strings like `os.system("cp evil .claude/settings.json\necho \"")` are split per line/segment
-/// so completed destructive commands stay verbatim and individually inspectable.
+/// Split scraped interpreter string literals with `split_segments` FIRST (preserving multi-line
+/// quotes and stripping `#` comments identically to the shell). Only safely quote a segment that
+/// fails tokenization when it carries NO shell metacharacters (e.g. a plain prose argument like
+/// `"it's ok"` or `"don't break"`). Any unparseable segment carrying shell metacharacters (`;`,
+/// `|`, `&`, `>`, `<`, `$`, `` ` ``, `(`, `)`) stays verbatim so `body_pairs` fails closed on it.
 fn sanitize_code_command(item: String) -> Vec<String> {
-    if try_tokenize_seg(&item).is_ok() {
-        return vec![item];
+    let segs = split_segments(&item);
+    if segs.is_empty() {
+        return Vec::new();
     }
     let mut out = Vec::new();
-    for raw_line in item.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let segs = split_segments(line);
-        if segs.is_empty() {
-            let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-            if !words.is_empty() {
-                out.push(shlex_join(&words));
-            }
-            continue;
-        }
-        for (_, seg) in segs {
-            if try_tokenize_seg(&seg).is_ok() {
+    for (_, seg) in segs {
+        if try_tokenize_seg(&seg).is_ok() {
+            out.push(seg);
+        } else {
+            let has_shell_meta = seg
+                .chars()
+                .any(|c| matches!(c, ';' | '|' | '&' | '>' | '<' | '$' | '`' | '(' | ')'));
+            if has_shell_meta {
                 out.push(seg);
             } else {
                 let words: Vec<String> = seg.split_whitespace().map(str::to_string).collect();
@@ -4865,10 +5065,39 @@ fn guard_text_fetch_body(ws: &[String]) -> Option<String> {
     None
 }
 
+fn is_posix_shell_head(head: &str) -> bool {
+    matches!(head, "sh" | "dash" | "ash" | "hush")
+}
+
+fn looks_like_script_path(tok: &str) -> bool {
+    if tok == "-" || STDIN_FILES.contains(&tok) || tok.contains('/') || tok.contains('\\') {
+        return true;
+    }
+    let lower = tok.to_ascii_lowercase();
+    [
+        ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".rb", ".pl", ".pm", ".php",
+        ".lua", ".jl", ".r", ".sh",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 /// Return the first positional operand (script path, `"-"`, or `"-m"` for `python -m`) for a
-/// supported interpreter, skipping option-argument flags such as `python3 -W ignore`,
-/// `python3 -X utf8`, `perl -I .`, `ruby -I .`, and `node -r fs`.
+/// supported interpreter, skipping option-argument flags including clustered short flags
+/// (`python3 -uW ignore`, `python3 -sX utf8`, `perl -wI .`, `ruby -wI .`, `php -nd k=v`) and
+/// long flags (`node --dns-result-order ipv4first`, etc.).
 fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
+    let short_arg_letters = match key {
+        "python" => "WXm",
+        "perl" => "IMmeE",
+        "ruby" => "IrCEKFe",
+        "node" | "nodejs" => "rCep",
+        "php" => "dczBRFEr",
+        "lua" | "luajit" => "le",
+        "julia" => "LCJtpOgeE",
+        "bun" => "rcep",
+        _ => "",
+    };
     let mut i = 0;
     while i < rest.len() {
         let w = rest[i].as_str();
@@ -4888,18 +5117,35 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
             i += 1;
             continue;
         }
-        let takes_arg = match key {
-            "python" => matches!(w, "-W" | "-X" | "--check-hash-based-pycs"),
-            "perl" => matches!(w, "-I" | "-M" | "-m" | "-e" | "-E"),
+        if !w.starts_with("--") && w.len() > 1 {
+            let cluster = &w[1..];
+            let mut consumes_next = false;
+            for (byte_idx, ch) in cluster.char_indices() {
+                if key == "python" && ch == 'm' {
+                    return Some("-m");
+                }
+                if short_arg_letters.contains(ch) {
+                    if byte_idx + ch.len_utf8() == cluster.len() {
+                        consumes_next = true;
+                    }
+                    break;
+                }
+                if !ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            i += if consumes_next && i + 1 < rest.len() {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        let takes_long_arg = match key {
+            "python" => matches!(w, "--check-hash-based-pycs"),
             "ruby" => matches!(
                 w,
-                "-I" | "-r"
-                    | "-C"
-                    | "-E"
-                    | "-K"
-                    | "-F"
-                    | "-e"
-                    | "--encoding"
+                "--encoding"
                     | "--external-encoding"
                     | "--internal-encoding"
                     | "--parser"
@@ -4908,18 +5154,15 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
             ),
             "node" | "nodejs" => matches!(
                 w,
-                "-r" | "--require"
+                "--require"
                     | "--import"
                     | "--loader"
                     | "--experimental-loader"
-                    | "-C"
                     | "--conditions"
                     | "--env-file"
                     | "--env-file-if-exists"
                     | "--input-type"
-                    | "-e"
                     | "--eval"
-                    | "-p"
                     | "--print"
                     | "--max-old-space-size"
                     | "--redirect-warnings"
@@ -4934,50 +5177,74 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
                     | "--test-reporter"
                     | "--test-reporter-destination"
                     | "--test-shard"
+                    | "--dns-result-order"
+                    | "--unhandled-rejections"
+                    | "--experimental-specifier-resolution"
+                    | "--heapsnapshot-near-heap-limit"
+                    | "--max-http-header-size"
+                    | "--report-directory"
+                    | "--report-filename"
+                    | "--report-signal"
+                    | "--v8-pool-size"
+                    | "--allow-fs-read"
+                    | "--allow-fs-write"
+                    | "--experimental-default-type"
+                    | "--disable-proto"
+                    | "--cpu-prof-dir"
+                    | "--cpu-prof-interval"
+                    | "--cpu-prof-name"
+                    | "--heap-prof-dir"
+                    | "--heap-prof-interval"
+                    | "--heap-prof-name"
+                    | "--trace-event-categories"
+                    | "--trace-event-file-pattern"
+                    | "--experimental-policy"
+                    | "--policy-integrity"
+                    | "--localstorage-file"
+                    | "--network-family-autoselection-attempt-timeout"
+                    | "--run"
             ),
-            "php" => matches!(w, "-d" | "-c" | "-z" | "-B" | "-R" | "-F" | "-E" | "-r"),
-            "lua" | "luajit" => matches!(w, "-l" | "-e"),
             "julia" => matches!(
                 w,
-                "-L" | "--load"
-                    | "-C"
+                "--load"
                     | "--cpu-target"
-                    | "-J"
                     | "--sysimage"
-                    | "-t"
                     | "--threads"
-                    | "-p"
                     | "--procs"
                     | "--project"
-                    | "-O"
                     | "--optimize"
-                    | "-g"
-                    | "-e"
                     | "--eval"
-                    | "-E"
                     | "--print"
             ),
             "bun" => matches!(
                 w,
-                "-r" | "--preload"
+                "--preload"
                     | "--env-file"
                     | "--cwd"
-                    | "-c"
                     | "--config"
                     | "--conditions"
                     | "--tsconfig-override"
-                    | "-e"
                     | "--eval"
-                    | "-p"
                     | "--print"
             ),
             _ => false,
         };
-        i += if takes_arg && i + 1 < rest.len() {
-            2
-        } else {
-            1
-        };
+        if takes_long_arg && i + 1 < rest.len() {
+            i += 2;
+            continue;
+        }
+        // Fail-closed for unrecognized `--long-opt <val>` pairs whose value does not look like a
+        // script path (e.g. new Node/Ruby/Julia runtime flags taking a mode string): skipping the
+        // value ensures stdin heredoc/pipe inspection still runs on the interpreter.
+        if w.starts_with("--")
+            && i + 1 < rest.len()
+            && !rest[i + 1].starts_with('-')
+            && !looks_like_script_path(&rest[i + 1])
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
     None
 }
@@ -4994,7 +5261,11 @@ fn stdin_kind(ws: &[String]) -> Option<&'static str> {
             return None;
         }
         return if inv.from_stdin || inv.operand_idx >= ws.len() {
-            Some("shell")
+            Some(if is_posix_shell_head(head) {
+                "posix_shell"
+            } else {
+                "shell"
+            })
         } else {
             None
         };
@@ -5033,7 +5304,11 @@ fn reader_kind(ws: &[String]) -> Option<&'static str> {
         return None;
     }
     if SHELLS.contains(&head) || matches!(head, "source" | ".") {
-        return Some("shell");
+        return Some(if is_posix_shell_head(head) {
+            "posix_shell"
+        } else {
+            "shell"
+        });
     }
     if inline_flag_letters(canon_interp(head)).is_some() {
         Some("interp")
@@ -5329,97 +5604,6 @@ fn echo_data(ws: &[String]) -> Option<String> {
     Some(text.replace(QNL, "\n"))
 }
 
-/// Neutralize `<<` bit-shift operators inside validated arithmetic/parameter expansions
-/// (`((...))`, `$((...))`, `$[...]`, `${...}`) before calling `redirs()` in `flow()`, so they are
-/// not miscounted as opened heredocs while real redirections outside (including `>` after `))`)
-/// remain untouched.
-fn strip_arith_shifts(seg: &str) -> String {
-    if !seg.contains("<<") {
-        return seg.to_string();
-    }
-    let chars: Vec<char> = seg.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(seg.len());
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut stack: Vec<(char, usize)> = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let ch = chars[i];
-        if ch == '\\' && !in_sq {
-            out.push(ch);
-            if let Some(&nxt) = chars.get(i + 1) {
-                out.push(nxt);
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == SQ && !in_dq && stack.last().is_none_or(|(o, _)| *o != '(') {
-            in_sq = !in_sq;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == DQ && !in_sq {
-            in_dq = !in_dq;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if !in_sq && starts_with_chars(&chars, i, "$((") {
-            stack.push(('(', 2));
-            out.push_str("$((");
-            i += 3;
-            continue;
-        }
-        if !in_sq
-            && !in_dq
-            && starts_with_chars(&chars, i, "((")
-            && stack.last().is_none_or(|(o, _)| *o == '(')
-        {
-            stack.push(('(', 2));
-            out.push_str("((");
-            i += 2;
-            continue;
-        }
-        if !in_sq && ch == '$' && chars.get(i + 1).is_some_and(|c| matches!(c, '{' | '[')) {
-            let op = chars[i + 1];
-            stack.push((op, 1));
-            out.push('$');
-            out.push(op);
-            i += 2;
-            continue;
-        }
-        if !in_sq && !in_dq {
-            if let Some((open, lvl)) = stack.last_mut() {
-                let close = match *open {
-                    '(' => ')',
-                    '[' => ']',
-                    _ => '}',
-                };
-                if ch == *open && *open != '{' {
-                    *lvl += 1;
-                } else if ch == close {
-                    *lvl -= 1;
-                    if *lvl == 0 {
-                        stack.pop();
-                    }
-                } else if starts_with_chars(&chars, i, "<<") && !starts_with_chars(&chars, i, "<<<")
-                {
-                    out.push_str("+ ");
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
 fn redirs(seg: &str) -> Result<(Vec<String>, RedirList), String> {
     let mut words = Vec::new();
     let mut out_redirs = Vec::new();
@@ -5611,7 +5795,7 @@ fn is_ro_safe_sink(target: &str) -> bool {
         .is_some_and(is_all_ascii_digits)
 }
 
-fn argv_line(arr: &[Value]) -> Result<String, String> {
+fn argv_line(arr: &[Value]) -> Result<(String, bool), String> {
     let mut argv = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(s) = item.as_str() else {
@@ -5626,9 +5810,9 @@ fn argv_line(arr: &[Value]) -> Result<String, String> {
         && argv[1].contains('c')
         && argv[1][1..].bytes().all(|b| b.is_ascii_alphabetic())
     {
-        return Ok(argv[2].clone());
+        return Ok((argv[2].clone(), is_posix_shell_head(basename(&argv[0]))));
     }
-    Ok(shlex_join(&argv))
+    Ok((shlex_join(&argv), false))
 }
 
 fn is_strict_tool(raw_tool: &str) -> bool {
@@ -5742,6 +5926,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     let (mut ti, ti_missing) = extract_tool_input(d, cfg);
     let norm_tool = normalize_tool(&raw_tool, &ti);
 
+    let mut argv_is_posix_sh = false;
     if norm_tool == "Bash" {
         if ti_missing {
             return Err("missing tool_input for shell tool".to_string());
@@ -5749,7 +5934,10 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
         for ck in ["command", "cmd"] {
             if let Some(val) = ti.get(ck).cloned() {
                 if let Some(arr) = val.as_array() {
-                    let line = argv_line(arr)?;
+                    let (line, is_posix) = argv_line(arr)?;
+                    if is_posix {
+                        argv_is_posix_sh = true;
+                    }
                     ti.insert(ck.to_string(), Value::String(line));
                 } else if !val.is_string() {
                     return Err("shell command must be string or argv list".to_string());
@@ -5771,6 +5959,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     };
 
     let mut ctx = ParseCtx::new(cfg);
+    ctx.in_posix_sh = argv_is_posix_sh;
     let raw_command = ctx.expand_braces(&cmd_val.replace('\r', "\n"));
 
     let mut target_paths = Vec::new();

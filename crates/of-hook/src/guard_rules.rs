@@ -2685,6 +2685,7 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
             codes.push(rest[i + 1].clone());
             i += 1;
         } else if !w.starts_with("--") && w.starts_with('-') && w.len() > 1 {
+            let mut consumed_next = false;
             if let Some((after_flag, matched)) = match_short_inline_flag(&w[1..], letters) {
                 if matched {
                     let tail = &w[1 + after_flag..];
@@ -2697,12 +2698,26 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                     if key == "python" {
                         break;
                     }
+                    consumed_next = true;
                 }
             }
-        } else if key == "python"
-            && matches!(w, "-W" | "-X" | "--check-hash-based-pycs")
-            && i + 1 < rest.len()
-        {
+            // Handle Python option-argument short flags including clusters like `-W ignore`,
+            // `-X utf8`, `-uW ignore`, `-sX utf8` before falling through to positional words.
+            if !consumed_next && key == "python" {
+                let cluster = &w[1..];
+                for (byte_idx, ch) in cluster.char_indices() {
+                    if matches!(ch, 'W' | 'X') {
+                        if byte_idx + ch.len_utf8() == cluster.len() && i + 1 < rest.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if !ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if key == "python" && w == "--check-hash-based-pycs" && i + 1 < rest.len() {
             i += 1;
         } else if key == "python" && !w.starts_with('-') {
             break;

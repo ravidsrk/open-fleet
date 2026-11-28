@@ -1131,7 +1131,9 @@ pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
             sep_run.clear();
         }
         cur.push(ch);
-        word_start = is_blank(ch);
+        // POSIX `sh` and Bash treat `(` and `)` as operator metacharacters that end the
+        // preceding token, so `(#` and `(:)#` both open a comment (never part of a word).
+        word_start = is_blank(ch) || matches!(ch, '(' | ')');
         dollar = ch == '$';
         i += 1;
     }
