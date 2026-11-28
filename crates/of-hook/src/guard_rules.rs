@@ -246,10 +246,10 @@ fn regexes() -> &'static GuardRegexes {
                 r#"write|unlink|remove|delete|rmtree|rmdir|rename|replace|chmod|chown|truncate"#,
                 r#"|symlink|link|copy|move|system|popen|spawn|exec|shell_exec|passthru|proc_open"#,
                 r#"|pcntl_exec|file_put_contents|fputs|subprocess|FileUtils|Command"#,
-                r#"|rmSync|\brm\s*\(|>|open[^)]*["'][rbt]*[wax+]"#,
+                r#"|rmSync|\brm\s*\(|>|open[^)]*["'`][rbt]*[wax+]|\bqx\s*[^\w\s]|%x[^\w\s]"#,
             ))
             .expect("valid code_writes regex"),
-            code_literal: Regex::new(r#"(?s)"((?:[^"\\]|\\.)*)"|'([^']*)'"#)
+            code_literal: Regex::new(r#"(?s)"((?:[^"\\]|\\.)*)"|'([^']*)'|`((?:[^`\\]|\\.)*)`"#)
                 .expect("valid code_literal regex"),
             sub_redir: Regex::new(r#"<{1,3}[ \t]*"?__orca_substitution__"#)
                 .expect("valid sub_redir regex"),
@@ -553,9 +553,27 @@ fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
     }
     let first = slice[0].as_str();
     if first == "function" && slice.len() > 1 {
-        let name = slice[1].trim_end_matches('{').trim_end_matches("()");
+        let name = slice[1]
+            .trim_end_matches('{')
+            .trim_end_matches("()")
+            .trim_end_matches('(');
         if !name.is_empty() && is_func_name(name) {
-            let consumed = if slice.get(2).map(String::as_str) == Some("()") {
+            let consumed = if slice
+                .get(2)
+                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
+            {
+                start + 3
+            } else if slice.get(2).map(String::as_str) == Some("(")
+                && slice
+                    .get(3)
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+            {
+                start + 4
+            } else if slice[1].ends_with('(')
+                && slice
+                    .get(2)
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+            {
                 start + 3
             } else {
                 start + 2
@@ -574,8 +592,24 @@ fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
             return Some((prefix.to_string(), start + 1));
         }
     }
-    if slice.len() > 1 && matches!(slice[1].as_str(), "()" | "(){") && is_func_name(first) {
+    if let Some(prefix) = first.strip_suffix('(') {
+        if slice
+            .get(1)
+            .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+            && is_func_name(prefix)
+        {
+            return Some((prefix.to_string(), start + 2));
+        }
+    }
+    if slice.len() > 1 && matches!(slice[1].as_str(), "()" | "(){" | "()(") && is_func_name(first) {
         return Some((first.to_string(), start + 2));
+    }
+    if slice.len() > 2
+        && slice[1] == "("
+        && matches!(slice[2].as_str(), ")" | "){" | ")(")
+        && is_func_name(first)
+    {
+        return Some((first.to_string(), start + 3));
     }
     None
 }
@@ -799,8 +833,20 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
         };
         if matches!(
             name,
-            "GIT_SSH_COMMAND" | "GIT_SSH" | "GIT_EXTERNAL_DIFF" | "GIT_EXEC_PATH" | "GIT_ASKPASS"
+            "GIT_SSH_COMMAND"
+                | "GIT_SSH"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_EXEC_PATH"
+                | "GIT_ASKPASS"
+                | "GIT_PROXY_COMMAND"
         ) {
+            return Some(format!(
+                "a command-executing git environment override ({name}) runs an arbitrary command outside the hook judgment boundary; do not override git execution hooks inline."
+            ));
+        }
+        if matches!(name, "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER")
+            && !matches!(value.trim(), "" | "cat" | "true" | ":" | "less" | "more")
+        {
             return Some(format!(
                 "a command-executing git environment override ({name}) runs an arbitrary command outside the hook judgment boundary; do not override git execution hooks inline."
             ));
@@ -1906,15 +1952,22 @@ fn code_guard_targets(code: &str, depth: usize, cfg: &HookConfig) -> Vec<(String
     if !re.code_writes.is_match(code) {
         return out;
     }
-    for cap in re.code_literal.captures_iter(code) {
-        let lit = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        out.push((lit.to_string(), false));
+    let mut literals: Vec<String> = re
+        .code_literal
+        .captures_iter(code)
+        .map(|cap| {
+            cap.get(1)
+                .or_else(|| cap.get(2))
+                .or_else(|| cap.get(3))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    literals.extend(shell_parse::extract_delimited_literals(code, false));
+    for lit in literals {
+        out.push((lit.clone(), false));
         if depth < 3 && lit.trim().contains(' ') {
-            let segs = shlex_util::split_segments(lit);
+            let segs = shlex_util::split_segments(&lit);
             let mut any_parsed = false;
             for (_j, seg2) in segs {
                 let (a2, w2) = shlex_util::tokenize_seg(&seg2);
@@ -2357,24 +2410,35 @@ fn code_words(ws: &[String]) -> Option<Vec<String>> {
     if matches!(head, "eval" | "source" | ".") {
         return Some(ws[1..].to_vec());
     }
+    let (phead, prest) = shlex_util::peel_busybox(head, &ws[1..]);
+    let extra_files = shell_parse::interp_extra_script_files(&phead, &prest);
     if let Some(body) = inner_body_for_guard(ws) {
-        return Some(vec![body]);
+        let mut out = vec![body];
+        out.extend(extra_files);
+        return Some(out);
     }
-    let codes = shell_parse::inline_code(head, &ws[1..]);
+    let mut codes = shell_parse::inline_code(head, &ws[1..]);
     if !codes.is_empty() {
+        codes.extend(extra_files);
         return Some(codes);
     }
-    let (phead, prest) = shlex_util::peel_busybox(head, &ws[1..]);
     if shlex_util::SHELLS.contains(&phead.as_str()) {
         let mut sh_ws = Vec::with_capacity(1 + prest.len());
         sh_ws.push(phead);
         sh_ws.extend(prest);
         let inv = shlex_util::parse_shell_invocation(&sh_ws);
-        return Some(sh_ws.get(inv.operand_idx).cloned().into_iter().collect());
+        let mut out: Vec<String> = sh_ws.get(inv.operand_idx).cloned().into_iter().collect();
+        out.extend(inv.rcfiles);
+        return Some(out);
     }
     let key = canon_interp(&phead);
     if let Some(op) = shell_parse::interp_first_operand(key, &prest) {
-        return Some(vec![op.to_string()]);
+        let mut out = vec![op.to_string()];
+        out.extend(extra_files);
+        return Some(out);
+    }
+    if !extra_files.is_empty() {
+        return Some(extra_files);
     }
     let first_op = prest
         .iter()

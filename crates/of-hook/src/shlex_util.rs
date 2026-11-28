@@ -2170,8 +2170,41 @@ pub(crate) fn plain_words(
             } else {
                 ws = ws[1..].to_vec();
             }
+        } else if extended && head == "function" && ws.len() > 1 {
+            let mut drop = 2usize;
+            if ws
+                .get(2)
+                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
+            {
+                drop = 3;
+            } else if ws.get(2).map(String::as_str) == Some("(")
+                && ws
+                    .get(3)
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+            {
+                drop = 4;
+            }
+            ws = ws[drop.min(ws.len())..].to_vec();
         } else if extended
-            && ((head == "function" && ws.len() > 1) || ws.get(1).is_some_and(|w| w == "()"))
+            && ws
+                .get(1)
+                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
+        {
+            ws = ws[2..].to_vec();
+        } else if extended
+            && ws.get(1).map(String::as_str) == Some("(")
+            && ws
+                .get(2)
+                .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+        {
+            ws = ws[3..].to_vec();
+        } else if extended
+            && first.len() > 1
+            && first.ends_with('(')
+            && !first.starts_with('(')
+            && ws
+                .get(1)
+                .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
         {
             ws = ws[2..].to_vec();
         } else if extended
