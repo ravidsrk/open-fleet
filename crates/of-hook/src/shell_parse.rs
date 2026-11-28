@@ -940,6 +940,8 @@ struct ExpContext {
     level: usize,
     saved_sq: bool,
     saved_dq: bool,
+    is_expansion: bool,
+    for_arith_start: Option<usize>,
     meta: Option<ParamMeta>,
 }
 
@@ -1071,6 +1073,7 @@ struct ParseCtx<'a> {
     brace_refusal: Option<String>,
     assigned: BTreeMap<String, BTreeSet<String>>,
     int_vars: BTreeSet<String>,
+    for_arith_clauses: Vec<String>,
     in_posix_sh: bool,
     fed_sub: Vec<String>,
     fed_interp: Vec<String>,
@@ -1093,6 +1096,7 @@ impl<'a> ParseCtx<'a> {
             brace_refusal: None,
             assigned: BTreeMap::new(),
             int_vars: BTreeSet::new(),
+            for_arith_clauses: Vec::new(),
             in_posix_sh: false,
             fed_sub: Vec::new(),
             fed_interp: Vec::new(),
@@ -1365,8 +1369,10 @@ impl<'a> ParseCtx<'a> {
                                     return Ok(false);
                                 }
                                 let prefix = slice_chars(chars, 0, body_start);
-                                // Strip quoting/escaping characters so `'a'lias` or `a\lias` cannot
-                                // evade the prefix guard before a bare `((1 << 2))`.
+                                // Strip quoting/escaping characters and reject any prior
+                                // expansion/indirection (`$`, `` ` ``, `eval`) so `'a'lias`,
+                                // `a\lias`, or `${a}ias` cannot define alias `1=...` before
+                                // a bare `((1 << 2))`.
                                 let norm_prefix: String = prefix
                                     .chars()
                                     .filter(|c| !matches!(c, '\'' | '"' | '\\'))
@@ -1375,6 +1381,9 @@ impl<'a> ParseCtx<'a> {
                                     || norm_prefix.contains("function")
                                     || norm_prefix.contains("()")
                                     || norm_prefix.contains("PATH")
+                                    || norm_prefix.contains("eval")
+                                    || norm_prefix.contains('$')
+                                    || norm_prefix.contains('`')
                                 {
                                     return Ok(false);
                                 }
@@ -1442,6 +1451,7 @@ impl<'a> ParseCtx<'a> {
         let mut brackets = 0usize;
         let mut bracket_kind = "";
         let mut case_depth = 0usize;
+        let mut last_popped_expansion_at: Option<usize> = None;
 
         while i < n {
             let mut ch = chars[i];
@@ -1718,14 +1728,41 @@ impl<'a> ParseCtx<'a> {
                 && !in_dq
                 && contexts.is_empty()
                 && ch == '#'
-                && (i == 0
-                    || matches!(
-                        chars[i - 1],
-                        ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')'
-                    ))
+                && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '|' | '&'))
             {
                 i = find_char_from(&chars, '\n', i).unwrap_or(n);
                 continue;
+            } else if !in_sq
+                && !in_dq
+                && contexts.is_empty()
+                && ch == '#'
+                && i > 0
+                && matches!(chars[i - 1], '(' | ')')
+            {
+                // After `$((...))` / `$(...)` / `${ ... }` expansions, inside `[[ ... ]]` /
+                // `a[...]`, or inside extglob (`!(#a)`, `@(#a)`, etc.), `#` is a literal word
+                // character and NEVER starts a comment. Outside those contexts (e.g. `(:)#"`,
+                // `((1))#"`, `(#"`), `(` / `)` ends the token in POSIX `sh`/`bash` and `#` opens
+                // a comment — fail closed if the remainder of the line contains any quote or
+                // shell metacharacter rather than risking a comment-quote desync or dropping
+                // subsequent commands.
+                let is_literal_hash = last_popped_expansion_at == Some(i - 1)
+                    || brackets > 0
+                    || (chars[i - 1] == '('
+                        && i >= 2
+                        && matches!(chars[i - 2], '@' | '!' | '*' | '+' | '?'));
+                if !is_literal_hash {
+                    let eol = find_char_from(&chars, '\n', i).unwrap_or(n);
+                    if chars[i + 1..eol]
+                        .iter()
+                        .any(|c| matches!(c, '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '$' | '`'))
+                    {
+                        return Err(
+                            "ambiguous comment or metacharacter immediately after '(' or ')'"
+                                .to_string(),
+                        );
+                    }
+                }
             } else if !in_sq
                 && ch == '$'
                 && chars.get(i + 1) == Some(&'{')
@@ -1749,6 +1786,7 @@ impl<'a> ParseCtx<'a> {
                     slice_chars(&chars, flow_surface_start, i)
                 ));
                 flow_surface_start = j;
+                last_popped_expansion_at = Some(j.saturating_sub(1));
                 i = j;
                 continue;
             } else if !in_sq
@@ -1780,6 +1818,8 @@ impl<'a> ParseCtx<'a> {
                     level: 1,
                     saved_sq: in_sq,
                     saved_dq: in_dq,
+                    is_expansion: true,
+                    for_arith_start: None,
                     meta,
                 });
                 in_sq = false;
@@ -1804,6 +1844,8 @@ impl<'a> ParseCtx<'a> {
                     level: 2,
                     saved_sq: in_sq,
                     saved_dq: in_dq,
+                    is_expansion: true,
+                    for_arith_start: None,
                     meta: None,
                 });
                 in_sq = false;
@@ -1830,7 +1872,7 @@ impl<'a> ParseCtx<'a> {
                 }
                 if contexts.len() >= MAX_PARSE_DEPTH {
                     return Err(format!(
-                        "shell expansion nesting exceeds limit ({MAX_PARSE_DEPTH})"
+                        "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
                     ));
                 }
                 contexts.push(ExpContext {
@@ -1839,6 +1881,8 @@ impl<'a> ParseCtx<'a> {
                     level: 2,
                     saved_sq: in_sq,
                     saved_dq: in_dq,
+                    is_expansion: false,
+                    for_arith_start: if allow_semi { Some(i + 2) } else { None },
                     meta: None,
                 });
                 i += 2;
@@ -1871,6 +1915,15 @@ impl<'a> ParseCtx<'a> {
                     let popped = contexts.pop().unwrap();
                     in_sq = popped.saved_sq;
                     in_dq = popped.saved_dq;
+                    if popped.is_expansion {
+                        last_popped_expansion_at = Some(i);
+                    }
+                    if let Some(fa_start) = popped.for_arith_start {
+                        let clause = slice_chars(&chars, fa_start, i.saturating_sub(1));
+                        if !clause.trim().is_empty() {
+                            self.for_arith_clauses.push(clause);
+                        }
+                    }
                 }
             } else if opts.stop_paren
                 && !in_sq
@@ -2019,6 +2072,7 @@ impl<'a> ParseCtx<'a> {
                     slice_chars(&chars, flow_surface_start, i)
                 ));
                 flow_surface_start = j;
+                last_popped_expansion_at = Some(j.saturating_sub(1));
                 i = j.saturating_sub(1);
             }
 
@@ -2116,24 +2170,72 @@ impl<'a> ParseCtx<'a> {
                 words.push(w.clone());
             }
         }
-        // Also record bare `x+=...` / `a[0]=...` assignments that `plain_words` left in `ws`.
-        for w in ws {
-            if let Some(eq_idx) = w.find('=') {
-                let lhs_raw = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
-                let base = lhs_raw.split('[').next().unwrap_or(lhs_raw);
-                if is_ident(base) && !words.contains(w) {
-                    words.push(w.clone());
+        // Also record bare `x+=...` / `a[0]=...` assignments and spaced compound array
+        // assignments (`a=( 'x[$(...)]' )`, `declare -a a=( ... )`) into `self.assigned`.
+        if let Some(comp) = assigns.iter().rev().find(|a| a.ends_with("=(")) {
+            let lhs = comp.trim_end_matches("=(").trim_end_matches('+');
+            if is_ident(lhs) {
+                for elem in ws {
+                    let clean = elem.trim_end_matches(')').replace(QNL, " ");
+                    if !clean.is_empty() {
+                        self.assign(lhs, clean);
+                    }
                 }
             }
         }
-        if ws.len() > 3 && ws[0] == "printf" && ws[1] == "-v" {
-            let (whole, unread) = printf_render(&ws[3], &ws[4..], false);
-            let mut views = vec![whole];
-            if unread {
-                views.push(printf_render(&ws[3], &ws[4..], true).0);
+        let mut active_array: Option<String> = None;
+        for w in ws {
+            if let Some(ref arr_name) = active_array {
+                let ended = w.ends_with(')');
+                let clean = w.trim_end_matches(')').replace(QNL, " ");
+                if !clean.is_empty() {
+                    self.assign(arr_name, clean);
+                }
+                if ended {
+                    active_array = None;
+                }
+                continue;
             }
-            for v in views {
-                words.push(format!("{}={}", ws[2], v.replace('\n', " ")));
+            if let Some(eq_idx) = w.find('=') {
+                let lhs_raw = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
+                let base = lhs_raw.split('[').next().unwrap_or(lhs_raw);
+                let rhs = &w[eq_idx + 1..];
+                if is_ident(base) {
+                    if let Some(inner) = rhs.strip_prefix('(') {
+                        if let Some(closed) = inner.strip_suffix(')') {
+                            if !closed.is_empty() {
+                                self.assign(base, closed.replace(QNL, " "));
+                            }
+                        } else {
+                            if !inner.is_empty() {
+                                self.assign(base, inner.replace(QNL, " "));
+                            }
+                            active_array = Some(base.to_string());
+                        }
+                    } else if !words.contains(w) {
+                        words.push(w.clone());
+                    }
+                }
+            }
+        }
+        // Handle both `printf -v name fmt args...` and glued `printf -vname fmt args...`.
+        if ws.first().map(|w| basename(w)) == Some("printf") {
+            let (target_opt, fmt_idx) = if ws.len() > 3 && ws[1] == "-v" {
+                (Some(ws[2].as_str()), 3usize)
+            } else if ws.len() > 2 && ws[1].starts_with("-v") && ws[1].len() > 2 {
+                (Some(&ws[1][2..]), 2usize)
+            } else {
+                (None, 0usize)
+            };
+            if let Some(target) = target_opt {
+                let (whole, unread) = printf_render(&ws[fmt_idx], &ws[fmt_idx + 1..], false);
+                let mut views = vec![whole];
+                if unread {
+                    views.push(printf_render(&ws[fmt_idx], &ws[fmt_idx + 1..], true).0);
+                }
+                for v in views {
+                    words.push(format!("{target}={}", v.replace('\n', " ")));
+                }
             }
         }
         for w in words {
@@ -2211,7 +2313,7 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
-                "unset" | "read" | "mapfile" | "readarray" => {
+                "unset" => {
                     let mut past_opts = false;
                     for w in &ws[1..] {
                         if !past_opts && w == "--" {
@@ -2228,31 +2330,83 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
+                "read" | "mapfile" | "readarray" => {
+                    let mut past_opts = false;
+                    let mut saw_name = false;
+                    let mut k = 1;
+                    while k < ws.len() {
+                        let w = ws[k].as_str();
+                        if !past_opts && w == "--" {
+                            past_opts = true;
+                            k += 1;
+                            continue;
+                        }
+                        if !past_opts && w.starts_with('-') && w.len() > 1 {
+                            let takes_arg = w.chars().last().is_some_and(|c| {
+                                matches!(
+                                    c,
+                                    'a' | 'd'
+                                        | 'i'
+                                        | 'n'
+                                        | 'N'
+                                        | 'p'
+                                        | 't'
+                                        | 'u'
+                                        | 'C'
+                                        | 'c'
+                                        | 'O'
+                                        | 's'
+                                )
+                            });
+                            k += if takes_arg { 2 } else { 1 };
+                            continue;
+                        }
+                        saw_name = true;
+                        let base = w.split('[').next().unwrap_or(w);
+                        if w.contains('[') {
+                            exprs.push(w.to_string());
+                        } else if w.contains('$') || self.int_vars.contains(base) {
+                            indirect_seeds.push(w.to_string());
+                        }
+                        k += 1;
+                    }
+                    if !saw_name && self.int_vars.contains("REPLY") {
+                        indirect_seeds.push("REPLY".to_string());
+                    }
+                }
                 "printf" => {
                     let mut k = 1;
                     while k < ws.len() {
                         if ws[k] == "--" {
                             break;
                         }
-                        if ws[k] == "-v" && k + 1 < ws.len() {
-                            if ws[k + 1].contains('[') {
-                                exprs.push(ws[k + 1].clone());
-                            } else if ws[k + 1].contains('$') {
-                                indirect_seeds.push(ws[k + 1].clone());
-                            }
+                        let target_opt = if ws[k] == "-v" && k + 1 < ws.len() {
                             k += 2;
-                            continue;
-                        }
-                        if let Some(target) = ws[k].strip_prefix("-v") {
-                            if !target.is_empty() {
-                                if target.contains('[') {
-                                    exprs.push(target.to_string());
-                                } else if target.contains('$') {
-                                    indirect_seeds.push(target.to_string());
-                                }
+                            Some(ws[k - 1].as_str())
+                        } else if let Some(target) = ws[k].strip_prefix("-v") {
+                            k += 1;
+                            if target.is_empty() {
+                                None
+                            } else {
+                                Some(target)
+                            }
+                        } else {
+                            k += 1;
+                            None
+                        };
+                        if let Some(target) = target_opt {
+                            let base = target.split('[').next().unwrap_or(target);
+                            if target.contains('[') {
+                                exprs.push(target.to_string());
+                            } else if target.contains('$') || self.int_vars.contains(base) {
+                                indirect_seeds.push(target.to_string());
                             }
                         }
-                        k += 1;
+                    }
+                }
+                "for" => {
+                    for clause in &self.for_arith_clauses {
+                        indirect_seeds.push(clause.clone());
                     }
                 }
                 "test" | "[" | "[[" => {
@@ -2281,35 +2435,44 @@ impl<'a> ParseCtx<'a> {
             }
         }
 
-        // Capture pre-peel `((y))` / `(( y ))` as well as inline `$((...))`, `$[...]`,
-        // `${a[y]}`, and `${HOME:0:y}` words for transitive indirect variable dereference.
-        if raw_args.first().is_some_and(|w| w.starts_with("((")) {
+        // Capture pre-peel `((y))`, `(( y ))`, `!((y))`, `{((y));}`, as well as inline `$((...))`,
+        // `$[...]`, `${a[y]}`, `${HOME:0:y}`, and `${!y}` words for transitive indirect lookup.
+        if raw_args.iter().any(|w| w.contains("((")) {
             for tok in raw_args {
                 indirect_seeds.push(tok.clone());
             }
         }
         let mut saw_arith_open = false;
         for tok in raw_args.iter().chain(ws.iter()) {
-            if tok.contains("$((") || tok.contains("$[") || tok.starts_with("((") {
+            if tok.contains("$((") || tok.contains("$[") || tok.contains("((") {
                 saw_arith_open = true;
             }
-            if saw_arith_open || (tok.contains("${") && (tok.contains('[') || tok.contains(':'))) {
+            if saw_arith_open
+                || (tok.contains("${")
+                    && (tok.contains('[') || tok.contains(':') || tok.contains('!')))
+            {
                 indirect_seeds.push(tok.clone());
             }
         }
 
+        let has_cmd_sub = |s: &str| {
+            s.contains("$(")
+                || s.contains('`')
+                || s.contains("${ ")
+                || s.contains("${\t")
+                || s.contains("${\n")
+                || s.contains("${|")
+        };
+
         // Transitively resolve identifiers in `self.assigned` up to 8 hops so chains like
-        // `z='a[$(...)]'; y=z; echo $((y))` or `y='a[$(...)]'; unset "$y"` are caught.
+        // `z='a[$(...)]'; y=z; echo $((y))`, `$(true) + z`, or `y='a[$(...)]'; unset "$y"` work.
         let mut visited: BTreeSet<String> = BTreeSet::new();
         let mut worklist: Vec<(String, usize)> = exprs
             .iter()
             .chain(indirect_seeds.iter())
             .map(|s| (s.clone(), 0usize))
             .collect();
-        let mut direct_eval: Vec<String> = exprs
-            .into_iter()
-            .filter(|e| e.contains("$(") || e.contains('`'))
-            .collect();
+        let mut direct_eval: Vec<String> = exprs.into_iter().filter(|e| has_cmd_sub(e)).collect();
 
         while let Some((text, hops)) = worklist.pop() {
             if hops >= 8 {
@@ -2321,11 +2484,10 @@ impl<'a> ParseCtx<'a> {
                 }
                 if let Some(vals) = self.assigned.get(tok) {
                     for v in vals {
-                        if v.contains("$(") || v.contains('`') {
-                            if !direct_eval.contains(v) {
-                                direct_eval.push(v.clone());
-                            }
-                        } else if hops + 1 < 8 {
+                        if has_cmd_sub(v) && !direct_eval.contains(v) {
+                            direct_eval.push(v.clone());
+                        }
+                        if hops + 1 < 8 {
                             worklist.push((v.clone(), hops + 1));
                         }
                     }
@@ -3225,14 +3387,26 @@ impl<'a> ParseCtx<'a> {
         };
         if let Some(raw_body) = body {
             let sh_ws = peel_shell(&ws);
-            let is_posix_child = sh_ws
-                .first()
-                .map(|w| basename(w))
-                .is_some_and(|h| is_posix_shell_head(h) || BODY_LAUNCHERS.contains(&h));
+            let sh_head = sh_ws.first().map(|w| basename(w)).unwrap_or("");
+            // Every inner body runner executes under POSIX `/bin/sh -c` (including `sh`/`dash`/
+            // `ash`/`hush`, `BODY_LAUNCHERS`, `git`, `sed`, `sqlite3`, `awk`, `gh`, and
+            // interpreter `system()`/`exec()`) EXCEPT explicit non-POSIX shells (`bash`/`zsh`/
+            // `ksh`/`mksh`/`fish`) and inheriting shell builtins (`eval`/`trap`/`alias`/`.`/
+            // `source`).
+            let next_posix = if matches!(
+                sh_head,
+                "bash" | "zsh" | "ksh" | "mksh" | "fish" | "csh" | "tcsh"
+            ) {
+                false
+            } else if matches!(sh_head, "eval" | "trap" | "alias" | "." | "source")
+                || guard_text_fetch_body(&ws).is_some()
+            {
+                self.in_posix_sh
+            } else {
+                true
+            };
             let prev_posix = self.in_posix_sh;
-            if is_posix_child {
-                self.in_posix_sh = true;
-            }
+            self.in_posix_sh = next_posix;
             let expanded = self.expand_braces(&raw_body);
             let pairs_res = self.body_pairs(&expanded, texts.as_deref_mut());
             let inner_res = match pairs_res {
@@ -4392,50 +4566,58 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
             i += 2;
             continue;
         }
-        if w.starts_with('-') && !w.starts_with("--") {
+        if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
+            // Walk the short-flag cluster left-to-right checking BOTH inline-code flags and
+            // non-inline arg-taking flags in the same loop so glued option values like
+            // `python3 -Xc`, `python3 -Wonce`, `perl -Iea`, `ruby -Iea`, `php -dra` never
+            // falsely match an inline flag inside the glued value.
+            let non_inline_args = match key {
+                "python" => "WXm",
+                "perl" => "IMm",
+                "ruby" => "IrCEKF",
+                "node" | "nodejs" => "rC",
+                "php" => "dczBRFE",
+                "lua" | "luajit" => "l",
+                "julia" => "LCJtpOg",
+                "bun" => "rc",
+                _ => "",
+            };
             let chars: Vec<char> = w[1..].chars().collect();
-            let mut matched_flag: Option<usize> = None;
+            let mut stop_python = false;
+            let mut advance = 1usize;
             for (idx, &ch) in chars.iter().enumerate() {
                 if letters.contains(ch) {
-                    matched_flag = Some(idx);
+                    let tail: String = chars[idx + 1..].iter().collect();
+                    if !tail.is_empty() {
+                        codes.push(tail);
+                    } else if i + 1 < prest.len() {
+                        codes.push(prest[i + 1].clone());
+                        advance = 2;
+                    }
+                    if key == "python" {
+                        stop_python = true;
+                    }
+                    break;
+                }
+                if non_inline_args.contains(ch) {
+                    if key == "python" && ch == 'm' {
+                        stop_python = true;
+                        break;
+                    }
+                    if idx + 1 == chars.len() && i + 1 < prest.len() {
+                        advance = 2;
+                    }
                     break;
                 }
                 if !ch.is_ascii_alphabetic() {
                     break;
                 }
             }
-            if let Some(pos) = matched_flag {
-                let tail: String = chars[pos + 1..].iter().collect();
-                if !tail.is_empty() {
-                    codes.push(tail);
-                } else if i + 1 < prest.len() {
-                    codes.push(prest[i + 1].clone());
-                    i += 1;
-                }
-                if key == "python" {
-                    break;
-                }
-                i += 1;
-                continue;
+            if stop_python {
+                break;
             }
-            if key == "python" {
-                let mut skip_next = false;
-                for (idx, &ch) in chars.iter().enumerate() {
-                    if matches!(ch, 'W' | 'X') {
-                        if idx + 1 == chars.len() && i + 1 < prest.len() {
-                            skip_next = true;
-                        }
-                        break;
-                    }
-                    if !ch.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                if skip_next {
-                    i += 2;
-                    continue;
-                }
-            }
+            i += advance;
+            continue;
         }
         if key == "python" && w == "--check-hash-based-pycs" && i + 1 < prest.len() {
             i += 2;
@@ -4481,26 +4663,77 @@ fn call_args(code: &str, open_paren_byte: usize) -> &str {
 }
 
 /// Return true when a matched `.exec(` call is a JS `RegExp.prototype.exec(...)` on a regex
-/// literal such as `/x/.exec("it's")` or `/pat/gi.exec(s)`, not a shell exec call.
+/// literal such as `/x/.exec("it's")` or `/pat/gi.exec(s)`, not a shell exec call. Never crosses
+/// a newline and rejects lines with `//` or `#` comments so `require("child_process") // /a/\n.exec(...)`
+/// is never suppressed.
 fn is_js_regex_exec(code: &str, match_start: usize, matched: &str) -> bool {
     if !matched.ends_with("exec(") {
         return false;
     }
-    let before = code[..match_start].trim_end();
+    let before = code[..match_start].trim_end_matches([' ', '\t']);
     let Some(before_dot) = before.strip_suffix('.') else {
         return false;
     };
-    let trimmed = before_dot.trim_end();
+    let trimmed = before_dot.trim_end_matches([' ', '\t']);
     let no_flags = trimmed.trim_end_matches(['d', 'g', 'i', 'm', 's', 'u', 'v', 'y']);
     let Some(body) = no_flags.strip_suffix('/') else {
         return false;
     };
-    // Require a matching opening `/` on the same line (not `*/` or `//`).
+    // Require a matching opening `/` on the same line (not `*/`, `//`, or `#` comment).
     if body.ends_with('*') || body.ends_with('/') {
         return false;
     }
     let line_part = body.rsplit('\n').next().unwrap_or(body);
-    line_part.contains('/')
+    if line_part.contains("//") || line_part.contains('#') {
+        return false;
+    }
+    // Locate the unescaped opening `/` of the regex literal on this line.
+    let bytes = line_part.as_bytes();
+    let mut k = bytes.len();
+    let mut open_slash = None;
+    while k > 0 {
+        k -= 1;
+        if bytes[k] == b'/' {
+            let mut bs = 0usize;
+            let mut p = k;
+            while p > 0 && bytes[p - 1] == b'\\' {
+                bs += 1;
+                p -= 1;
+            }
+            if bs.is_multiple_of(2) {
+                open_slash = Some(k);
+                break;
+            }
+        }
+    }
+    let Some(start) = open_slash else {
+        return false;
+    };
+    let prefix = line_part[..start].trim_end_matches([' ', '\t']);
+    prefix.is_empty()
+        || prefix.ends_with("return")
+        || prefix.chars().last().is_some_and(|c| {
+            matches!(
+                c,
+                '(' | '['
+                    | '{'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '='
+                    | '!'
+                    | '&'
+                    | '|'
+                    | '?'
+                    | '~'
+                    | '^'
+                    | '+'
+                    | '-'
+                    | '*'
+                    | '%'
+                    | '>'
+            )
+        })
 }
 
 fn code_commands(code: &str) -> Vec<String> {
@@ -4603,10 +4836,11 @@ fn unescape_code_literal(raw: &str) -> String {
 }
 
 /// Split scraped interpreter string literals with `split_segments` FIRST (preserving multi-line
-/// quotes and stripping `#` comments identically to the shell). Only safely quote a segment that
-/// fails tokenization when it carries NO shell metacharacters (e.g. a plain prose argument like
-/// `"it's ok"` or `"don't break"`). Any unparseable segment carrying shell metacharacters (`;`,
-/// `|`, `&`, `>`, `<`, `$`, `` ` ``, `(`, `)`) stays verbatim so `body_pairs` fails closed on it.
+/// quotes and stripping `#` comments identically to the shell). Only quote a failed segment when
+/// it failed strictly on `"No closing quotation"`, carries exactly ONE `'`, and contains NO `"` or
+/// `\` or shell metacharacters (plain prose contractions like `"it's ok"` or `"don't break"`).
+/// Any segment with `\`, `"`, `>= 2` single quotes, or shell metacharacters stays verbatim so
+/// `body_pairs` fails closed on it.
 fn sanitize_code_command(item: String) -> Vec<String> {
     let segs = split_segments(&item);
     if segs.is_empty() {
@@ -4614,20 +4848,26 @@ fn sanitize_code_command(item: String) -> Vec<String> {
     }
     let mut out = Vec::new();
     for (_, seg) in segs {
-        if try_tokenize_seg(&seg).is_ok() {
-            out.push(seg);
-        } else {
-            let has_shell_meta = seg
-                .chars()
-                .any(|c| matches!(c, ';' | '|' | '&' | '>' | '<' | '$' | '`' | '(' | ')'));
-            if has_shell_meta {
-                out.push(seg);
-            } else {
-                let words: Vec<String> = seg.split_whitespace().map(str::to_string).collect();
-                if !words.is_empty() {
-                    out.push(shlex_join(&words));
+        match try_tokenize_seg(&seg) {
+            Ok(_) => out.push(seg),
+            Err(e) if e == "No closing quotation" => {
+                let has_shell_meta = seg.chars().any(|c| {
+                    matches!(
+                        c,
+                        ';' | '|' | '&' | '>' | '<' | '$' | '`' | '(' | ')' | '\\' | '"'
+                    )
+                });
+                let single_quotes = seg.chars().filter(|&c| c == '\'').count();
+                if !has_shell_meta && single_quotes == 1 {
+                    let words: Vec<String> = seg.split_whitespace().map(str::to_string).collect();
+                    if !words.is_empty() {
+                        out.push(shlex_join(&words));
+                    }
+                } else {
+                    out.push(seg);
                 }
             }
+            Err(_) => out.push(seg),
         }
     }
     out
@@ -5070,7 +5310,7 @@ fn is_posix_shell_head(head: &str) -> bool {
 }
 
 fn looks_like_script_path(tok: &str) -> bool {
-    if tok == "-" || STDIN_FILES.contains(&tok) || tok.contains('/') || tok.contains('\\') {
+    if tok == "-" || STDIN_FILES.contains(&tok) {
         return true;
     }
     let lower = tok.to_ascii_lowercase();
@@ -5203,7 +5443,17 @@ fn interp_first_operand<'a>(key: &str, rest: &'a [String]) -> Option<&'a str> {
                     | "--localstorage-file"
                     | "--network-family-autoselection-attempt-timeout"
                     | "--run"
+                    | "--tls-keylog"
+                    | "--openssl-shared-config"
+                    | "--experimental-sea-config"
+                    | "--test-coverage-include"
+                    | "--test-coverage-exclude"
+                    | "--snapshot-blob"
+                    | "--build-snapshot-config"
+                    | "--diagnostic-report-directory"
+                    | "--diagnostic-report-filename"
             ),
+            "php" => matches!(w, "--php-ini"),
             "julia" => matches!(
                 w,
                 "--load"
