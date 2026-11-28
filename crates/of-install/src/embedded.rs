@@ -138,6 +138,7 @@ fn ensure_safe_dir(dir: &Path, enforce_private: bool) -> Result<(), String> {
                             .map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
                     }
                 }
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
