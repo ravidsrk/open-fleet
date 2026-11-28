@@ -2664,7 +2664,11 @@ impl<'a> ParseCtx<'a> {
                 .as_ref()
                 .is_some_and(|sib| realpath_lexical(&found) == *sib);
         }
-        if word.starts_with('/') || word.starts_with('~') {
+        let is_win_abs = word.len() >= 3
+            && word.as_bytes()[0].is_ascii_alphabetic()
+            && word.as_bytes()[1] == b':'
+            && matches!(word.as_bytes()[2], b'/' | b'\\');
+        if word.starts_with('/') || word.starts_with('~') || is_win_abs {
             let exp = expanduser(word, &self.cfg.home);
             let exp_path = Path::new(&exp);
             if self.path_in_worktree(exp_path) {
@@ -2676,6 +2680,7 @@ impl<'a> ParseCtx<'a> {
             }
             return real
                 .to_string_lossy()
+                .replace('\\', "/")
                 .ends_with("/runtime/scripts/egress.py")
                 && real.is_file();
         }
