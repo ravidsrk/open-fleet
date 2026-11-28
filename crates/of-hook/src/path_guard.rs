@@ -307,9 +307,12 @@ pub fn check_bash_write_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    #[cfg(unix)]
     struct TempDir(PathBuf);
+    #[cfg(unix)]
     impl TempDir {
         fn new(tag: &str) -> Self {
             let mut rnd = [0u8; 6];
@@ -322,12 +325,14 @@ mod tests {
             &self.0
         }
     }
+    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn lexical_abs_collapses_dots_without_globbing() {
         let cwd = Path::new("/work/wt");
@@ -343,6 +348,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn edit_target_enforces_component_prefix_and_symlink_chains() {
         let tmp = TempDir::new("edit");
@@ -384,6 +390,7 @@ mod tests {
         assert!(err.contains("over 32 links deep"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_write_target_checks_dev_and_globs() {
         let tmp = TempDir::new("bash");
