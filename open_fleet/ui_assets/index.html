@@ -1011,10 +1011,20 @@
       return resp.json();
     }
 
+    function csrfToken() {
+      const meta = document.querySelector('meta[name="open-fleet-csrf"]');
+      return meta ? (meta.getAttribute("content") || "") : "";
+    }
+
     async function apiPost(url, payload) {
+      const headers = { "Content-Type": "application/json" };
+      const token = csrfToken();
+      if (token) {
+        headers["X-Open-Fleet-Token"] = token;
+      }
       const resp = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload || {}),
       });
       return resp.json();

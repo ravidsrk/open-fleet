@@ -4,7 +4,7 @@
 # Resolution order:
 #   1. $OPEN_FLEET_BIN (explicit override)
 #   2. <repo>/target/release/open-fleet (local workspace build)
-#   3. $HOME/.open-fleet/bin/<ENGINE_VERSION>/open-fleet (cached release binary)
+#   3. $HOME/.open-fleet/bin/<cache-key>/open-fleet (cached release binary)
 #   4. Download open-fleet-<os>-<arch> + .sha256 from GitHub Releases, verify SHA-256,
 #      cache atomically, and exec.
 set -eu
@@ -32,7 +32,44 @@ if [ -z "$VERSION" ]; then
   exit 2
 fi
 
-CACHE_DIR="${OPEN_FLEET_CACHE_DIR:-${HOME:-/tmp}/.open-fleet/bin}/$VERSION"
+if [ -n "${OPEN_FLEET_CACHE_DIR:-}" ]; then
+  CACHE_BASE="$OPEN_FLEET_CACHE_DIR"
+elif [ -n "${HOME:-}" ]; then
+  CACHE_BASE="${HOME}/.open-fleet/bin"
+else
+  echo "open-fleet: HOME is unset and OPEN_FLEET_CACHE_DIR is not specified; refusing to fall back to /tmp" >&2
+  exit 2
+fi
+
+sha256_str() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  else
+    echo "open-fleet: need sha256sum, shasum, or openssl to hash release URL" >&2
+    exit 2
+  fi
+}
+
+DEFAULT_REPO="ravidsrk/open-fleet"
+REPO_SLUG="${OPEN_FLEET_RELEASE_REPO:-$DEFAULT_REPO}"
+BASE_URL="${OPEN_FLEET_RELEASE_URL:-https://github.com/${REPO_SLUG}/releases/download/engine-v${VERSION}}"
+
+if [ -n "${OPEN_FLEET_RELEASE_URL:-}" ] || [ "$REPO_SLUG" != "$DEFAULT_REPO" ]; then
+  URL_SHA12="$(sha256_str "$BASE_URL" | tr '[:upper:]' '[:lower:]' | cut -c1-12)"
+  if [ -z "$URL_SHA12" ]; then
+    echo "open-fleet: failed to compute cache isolation key for custom release source" >&2
+    exit 2
+  fi
+  CACHE_KEY="${VERSION}-custom-${URL_SHA12}"
+else
+  CACHE_KEY="$VERSION"
+fi
+
+CACHE_DIR="${CACHE_BASE}/${CACHE_KEY}"
 CACHED_BIN="$CACHE_DIR/open-fleet"
 if [ -x "$CACHED_BIN" ]; then
   exec "$CACHED_BIN" "$@"
@@ -57,15 +94,24 @@ case "$ARCH" in
     ;;
 esac
 
-REPO_SLUG="${OPEN_FLEET_RELEASE_REPO:-ravidsrk/open-fleet}"
 ASSET="open-fleet-${OS}-${ARCH}"
-BASE_URL="${OPEN_FLEET_RELEASE_URL:-https://github.com/${REPO_SLUG}/releases/download/engine-v${VERSION}}"
 
 fetch() {
+  case "$1" in
+    https://*) ;;
+    *)
+      echo "open-fleet: refusing non-HTTPS URL '$1'" >&2
+      exit 2
+      ;;
+  esac
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto '=https' --tlsv1.2 "$1" -o "$2"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$2" "$1"
+    if wget --help 2>&1 | grep -q -- '--https-only'; then
+      wget --https-only --secure-protocol=TLSv1_2 -qO "$2" "$1"
+    else
+      wget -qO "$2" "$1"
+    fi
   else
     echo "open-fleet: need curl or wget to download release binary" >&2
     exit 2
@@ -77,16 +123,22 @@ sha256_file() {
     sha256sum "$1" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
   else
-    echo "open-fleet: need sha256sum or shasum to verify release binary" >&2
+    echo "open-fleet: need sha256sum, shasum, or openssl to verify release binary" >&2
     exit 2
   fi
 }
 
 mkdir -p "$CACHE_DIR"
-TMP_BIN="$CACHE_DIR/.open-fleet.tmp.$$"
-TMP_SHA="$CACHE_DIR/.open-fleet.sha256.tmp.$$"
-trap 'rm -f "$TMP_BIN" "$TMP_SHA"' EXIT
+TMP_BIN="$(mktemp "${CACHE_DIR}/.open-fleet.tmp.XXXXXX")"
+TMP_SHA="$(mktemp "${CACHE_DIR}/.open-fleet.sha256.tmp.XXXXXX")"
+cleanup() {
+  [ -n "${TMP_BIN:-}" ] && rm -f "$TMP_BIN"
+  [ -n "${TMP_SHA:-}" ] && rm -f "$TMP_SHA"
+}
+trap cleanup EXIT INT TERM
 
 fetch "${BASE_URL}/${ASSET}" "$TMP_BIN"
 fetch "${BASE_URL}/${ASSET}.sha256" "$TMP_SHA"
@@ -99,8 +151,10 @@ if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
 fi
 
 chmod 0755 "$TMP_BIN"
-mv "$TMP_BIN" "$CACHED_BIN"
+mv -f "$TMP_BIN" "$CACHED_BIN"
+TMP_BIN=""
 rm -f "$TMP_SHA"
-trap - EXIT
+TMP_SHA=""
+trap - EXIT INT TERM
 
 exec "$CACHED_BIN" "$@"

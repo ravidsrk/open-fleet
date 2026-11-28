@@ -2,7 +2,7 @@
 //! verification, mirroring `runtime/scripts/decisions.py`.
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -16,6 +16,7 @@ const RESERVED_HUMAN_NAMES: &[&str] = &[
     "agent",
     "ai",
     "anonymous",
+    "assistant",
     "auto",
     "automatic",
     "bot",
@@ -70,7 +71,8 @@ fn secret_shapes() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "github-token",
-                Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}").expect("regex"),
+                Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
+                    .expect("regex"),
             ),
             (
                 "slack-token",
@@ -78,7 +80,10 @@ fn secret_shapes() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "private-key-block",
-                Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").expect("regex"),
+                Regex::new(
+                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+                )
+                .expect("regex"),
             ),
             (
                 "bearer-literal",
@@ -86,12 +91,15 @@ fn secret_shapes() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "provider-secret-key",
-                Regex::new(r"\bsk-[A-Za-z0-9]{20,}").expect("regex"),
+                Regex::new(
+                    r"\b(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,})",
+                )
+                .expect("regex"),
             ),
             (
                 "assigned-secret",
                 Regex::new(
-                    r#"\b(password|passwd|secret|token|api[_-]?key|access[_-]?key)\b\s*[=:]\s*["']?[A-Za-z0-9/+._\-]{12,}"#,
+                    r#"\b(?:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b\s*[=:]\s*["']?[A-Za-z0-9/+._\-]{12,}|(?:[A-Z][A-Z0-9_]*)?(?:TOKEN|SECRET|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*=(?:"[^"\n]+"|'[^'\n]+'|[^\s'"]+))"#,
                 )
                 .expect("regex"),
             ),
@@ -319,7 +327,7 @@ fn verify_ed25519(sig_hex: &str, payload: &[u8], pub_bytes: &[u8; 32]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(pub_bytes) else {
         return false;
     };
-    vk.verify(payload, &sig).is_ok()
+    vk.verify_strict(payload, &sig).is_ok()
 }
 
 pub fn validate_record(record: &DecisionRecord, grant_pub: Option<&[u8; 32]>) -> Vec<String> {
@@ -538,14 +546,8 @@ pub fn standing(records: &[DecisionRecord], grant_pub: Option<&[u8; 32]>) -> Vec
         if is_standing_malformed(r) {
             continue;
         }
-        if r.class == "one-way" {
-            if grant_pub.is_some() {
-                if !grant_problems(r, grant_pub).is_empty() {
-                    continue;
-                }
-            } else if human_grant_of(r).1.is_some() {
-                continue;
-            }
+        if r.class == "one-way" && !grant_problems(r, grant_pub).is_empty() {
+            continue;
         }
         survivors.push((pos, r));
     }
@@ -608,4 +610,170 @@ pub fn active(records: &[DecisionRecord]) -> Vec<DecisionRecord> {
         .filter(|r| !r.answer.trim().eq_ignore_ascii_case("superseded"))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey, Verifier};
+
+    fn mk_record(id: &str, class: &str, answer: &str, why: &str) -> DecisionRecord {
+        let line = format!("2026-09-01T00:00:00Z · {id} · {class} · {answer} · {why} · t-1");
+        parse_line(&line).expect("valid line")
+    }
+
+    #[test]
+    fn verify_ed25519_uses_strict_verification_and_rejects_small_order_forgery() {
+        // Identity point (order 1) as public key and R = identity, S = 0:
+        // cofactored verification accepts [8][0]B == [8]I + [8][k]I, but verify_strict rejects it.
+        let mut small_order_pub = [0u8; 32];
+        small_order_pub[0] = 1; // compressed Edwards identity point (x=0, y=1)
+        let mut forged_sig = [0u8; 64];
+        forged_sig[0] = 1; // R = identity, S = 0
+        let sig_hex = hex::encode(forged_sig);
+        let payload = grant_payload(
+            "gate-1",
+            "allow",
+            "deploy",
+            "t-1",
+            "2026-09-01T00:00:00Z",
+            "one-way",
+            Some("human:lia"),
+        );
+
+        // Confirm the non-strict verifier would have accepted this forgery.
+        let vk = VerifyingKey::from_bytes(&small_order_pub).expect("identity point decodes");
+        let sig = Signature::from_bytes(&forged_sig);
+        assert!(vk.verify(&payload, &sig).is_ok());
+
+        // Strict verification rejects it.
+        assert!(!verify_ed25519(&sig_hex, &payload, &small_order_pub));
+        let rec = mk_record(
+            "gate-1",
+            "one-way",
+            "allow",
+            &format!("deploy [source=human:lia sig={sig_hex}]"),
+        );
+        assert!(!validate_record(&rec, Some(&small_order_pub)).is_empty());
+
+        // Genuine Ed25519 key + canonical signature still verifies.
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let genuine_pub = sk.verifying_key().to_bytes();
+        let genuine_sig = sk.sign(&payload);
+        let genuine_hex = hex::encode(genuine_sig.to_bytes());
+        assert!(verify_ed25519(&genuine_hex, &payload, &genuine_pub));
+        let good = mk_record(
+            "gate-1",
+            "one-way",
+            "allow",
+            &format!("deploy [source=human:lia sig={genuine_hex}]"),
+        );
+        assert!(validate_record(&good, Some(&genuine_pub)).is_empty());
+
+        // Non-canonical signature (S + L would overflow or high-bit set, or malleated S):
+        let mut non_canonical = genuine_sig.to_bytes();
+        // Flip top bit of S so scalar S is unreduced (>= L).
+        non_canonical[63] |= 0x80;
+        assert!(!verify_ed25519(
+            &hex::encode(non_canonical),
+            &payload,
+            &genuine_pub
+        ));
+    }
+
+    #[test]
+    fn standing_rejects_sourceless_and_synthetic_one_way_even_when_unpinned() {
+        let mech = mk_record("g-mech", "mechanical", "retry", "transient error");
+        let legit_ow = mk_record(
+            "g-legit",
+            "one-way",
+            "allow",
+            "deploy to prod [source=human:lia]",
+        );
+        let sourceless = mk_record("g-nosrc", "one-way", "allow", "deploy to prod");
+        let empty_src = mk_record(
+            "g-empty",
+            "one-way",
+            "allow",
+            "deploy to prod [source=human:]",
+        );
+        let non_human_actor = mk_record(
+            "g-nonhuman",
+            "one-way",
+            "allow",
+            "deploy to prod [source=agent:bot]",
+        );
+        let mut all = vec![
+            mech.clone(),
+            legit_ow.clone(),
+            sourceless,
+            empty_src,
+            non_human_actor,
+        ];
+        for synth in [
+            "agent",
+            "assistant",
+            "worker",
+            "model",
+            "auto",
+            "bot",
+            "system",
+            "unknown",
+        ] {
+            all.push(mk_record(
+                &format!("g-{synth}"),
+                "one-way",
+                "allow",
+                &format!("deploy [source=human:{synth}]"),
+            ));
+        }
+
+        let kept = standing(&all, None);
+        assert_eq!(kept, vec![mech, legit_ow]);
+    }
+
+    #[test]
+    fn secret_redaction_catches_provider_keys_pats_env_vars_and_full_pem_blocks() {
+        let anthropic = concat!("sk-a", "nt-api03-abcdefghij123456_xyz");
+        let openai_proj = concat!("sk-pr", "oj-abcdef_123456-xyz789");
+        let gh_pat = concat!("github_", "pat_11ABCDEF0123456789_abcdef");
+        let env_api = concat!("OPENAI_API_", "KEY=super_secret_val");
+        let env_tok = concat!("MY_SERVICE_", "TOKEN=tok12345");
+        let env_pwd = concat!("DB_PASS", "WORD=\"p@ssword123\"");
+        let pem = concat!(
+            "-----BEGIN EC PRI",
+            "VATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSECRETBODY\n-----END EC PRI",
+            "VATE KEY-----"
+        );
+
+        for (label, sample) in [
+            ("anthropic", anthropic),
+            ("openai_proj", openai_proj),
+            ("gh_pat", gh_pat),
+            ("env_api", env_api),
+            ("env_tok", env_tok),
+            ("env_pwd", env_pwd),
+            ("pem", pem),
+        ] {
+            let hits = secret_hits(sample);
+            assert!(!hits.is_empty(), "{label} should be detected as a secret");
+            let redacted = redact_secrets(sample);
+            assert!(
+                redacted.contains("[REDACTED:"),
+                "{label} should contain redaction marker: {redacted}"
+            );
+            assert!(
+                !redacted.contains("SECRETBODY")
+                    && !redacted.contains("abcdefghij")
+                    && !redacted.contains("super_secret_val")
+                    && !redacted.contains("tok12345")
+                    && !redacted.contains("p@ssword123")
+                    && !redacted.contains("11ABCDEF0123456789"),
+                "{label} leaked raw secret material in redacted output: {redacted}"
+            );
+        }
+
+        // Ordinary prose remains unflagged.
+        assert!(secret_hits("the token bucket refilled, so retry once").is_empty());
+    }
 }

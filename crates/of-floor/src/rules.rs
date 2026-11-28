@@ -32,7 +32,8 @@ pub fn suppressions() -> &'static [(&'static str, Regex)] {
         vec![
             (
                 "noqa",
-                Regex::new(concat!("#", r"\s*no", "qa")).expect("regex"),
+                Regex::new(concat!("(?i)#", r"\s*(?:(?:ruff|flake8):\s*)?no", "qa"))
+                    .expect("regex"),
             ),
             (
                 "type-ignore",
@@ -69,7 +70,7 @@ pub fn suppressions() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "rust-allow",
-                Regex::new(concat!(r"#\[al", r"low\(")).expect("regex"),
+                Regex::new(concat!(r"#!?\s*\[\s*al", r"low\s*\(")).expect("regex"),
             ),
             (
                 "golangci-nolint",
@@ -148,7 +149,7 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "rust-ignore",
-                Regex::new(concat!(r"#\[ig", "nore")).expect("regex"),
+                Regex::new(concat!(r"#!?\s*\[\s*ig", r"nore\b")).expect("regex"),
             ),
             (
                 "junit-ignore",
@@ -179,7 +180,11 @@ pub fn stubs() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "empty-catch",
-                Regex::new(concat!("cat", r"ch\s*(\([^)]*\))?\s*\{\s*\}")).expect("regex"),
+                Regex::new(concat!(
+                    "cat",
+                    r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*(?:\n|$)\s*)*\}"
+                ))
+                .expect("regex"),
             ),
             (
                 "swallowed-except",
@@ -202,11 +207,35 @@ pub fn stubs() -> &'static [(&'static str, Regex)] {
     })
 }
 
+pub fn multiline_empty_catch_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            "cat",
+            r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*\n\s*)*\}"
+        ))
+        .expect("regex")
+    })
+}
+
+pub fn except_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(r"^\s*exc", r"ept(?:\*|\b)[^#\n]*:\s*(?:#.*)?$")).expect("regex")
+    })
+}
+
+pub fn pass_only_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(concat!(r"^\s*pa", r"ss\b\s*(?:#.*)?$")).expect("regex"))
+}
+
 pub fn assertions_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
-            r"(\bass",
+            r"(\b(?:debug_)?ass",
+            r"ert(?:_eq|_ne|_matches)?\s*!|\bass",
             r"ert\b|\bexp",
             r"ect\s*\(|\bsho",
             r"uld\b|self\.ass",
@@ -363,7 +392,64 @@ pub fn guard_surface_hit(path: &str, text: &str) -> Option<String> {
             return Some((*surface_file).to_string());
         }
     }
+    if path == "ruff.toml"
+        && ruff_guarded_sections(Some(text))
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
+    {
+        return Some("ruff.toml".to_string());
+    }
     None
+}
+
+const RUFF_GUARDED_KEYS: &[&str] = &[
+    "extend",
+    "force-exclude",
+    "exclude",
+    "extend-exclude",
+    "include",
+    "extend-include",
+    "select",
+    "extend-select",
+    "ignore",
+    "extend-ignore",
+    "fixable",
+    "extend-fixable",
+    "unfixable",
+    "extend-unfixable",
+    "per-file-ignores",
+    "extend-per-file-ignores",
+    "respect-gitignore",
+    "ignore-init-module-imports",
+    "explicit-preview-rules",
+    "allowed-confusables",
+    "dummy-variable-rgx",
+    "task-tags",
+    "external",
+    "builtins",
+];
+
+pub fn ruff_guarded_sections(text: Option<&str>) -> Result<BTreeMap<String, toml::Value>, String> {
+    let Some(src) = text else {
+        return Ok(BTreeMap::new());
+    };
+    let data: toml::Value = toml::from_str(src).map_err(|e| format!("invalid TOML: {e}"))?;
+    let mut out = BTreeMap::new();
+    if let Some(table) = data.as_table() {
+        for &key in RUFF_GUARDED_KEYS {
+            if let Some(val) = table.get(key) {
+                out.insert(key.to_string(), val.clone());
+            }
+        }
+        if let Some(lint) = table.get("lint").and_then(|v| v.as_table()) {
+            for &key in RUFF_GUARDED_KEYS {
+                if let Some(val) = lint.get(key) {
+                    out.insert(format!("lint.{key}"), val.clone());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn pyproject_guarded_sections(

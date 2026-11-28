@@ -232,7 +232,7 @@ fn expand_glob_dfs(
             if dir.is_dir() {
                 expand_glob_dfs(&next, rest, trailing_slash, out)?;
             }
-        } else if fs::symlink_metadata(&next).is_ok() {
+        } else if fs::symlink_metadata(&next).is_ok() || (rest.is_empty() && dir.is_dir()) {
             expand_glob_dfs(&next, rest, trailing_slash, out)?;
         }
         return Ok(());
@@ -404,6 +404,14 @@ mod tests {
         let glob_escape = format!("{}/lin*/secret", wt.display());
         let err = check_bash_write_target(&glob_escape, Some(&wt), &wt).unwrap_err();
         assert!(err.contains("redirect"), "{err}");
+
+        let caret_escape = format!("{}/[^x]ink/secret", wt.display());
+        let err_caret = check_bash_write_target(&caret_escape, Some(&wt), &wt).unwrap_err();
+        assert!(err_caret.contains("redirect"), "{err_caret}");
+
+        let posix_escape = format!("{}/[[:lower:]]ink/secret", wt.display());
+        let err_posix = check_bash_write_target(&posix_escape, Some(&wt), &wt).unwrap_err();
+        assert!(err_posix.contains("redirect"), "{err_posix}");
 
         let many = wt.join("many");
         fs::create_dir_all(&many).expect("many");

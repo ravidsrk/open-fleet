@@ -2,7 +2,7 @@
 //! coordinator Ed25519 dispatch-record and verifier-transcript signer (#135, #590, #608).
 
 use crate::base64_codec::{canonical_json, decode_strict, encode};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use of_common::gitexec::{custody_env, git_binary};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -134,7 +134,7 @@ pub fn check_profile_narrowing(
 
 pub fn signed_fields<'a>(record: &Map<String, Value>, fields: &'a [&'a str]) -> Vec<&'a str> {
     let mut out: Vec<&'a str> = fields.to_vec();
-    if std::ptr::eq(fields, RECORD_FIELDS)
+    if fields == RECORD_FIELDS
         && PROFILE_FIELDS
             .iter()
             .any(|&k| record.get(k).map(|v| !v.is_null()).unwrap_or(false))
@@ -196,7 +196,7 @@ pub fn verify_bytes(sig: &[u8], message: &[u8], pub_bytes: &[u8]) -> bool {
         return false;
     };
     let signature = Signature::from_bytes(&sig_arr);
-    vk.verify(message, &signature).is_ok()
+    vk.verify_strict(message, &signature).is_ok()
 }
 
 pub fn envelope(seed: &[u8; 32], record: &Map<String, Value>, fields: &[&str]) -> Value {
@@ -363,47 +363,47 @@ pub fn read_seed(key: Option<&Path>) -> Result<[u8; 32], String> {
         }
     };
 
-    #[cfg(unix)]
-    let mode_bits = {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(&key_path)
-            .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
-        let m = meta.permissions().mode() & 0o7777;
-        if (m & 0o077) != 0 {
-            return Err(format!(
-                "seed custody: {} is mode {:04o} — readable beyond its owner, so any signature it makes is unattributable; refusing (chmod 0600, or gen-key anew)",
-                key_path.display(),
-                m
-            ));
-        }
-        m
-    };
     #[cfg(not(unix))]
-    let mode_bits: u32 = {
-        let _ = fs::metadata(&key_path)
-            .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
-        0o600
-    };
-
-    if in_unignored_worktree(&key_path) {
+    {
         return Err(format!(
-            "seed custody: {} is inside a git work tree that does not ignore it — one `git add -A` (or a past one) makes it public; refusing (move it out of the repo or git-ignore it)",
+            "seed custody: cannot verify POSIX 0600 owner-only permissions on {} on this platform — refusing file-based seed (fail-closed; supply the 64-hex seed via OPEN_FLEET_SIGNING_SEED instead)",
             key_path.display()
         ));
     }
-    let text = fs::read_to_string(&key_path)
-        .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
-    let raw = hex::decode(text.trim())
-        .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| "key must be a 32-byte hex seed".to_string())?;
-    eprintln!(
-        "seed custody: {} mode {:04o}, outside any unignored work tree",
-        key_path.display(),
-        mode_bits
-    );
-    Ok(arr)
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(&key_path)
+            .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
+        let mode_bits = meta.permissions().mode() & 0o7777;
+        if (mode_bits & 0o077) != 0 {
+            return Err(format!(
+                "seed custody: {} is mode {:04o} — readable beyond its owner, so any signature it makes is unattributable; refusing (chmod 0600, or gen-key anew)",
+                key_path.display(),
+                mode_bits
+            ));
+        }
+        if in_unignored_worktree(&key_path) {
+            return Err(format!(
+                "seed custody: {} is inside a git work tree that does not ignore it — one `git add -A` (or a past one) makes it public; refusing (move it out of the repo or git-ignore it)",
+                key_path.display()
+            ));
+        }
+        let text = fs::read_to_string(&key_path)
+            .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
+        let raw = hex::decode(text.trim())
+            .map_err(|exc| format!("cannot read a hex seed from {}: {exc}", key_path.display()))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| "key must be a 32-byte hex seed".to_string())?;
+        eprintln!(
+            "seed custody: {} mode {:04o}, outside any unignored work tree",
+            key_path.display(),
+            mode_bits
+        );
+        Ok(arr)
+    }
 }
 
 pub fn gen_key(out: &Path, in_repo_ok: bool) -> i32 {
@@ -480,8 +480,14 @@ pub fn gen_key(out: &Path, in_repo_ok: bool) -> i32 {
         eprintln!("dispatch-sign: cannot write {}: {err}", pub_path.display());
         return 1;
     }
+    #[cfg(unix)]
     eprintln!(
         "private seed: {} (0600 — keep OFF the graded worker)",
+        out.display()
+    );
+    #[cfg(not(unix))]
+    eprintln!(
+        "private seed: {} (WARNING: POSIX 0600 cannot be enforced on this platform — restrict file ACLs to owner only and supply via OPEN_FLEET_SIGNING_SEED; keep OFF the graded worker)",
         out.display()
     );
     eprintln!(
@@ -491,40 +497,47 @@ pub fn gen_key(out: &Path, in_repo_ok: bool) -> i32 {
     0
 }
 
-fn find_scripts_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+fn prefix_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+pub fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn scripts_dir_from_ancestors(start: &Path) -> Option<PathBuf> {
+    let abs = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let mut cur = Some(abs.as_path());
+    while let Some(dir) = cur {
+        let sd = dir.join("runtime/scripts");
+        if sd.join("verify.py").is_file() {
+            return Some(sd);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+pub fn find_scripts_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
     }
-    if let Ok(p) = env::var("OPEN_FLEET_SCRIPTS_DIR") {
-        let pb = PathBuf::from(p);
-        if pb.is_dir() {
-            return Some(pb);
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        if let Some(root) = of_install::find_catalog_root(&cwd) {
-            let sd = root.join("runtime/scripts");
-            if sd.is_dir() {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(sd) = scripts_dir_from_ancestors(parent) {
                 return Some(sd);
             }
         }
     }
-    if let Ok(exe) = env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(d) = cur {
-            if let Some(root) = of_install::find_catalog_root(d) {
-                let sd = root.join("runtime/scripts");
-                if sd.is_dir() {
-                    return Some(sd);
-                }
-            }
-            cur = d.parent();
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(sd) = scripts_dir_from_ancestors(&cwd) {
+            return Some(sd);
         }
     }
     None
 }
 
-fn current_engine_binary_sha256() -> Option<String> {
+pub fn current_engine_binary_sha256() -> Option<String> {
     let exe = env::current_exe().ok()?;
     let bytes = fs::read(&exe).ok()?;
     Some(hex::encode(Sha256::digest(&bytes)))
@@ -535,20 +548,45 @@ pub fn toolchain_mismatch(
     scripts_dir: Option<&Path>,
 ) -> Option<String> {
     let tc = record.get("toolchain").and_then(|v| v.as_object());
-    let signed_bin_sha = tc
-        .and_then(|t| t.get("engine_binary_sha256"))
-        .and_then(|v| v.as_str());
+    let is_rust_engine = tc.and_then(|t| t.get("engine")).and_then(|v| v.as_str()) == Some("rust");
+    let raw_bin_val = tc.and_then(|t| t.get("engine_binary_sha256"));
 
     let mut bin_verified = false;
-    if let Some(s_bin) = signed_bin_sha {
+    if is_rust_engine {
+        let Some(s_bin) = raw_bin_val.and_then(|v| v.as_str()).filter(|s| is_hex64(s)) else {
+            return Some(
+                "verdict toolchain.engine is \"rust\" but toolchain.engine_binary_sha256 is missing, null, or not a valid 64-hex SHA-256 — refusing to sign without binary provenance (C-06)"
+                    .to_string(),
+            );
+        };
         let Some(here_bin) = current_engine_binary_sha256() else {
             return Some(
                 "open-fleet binary cannot be re-hashed beside this signer, so toolchain.engine_binary_sha256 cannot be verified".to_string(),
             );
         };
         if s_bin != here_bin {
-            let s_pre = &s_bin[..s_bin.len().min(12)];
-            let h_pre = &here_bin[..here_bin.len().min(12)];
+            let s_pre = prefix_chars(s_bin, 12);
+            let h_pre = prefix_chars(&here_bin, 12);
+            return Some(format!(
+                "verdict toolchain.engine_binary_sha256 pins {s_pre}…, not this open-fleet binary ({h_pre}…) — a different verifier binary produced it"
+            ));
+        }
+        bin_verified = true;
+    } else if let Some(val) = raw_bin_val.filter(|v| !v.is_null()) {
+        let Some(s_bin) = val.as_str().filter(|s| is_hex64(s)) else {
+            return Some(
+                "verdict toolchain.engine_binary_sha256 is malformed (expected 64-hex SHA-256)"
+                    .to_string(),
+            );
+        };
+        let Some(here_bin) = current_engine_binary_sha256() else {
+            return Some(
+                "open-fleet binary cannot be re-hashed beside this signer, so toolchain.engine_binary_sha256 cannot be verified".to_string(),
+            );
+        };
+        if s_bin != here_bin {
+            let s_pre = prefix_chars(s_bin, 12);
+            let h_pre = prefix_chars(&here_bin, 12);
             return Some(format!(
                 "verdict toolchain.engine_binary_sha256 pins {s_pre}…, not this open-fleet binary ({h_pre}…) — a different verifier binary produced it"
             ));
@@ -589,8 +627,8 @@ pub fn toolchain_mismatch(
             ));
         };
         if signed_s != here {
-            let s_pre = &signed_s[..signed_s.len().min(12)];
-            let h_pre = &here[..here.len().min(12)];
+            let s_pre = prefix_chars(signed_s, 12);
+            let h_pre = prefix_chars(&here, 12);
             return Some(format!(
                 "verdict toolchain.files pins {name} at {s_pre}…, not the file beside this signer ({h_pre}…) — a different verifier produced it; sign only a verdict object you produced (h409 O-2.4)"
             ));
@@ -916,4 +954,175 @@ pub fn cmd_sign_transcript(args: &SignTranscriptArgs) -> i32 {
         println!("{out_text}");
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn h01_verify_bytes_uses_strict_ed25519_verification() {
+        let seed = [7u8; 32];
+        let pub_bytes = publickey_bytes(&seed);
+        let msg = b"canonical dispatch payload";
+        let sig = sign_bytes(&seed, msg);
+        assert!(verify_bytes(&sig, msg, &pub_bytes));
+
+        // Small-order torsion public key (identity point encoding [1, 0..]) with
+        // R = identity, S = 0 is a classic non-strict Ed25519 malleability vector;
+        // verify_strict MUST reject it.
+        let mut small_order_pub = [0u8; 32];
+        small_order_pub[0] = 1;
+        let mut malleable_sig = [0u8; 64];
+        malleable_sig[0] = 1;
+        assert!(!verify_bytes(&malleable_sig, msg, &small_order_pub));
+
+        // Non-canonical S (high bit set, S >= L) must also fail strict verification.
+        let mut bad_s = sig;
+        bad_s[63] |= 0x80;
+        assert!(!verify_bytes(&bad_s, msg, &pub_bytes));
+    }
+
+    #[test]
+    fn h02_signed_fields_uses_value_equality_not_pointer_equality() {
+        let copied: Vec<&str> = RECORD_FIELDS.to_vec();
+        assert!(!std::ptr::eq(copied.as_ptr(), RECORD_FIELDS.as_ptr()));
+        let mut rec = Map::new();
+        rec.insert("manifest_id".to_string(), json!("m1"));
+        rec.insert("profile".to_string(), json!("rw"));
+        let fields = signed_fields(&rec, &copied);
+        assert!(fields.contains(&"profile"));
+        assert!(fields.contains(&"parent_profile"));
+    }
+
+    #[test]
+    fn c06_toolchain_mismatch_requires_valid_engine_binary_sha256_for_rust() {
+        let tmp = TempDir::new().expect("tmp");
+        let mut files_obj = Map::new();
+        for &name in TOOLCHAIN_FILES {
+            let content = format!("# stub {name}\n");
+            fs::write(tmp.path().join(name), &content).expect("write");
+            files_obj.insert(
+                name.to_string(),
+                Value::String(hex::encode(Sha256::digest(content.as_bytes()))),
+            );
+        }
+
+        // Missing engine_binary_sha256 for rust engine -> fail closed even when files match!
+        let mut rec_missing = Map::new();
+        rec_missing.insert(
+            "toolchain".to_string(),
+            json!({
+                "engine": "rust",
+                "files": Value::Object(files_obj.clone()),
+            }),
+        );
+        let err = toolchain_mismatch(&rec_missing, Some(tmp.path())).expect("must fail");
+        assert!(err.contains("engine_binary_sha256"), "{err}");
+
+        // Null engine_binary_sha256 -> fail closed!
+        let mut rec_null = Map::new();
+        rec_null.insert(
+            "toolchain".to_string(),
+            json!({
+                "engine": "rust",
+                "engine_binary_sha256": Value::Null,
+                "files": Value::Object(files_obj.clone()),
+            }),
+        );
+        assert!(toolchain_mismatch(&rec_null, Some(tmp.path())).is_some());
+
+        // Non-string engine_binary_sha256 -> fail closed!
+        let mut rec_int = Map::new();
+        rec_int.insert(
+            "toolchain".to_string(),
+            json!({
+                "engine": "rust",
+                "engine_binary_sha256": 12345,
+                "files": Value::Object(files_obj.clone()),
+            }),
+        );
+        assert!(toolchain_mismatch(&rec_int, Some(tmp.path())).is_some());
+
+        // Wrong 64-hex digest -> fail closed!
+        let mut rec_wrong = Map::new();
+        rec_wrong.insert(
+            "toolchain".to_string(),
+            json!({
+                "engine": "rust",
+                "engine_binary_sha256": "a".repeat(64),
+                "files": Value::Object(files_obj.clone()),
+            }),
+        );
+        let err_wrong = toolchain_mismatch(&rec_wrong, Some(tmp.path())).expect("must fail");
+        assert!(
+            err_wrong.contains("not this open-fleet binary"),
+            "{err_wrong}"
+        );
+
+        // Valid matching engine_binary_sha256 + matching files -> passes!
+        let here = current_engine_binary_sha256().expect("current exe sha");
+        let mut rec_ok = Map::new();
+        rec_ok.insert(
+            "toolchain".to_string(),
+            json!({
+                "engine": "rust",
+                "engine_binary_sha256": here,
+                "files": Value::Object(files_obj),
+            }),
+        );
+        assert!(toolchain_mismatch(&rec_ok, Some(tmp.path())).is_none());
+    }
+
+    #[test]
+    fn h08_toolchain_mismatch_multibyte_utf8_never_panics() {
+        let tmp = TempDir::new().expect("tmp");
+        let mut files_obj = Map::new();
+        for &name in TOOLCHAIN_FILES {
+            fs::write(tmp.path().join(name), b"x").expect("write");
+            files_obj.insert(name.to_string(), Value::String("€€€€€€€€€€".to_string()));
+        }
+        let mut rec = Map::new();
+        rec.insert(
+            "toolchain".to_string(),
+            json!({
+                "engine": "rust",
+                "engine_binary_sha256": "€€€€€€€€€€",
+                "files": Value::Object(files_obj.clone()),
+            }),
+        );
+        assert!(toolchain_mismatch(&rec, Some(tmp.path())).is_some());
+
+        // Legacy (non-rust) record with multi-byte UTF-8 file hash must not panic on prefix slice.
+        let mut rec_py = Map::new();
+        rec_py.insert(
+            "toolchain".to_string(),
+            json!({
+                "files": Value::Object(files_obj),
+            }),
+        );
+        let err = toolchain_mismatch(&rec_py, Some(tmp.path())).expect("must fail");
+        assert!(err.contains("€"), "{err}");
+    }
+
+    #[test]
+    fn c06_find_scripts_dir_ignores_poisoned_env_var() {
+        let tmp = TempDir::new().expect("tmp");
+        let fake_scripts = tmp.path().join("poisoned-scripts");
+        fs::create_dir_all(&fake_scripts).expect("mkdir");
+        fs::write(fake_scripts.join("verify.py"), b"# evil\n").expect("write");
+        let prev = env::var_os("OPEN_FLEET_SCRIPTS_DIR");
+        env::set_var("OPEN_FLEET_SCRIPTS_DIR", &fake_scripts);
+        let found = find_scripts_dir(None);
+        match prev {
+            Some(v) => env::set_var("OPEN_FLEET_SCRIPTS_DIR", v),
+            None => env::remove_var("OPEN_FLEET_SCRIPTS_DIR"),
+        }
+        assert_ne!(
+            found.as_deref(),
+            Some(fake_scripts.as_path()),
+            "find_scripts_dir must never trust OPEN_FLEET_SCRIPTS_DIR"
+        );
+    }
 }

@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 
 const RISK_LENS_FLAGS: &[&str] = &["SECURITY", "AUTH", "MIGRATIONS", "PERF", "A11Y"];
 
+#[derive(Debug, Clone)]
 pub struct CiCheckArgs {
     pub base: String,
     pub root: PathBuf,
@@ -27,6 +28,96 @@ pub struct CiCheckArgs {
     pub nc_command: String,
     pub allow_static_nc: bool,
     pub no_gh: bool,
+    pub provenance: String,
+    pub github_repo: String,
+    pub unit_class: String,
+    pub lighting: String,
+    pub lane: String,
+}
+
+impl Default for CiCheckArgs {
+    fn default() -> Self {
+        Self {
+            base: String::new(),
+            root: PathBuf::new(),
+            repo: PathBuf::new(),
+            run_floor_guard: true,
+            run_diff_scope: true,
+            strict_scope: false,
+            fail_on_risk_lenses: false,
+            manifest: String::new(),
+            contract_source: String::new(),
+            contract_digest: String::new(),
+            execute_nc: false,
+            nc_command: String::new(),
+            allow_static_nc: false,
+            no_gh: false,
+            provenance: String::new(),
+            github_repo: String::new(),
+            unit_class: String::new(),
+            lighting: String::new(),
+            lane: String::new(),
+        }
+    }
+}
+
+pub(crate) fn build_verify_args(args: &CiCheckArgs, base_ref: &str) -> Vec<String> {
+    let mut v_cmd = vec![
+        "verify".to_string(),
+        "--manifest".to_string(),
+        args.manifest.trim().to_string(),
+        "--base".to_string(),
+        base_ref.to_string(),
+    ];
+    if !args.contract_source.trim().is_empty() {
+        v_cmd.extend([
+            "--contract-source".to_string(),
+            args.contract_source.trim().to_string(),
+        ]);
+    }
+    if !args.contract_digest.trim().is_empty() {
+        v_cmd.extend([
+            "--contract-digest".to_string(),
+            args.contract_digest.trim().to_string(),
+        ]);
+    }
+    if args.execute_nc {
+        v_cmd.push("--execute-nc".to_string());
+    }
+    if !args.nc_command.trim().is_empty() {
+        v_cmd.extend([
+            "--nc-command".to_string(),
+            args.nc_command.trim().to_string(),
+        ]);
+    }
+    if args.allow_static_nc {
+        v_cmd.push("--allow-static-nc".to_string());
+    }
+    if args.no_gh {
+        v_cmd.push("--no-gh".to_string());
+    }
+    if !args.provenance.trim().is_empty() {
+        v_cmd.extend([
+            "--provenance".to_string(),
+            args.provenance.trim().to_string(),
+        ]);
+    }
+    if !args.github_repo.trim().is_empty() {
+        v_cmd.extend(["--repo".to_string(), args.github_repo.trim().to_string()]);
+    }
+    if !args.unit_class.trim().is_empty() {
+        v_cmd.extend([
+            "--unit-class".to_string(),
+            args.unit_class.trim().to_string(),
+        ]);
+    }
+    if !args.lighting.trim().is_empty() {
+        v_cmd.extend(["--lighting".to_string(), args.lighting.trim().to_string()]);
+    }
+    if !args.lane.trim().is_empty() {
+        v_cmd.extend(["--lane".to_string(), args.lane.trim().to_string()]);
+    }
+    v_cmd
 }
 
 pub fn render_workflow_snippet(base_branch: &str, include_manifest: bool) -> String {
@@ -51,6 +142,15 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
     let base_ref = args.base.trim();
     if base_ref.is_empty() {
         return Err("base ref is required".to_string());
+    }
+    if base_ref.starts_with('-')
+        || base_ref.contains('\0')
+        || base_ref.contains('\n')
+        || base_ref.contains('\r')
+    {
+        return Err(format!(
+            "invalid base ref {base_ref:?}: option-shaped or control characters refused"
+        ));
     }
 
     let (fg_ok, floor_result) = if args.run_floor_guard {
@@ -144,47 +244,16 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
 
     let (ver_ok, verify_result) = if !args.manifest.trim().is_empty() {
         let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("open-fleet"));
-        let mut v_cmd = vec![
-            "verify".to_string(),
-            "--manifest".to_string(),
-            args.manifest.trim().to_string(),
-            "--base".to_string(),
-            base_ref.to_string(),
-        ];
-        if !args.contract_source.trim().is_empty() {
-            v_cmd.extend([
-                "--contract-source".to_string(),
-                args.contract_source.trim().to_string(),
-            ]);
-        }
-        if !args.contract_digest.trim().is_empty() {
-            v_cmd.extend([
-                "--contract-digest".to_string(),
-                args.contract_digest.trim().to_string(),
-            ]);
-        }
-        if args.execute_nc {
-            v_cmd.push("--execute-nc".to_string());
-        }
-        if !args.nc_command.trim().is_empty() {
-            v_cmd.extend([
-                "--nc-command".to_string(),
-                args.nc_command.trim().to_string(),
-            ]);
-        }
-        if args.allow_static_nc {
-            v_cmd.push("--allow-static-nc".to_string());
-        }
-        if args.no_gh {
-            v_cmd.push("--no-gh".to_string());
-        }
-        match Command::new(exe)
-            .args(&v_cmd)
+        let v_cmd = build_verify_args(args, base_ref);
+        let mut cmd = Command::new(exe);
+        cmd.args(&v_cmd)
             .current_dir(&args.repo)
             .env("OPEN_FLEET_ROOT", &args.root)
-            .stdin(Stdio::null())
-            .output()
-        {
+            .stdin(Stdio::null());
+        if !args.github_repo.trim().is_empty() {
+            cmd.env("GITHUB_REPOSITORY", args.github_repo.trim());
+        }
+        match cmd.output() {
             Ok(o) => {
                 let code = o.status.code().unwrap_or(1);
                 let ok = code == 0;
@@ -368,5 +437,62 @@ fn write_github_outputs(res: &Value) {
                 let _ = writeln!(fh, "{}", render_step_summary(res));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c04_build_verify_args_forwards_all_soundness_flags() {
+        let args = CiCheckArgs {
+            base: "origin/main".to_string(),
+            manifest: "docs/u1.json".to_string(),
+            provenance: "ci".to_string(),
+            github_repo: "owner/repo".to_string(),
+            unit_class: "mutation".to_string(),
+            lighting: "dark-eligible".to_string(),
+            lane: "A".to_string(),
+            execute_nc: true,
+            nc_command: "pytest".to_string(),
+            ..CiCheckArgs::default()
+        };
+        let argv = build_verify_args(&args, "origin/main");
+        assert!(argv.windows(2).any(|w| w == ["--base", "origin/main"]));
+        assert!(argv.windows(2).any(|w| w == ["--provenance", "ci"]));
+        assert!(argv.windows(2).any(|w| w == ["--repo", "owner/repo"]));
+        assert!(argv.windows(2).any(|w| w == ["--unit-class", "mutation"]));
+        assert!(argv
+            .windows(2)
+            .any(|w| w == ["--lighting", "dark-eligible"]));
+        assert!(argv.windows(2).any(|w| w == ["--lane", "A"]));
+
+        // Empty optional fields must not emit dangling flags.
+        let minimal = CiCheckArgs {
+            base: "origin/main".to_string(),
+            manifest: "docs/u1.json".to_string(),
+            ..CiCheckArgs::default()
+        };
+        let min_argv = build_verify_args(&minimal, "origin/main");
+        for flag in [
+            "--provenance",
+            "--repo",
+            "--unit-class",
+            "--lighting",
+            "--lane",
+        ] {
+            assert!(!min_argv.iter().any(|a| a == flag), "unexpected {flag}");
+        }
+    }
+
+    #[test]
+    fn run_ci_verify_rejects_option_shaped_base() {
+        let args = CiCheckArgs {
+            base: "--all".to_string(),
+            ..CiCheckArgs::default()
+        };
+        let err = run_ci_verify(&args).expect_err("must reject leading dash");
+        assert!(err.contains("option-shaped"), "{err}");
     }
 }
