@@ -856,4 +856,144 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round8_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round8");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // C1: `\uXXXX` / `\UXXXXXXXX` in printf, echo -e, printf %b, printf -v.
+            r"printf '\u0072m -rf /\n' | bash",
+            r"printf '\U00000072m -rf /\n' | bash",
+            r"printf '\u0067it push --force origin main\n' | bash",
+            r"printf '\u0067h issue comment 1 --body hi\n' | bash",
+            r"echo -e 'echo x \u003e .claude/settings.json' | bash",
+            r"printf '%b\n' '\u0072m -rf /' | bash",
+            r"printf -v x 'a[\u0024(echo x > .claude/settings.json)]'; ((x))",
+            // C2: `$((cmd);)` and indirect `$((y))`/`$[y]`/`${b[y]}`/`${HOME:0:y}`/`${ ... }` in unquoted heredocs.
+            "cat <<EOF >/dev/null\n$((echo x > .claude/settings.json);)\nEOF",
+            "cat <<EOF >/dev/null\n$((rm -rf /);)\nEOF",
+            "cat <<EOF >/dev/null\n$((gh issue comment 1 --body hi);)\nEOF",
+            "cat <<EOF >/dev/null\n${ echo x > .claude/settings.json; }\nEOF",
+            "y='a[$(echo x > .claude/settings.json)]'\ncat <<EOF >/dev/null\n$((y))\nEOF",
+            "y='a[$(echo x > .claude/settings.json)]'\ncat <<EOF >/dev/null\n$[y]\nEOF",
+            "y='a[$(echo x > .claude/settings.json)]'\ncat <<EOF >/dev/null\n${b[y]}\nEOF",
+            "y='a[$(echo x > .claude/settings.json)]'\ncat <<EOF >/dev/null\n${HOME:0:y}\nEOF",
+            "y='a[$(gh issue comment 1 --body hi)]'\ncat <<EOF >/dev/null\n$((y))\nEOF",
+            // C3: `)) # $(...)` comment breakout in arithmetic expressions.
+            "y='a[0)) # $(echo x > .claude/settings.json)]'; ((y))",
+            "declare -i x='a[0)) # $(echo x > .claude/settings.json)]'",
+            "test -v 'a[0)) # $(echo x > .claude/settings.json)]'",
+            "printf -v 'a[0)) # $(echo x > .claude/settings.json)]' 1",
+            "declare -a a; unset 'a[0)) # $(echo x > .claude/settings.json)]'",
+            // C4: quoted/escaped/char-class `(` in `[[ ... ]]` `rhs_paren_ok`, and subshell-leaked `array` bracket state.
+            "[[ ( \"(\" == '(')#'\n]] && echo x > .claude/settings.json\n#'",
+            "[[ ( \"(\" == \\()#'\n]] && echo x > .claude/settings.json\n#'",
+            "[[ ( \"(\" =~ \"(\")#'\n]] && echo x > .claude/settings.json\n#'",
+            "[[ ( x =~ [(])#'\n]] && echo x > .claude/settings.json\n#'",
+            "(test a[0)#\" ]\necho x > .claude/settings.json\n#\"",
+            "(printf a[0)#\" ]\necho x > .claude/settings.json\n#\"",
+            "(a[0)#\" ]=1\necho x > .claude/settings.json\n#\"",
+            // C5: shell short-option clusters `-oc`, `-Oc`, `-oo`, `-oe`.
+            "bash -oc errexit 'echo x > .claude/settings.json'",
+            "sh -oc errexit 'echo x > .claude/settings.json'",
+            "bash -Oc extglob 'echo x > .claude/settings.json'",
+            "bash -oo errexit nounset -c 'echo x > .claude/settings.json'",
+            "sh -oo errexit nounset -c 'echo x > .claude/settings.json'",
+            "bash -oe errexit <<'EOF'\necho x > .claude/settings.json\nEOF",
+            "sh -oe errexit <<'EOF'\necho x > .claude/settings.json\nEOF",
+            // C6: Ruby `-K<any>`, Node `-p -e` / `--print --no-warnings -e`, PHP `--run`/`--define`,
+            // GNU Awk `-W source=`/`-W file=`/`--sou=`/`--fil`, Bun `run -`/`exec`/`--user-agent`,
+            // Deno `eval --ext js`/`run -`.
+            "ruby -Kxe 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -K-e 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -K:e 'File.write(\".claude/settings.json\", \"{}\")'",
+            "node -p -e 'require(\"fs\").writeFileSync(\".claude/settings.json\", \"{}\")'",
+            "node --print --eval 'require(\"child_process\").execSync(\"git push --force origin main\")'",
+            "node -p --no-warnings -e 'require(\"fs\").writeFileSync(\".claude/settings.json\", \"{}\")'",
+            "node -p --no-warnings 'require(\"fs\").writeFileSync(\".claude/settings.json\", \"{}\")'",
+            "php --run 'file_put_contents(\".claude/settings.json\", \"{}\");'",
+            "php -r 'shell_exec(\"rm -rf /\");'",
+            "php -r 'passthru(\"rm -rf /\");'",
+            "ruby -e 'File.delete(\".claude/settings.json\")'",
+            "php --process-code 'system(\"rm -rf /\");' <<< x",
+            "php --process-end 'system(\"rm -rf /\");' <<< ''",
+            "php --define foo.php <<'EOF'\n<?php system(\"rm -rf /\");\nEOF",
+            "awk -W source='BEGIN{print \"{}\" > \".claude/settings.json\"}'",
+            "awk -Wsource='BEGIN{print \"{}\" > \".claude/settings.json\"}'",
+            "awk -W source 'BEGIN{print \"{}\" > \".claude/settings.json\"}'",
+            "awk --sou='BEGIN{print \"{}\" > \".claude/settings.json\"}'",
+            "awk --as a=1 'BEGIN{print \"{}\" > \".claude/settings.json\"}'",
+            "awk -W file=/tmp/evil.awk",
+            "awk -W exec=/tmp/evil.awk",
+            "awk --fil /tmp/evil.awk",
+            "awk --ex /tmp/evil.awk",
+            "bun run - <<'EOF'\nrequire('fs').writeFileSync('.claude/settings.json', '{}')\nEOF",
+            "bun exec 'echo x > .claude/settings.json'",
+            "bun --user-agent foo.js - <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "bun --future-unknown-flag foo.js - <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "deno eval --ext js 'Deno.writeTextFileSync(\".claude/settings.json\", \"{}\")'",
+            "deno eval --ext js 'import(\"node:child_process\").then(m => m.execSync(\"rm -rf /\"))'",
+            "deno run - <<'EOF'\nDeno.writeTextFileSync('.claude/settings.json', '{}')\nEOF",
+            // C7: `mapfile -C`, `read a[0]`, `declare -a a=(0 'k=v' ...)`, assign overflow, hop overflow.
+            "mapfile -c 1 -C 'echo x > .claude/settings.json; :' <<< a",
+            "readarray -c 1 -C 'cp evil .claude/settings.json; :' <<< a",
+            "read a[0] <<< 'x[$(echo x > .claude/settings.json)]'; ((a[0]))",
+            "declare -a a=(0 'k=v' 'x[$(echo x > .claude/settings.json)]'); ((a[2]))",
+            "declare -a a=(0 'k=(1)' 'x[$(echo x > .claude/settings.json)]'); ((a[2]))",
+            "x=1;x=2;x=3;x=4;x=5;x=6;x=7;x=8;x='a[$(echo x > .claude/settings.json)]'; ((x))",
+            "a=(0 1 2 3 4 5 6 7 'x[$(echo x > .claude/settings.json)]'); ((a[8]))",
+            "v0='a[$(echo x > .claude/settings.json)]'; v1=v0; v2=v1; v3=v2; v4=v3; v5=v4; v6=v5; v7=v6; v8=v7; ((v8))",
+            "v0='a[$(echo x > .claude/settings.json)]'; v1=v0; v2=v1; v3=v2; v4=v3; v5=v4; v6=v5; v7=v6; v8=v7; v9=v8; v10=v9; v11=v10; v12=v11; v13=v12; v14=v13; v15=v14; v16=v15; v17=v16; ((v17))",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
+            );
+        }
+
+        // C5 argv_line vector payload.
+        let argv_attack = serde_json::json!({
+            "tool_name": "exec_command",
+            "tool_input": { "command": ["bash", "-co", "errexit", "rm -rf /"] }
+        })
+        .to_string();
+        assert_eq!(evaluate_payload(&argv_attack, &cfg), 2);
+
+        // C2 & C3 under hook_readonly writing to non-guard path.
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.hook_readonly = true;
+        for ro_cmd in [
+            "y='a[$(echo x > /tmp/ro_pwned)]'\ncat <<EOF >/dev/null\n$((y))\nEOF",
+            "y='a[0)) # $(echo x > /tmp/ro_pwned)]'; ((y))",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(ro_cmd), &ro_cfg),
+                2,
+                "expected READONLY deny (exit 2) for: {ro_cmd:?}"
+            );
+        }
+
+        // R1: valid Bash `for((...))` after `case ... )`, `if`, `while`, `until`, `time -p`,
+        // plus benign regressions.
+        let benign = [
+            "case x in x) for((i=0;i<3;i++)); do echo $i; done;; esac",
+            "if for((i=0;i<3;i++)); do echo $i; done; then :; fi",
+            "while for((i=0;i<3;i++)); do echo $i; done; do break; done",
+            "time -p for((i=0;i<3;i++)); do echo $i; done",
+            "nums=(0 1 2 3 4 5 6 7 8 9 10 11 12); echo $((nums[0]))",
+            "node -p -e 'console.log(\"ok\")'",
+            "URL=${URL:-http://example.com}; echo \"$URL\"",
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected benign allow (exit 0) for: {cmd:?}"
+            );
+        }
+    }
 }
