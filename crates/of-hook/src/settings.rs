@@ -1132,7 +1132,10 @@ fn build_probe_argv(
                 })?;
                 let exe_real = fs::canonicalize(&exe_path).unwrap_or_else(|_| exe_path.clone());
                 let inside = path_in_fence(&exe_real, &fence)
-                    || hops.iter().any(|(n, _)| path_in_fence(n, &fence));
+                    || hops.iter().any(|(n, _)| {
+                        path_in_fence(n, &fence)
+                            || path_in_fence(&realpath_or_self(&n.to_string_lossy()), &fence)
+                    });
                 if inside {
                     return Err(format!(
                         "the shell '{}' on PATH lies inside the worktree boundary '{}'",
@@ -1147,7 +1150,7 @@ fn build_probe_argv(
                         bad.display()
                     ));
                 }
-                exe_path.to_string_lossy().into_owned()
+                exe_real.to_string_lossy().into_owned()
             };
             // Verify hook_path itself stays strictly outside the worktree fence and passes
             // executable custody across every pre-canonicalization symlink hop.
