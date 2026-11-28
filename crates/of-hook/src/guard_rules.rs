@@ -167,7 +167,8 @@ const WHOLE_TREE: &[&str] = &[".", "./", "./*", "*", ":/", ":/*", ":(top)", ":(t
 
 const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh",
-    "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh",
+    "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh", "awk",
+    "gawk", "mawk", "nawk",
 ];
 
 const DIR_LONGS: &[&str] = &["--directory", "--cd", "--chdir"];
@@ -246,7 +247,7 @@ fn regexes() -> &'static GuardRegexes {
                 r#"write|unlink|remove|delete|rmtree|rmdir|rename|replace|chmod|chown|truncate"#,
                 r#"|symlink|link|copy|move|system|popen|spawn|exec|shell_exec|passthru|proc_open"#,
                 r#"|pcntl_exec|file_put_contents|fputs|subprocess|FileUtils|Command"#,
-                r#"|rmSync|\brm\s*\(|>|open[^)]*["'`][rbt]*[wax+]|\bqx\s*[^\w\s]|%x[^\w\s]"#,
+                r#"|rmSync|\brm\s*\(|>|open[^)]*["'`][rbt]*[wax+]|\bqx(?:\s+\S|[^\w\s])|%x[^\w\s]"#,
             ))
             .expect("valid code_writes regex"),
             code_literal: Regex::new(r#"(?s)"((?:[^"\\]|\\.)*)"|'([^']*)'|`((?:[^`\\]|\\.)*)`"#)
@@ -529,12 +530,7 @@ fn git_config_key_reason(
 }
 
 fn is_func_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+    shlex_util::is_bash_func_name(s)
 }
 
 fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
@@ -553,26 +549,31 @@ fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
     }
     let first = slice[0].as_str();
     if first == "function" && slice.len() > 1 {
-        let name = slice[1]
-            .trim_end_matches('{')
-            .trim_end_matches("()")
-            .trim_end_matches('(');
+        let raw_name = slice[1].as_str();
+        let name = if let Some((prefix, _)) = raw_name.split_once("()(") {
+            prefix
+        } else {
+            raw_name
+                .trim_end_matches('{')
+                .trim_end_matches("()")
+                .trim_end_matches('(')
+        };
         if !name.is_empty() && is_func_name(name) {
             let consumed = if slice
                 .get(2)
-                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
+                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()(") || w.starts_with("()("))
             {
                 start + 3
             } else if slice.get(2).map(String::as_str) == Some("(")
                 && slice
                     .get(3)
-                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
             {
                 start + 4
             } else if slice[1].ends_with('(')
                 && slice
                     .get(2)
-                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
             {
                 start + 3
             } else {
@@ -581,6 +582,11 @@ fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
             return Some((name.to_string(), consumed));
         }
         return None;
+    }
+    if let Some((prefix, _)) = first.split_once("()(") {
+        if is_func_name(prefix) {
+            return Some((prefix.to_string(), start + 1));
+        }
     }
     if let Some(prefix) = first.strip_suffix("(){") {
         if is_func_name(prefix) {
@@ -595,18 +601,21 @@ fn extract_func_def_header(args: &[String]) -> Option<(String, usize)> {
     if let Some(prefix) = first.strip_suffix('(') {
         if slice
             .get(1)
-            .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+            .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
             && is_func_name(prefix)
         {
             return Some((prefix.to_string(), start + 2));
         }
     }
-    if slice.len() > 1 && matches!(slice[1].as_str(), "()" | "(){" | "()(") && is_func_name(first) {
+    if slice.len() > 1
+        && (matches!(slice[1].as_str(), "()" | "(){" | "()(") || slice[1].starts_with("()("))
+        && is_func_name(first)
+    {
         return Some((first.to_string(), start + 2));
     }
     if slice.len() > 2
         && slice[1] == "("
-        && matches!(slice[2].as_str(), ")" | "){" | ")(")
+        && (matches!(slice[2].as_str(), ")" | "){" | ")(") || slice[2].starts_with(")("))
         && is_func_name(first)
     {
         return Some((first.to_string(), start + 3));
@@ -820,6 +829,53 @@ fn collect_exported_git_assigns(
     }
 }
 
+fn is_safe_git_pager_or_editor(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '$'
+                | '`'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '\n'
+                | '\r'
+                | '\''
+                | '"'
+                | '\\'
+        )
+    }) {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return true;
+    };
+    match cmd {
+        "cat" | "true" | ":" => parts.next().is_none(),
+        "less" | "more" => parts.all(|flag| {
+            flag.starts_with('-')
+                && flag.len() > 1
+                && flag[1..].chars().all(|ch| {
+                    matches!(
+                        ch,
+                        'F' | 'R' | 'X' | 'S' | 'i' | 'n' | 'c' | 'q' | 'M' | 'm' | 's' | 'E'
+                    )
+                })
+        }),
+        _ => false,
+    }
+}
+
 fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
     if ws.is_empty() || cmd_base(&ws[0]) != "git" {
         return None;
@@ -838,14 +894,17 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
                 | "GIT_EXTERNAL_DIFF"
                 | "GIT_EXEC_PATH"
                 | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
                 | "GIT_PROXY_COMMAND"
         ) {
             return Some(format!(
                 "a command-executing git environment override ({name}) runs an arbitrary command outside the hook judgment boundary; do not override git execution hooks inline."
             ));
         }
-        if matches!(name, "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER")
-            && !matches!(value.trim(), "" | "cat" | "true" | ":" | "less" | "more")
+        if matches!(
+            name,
+            "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER" | "EDITOR" | "VISUAL" | "PAGER"
+        ) && !is_safe_git_pager_or_editor(value)
         {
             return Some(format!(
                 "a command-executing git environment override ({name}) runs an arbitrary command outside the hook judgment boundary; do not override git execution hooks inline."
@@ -2480,11 +2539,28 @@ fn fetch_runs(parsed: &ParsedPayload) -> bool {
     }
     let re = regexes();
     let mut fetched: BTreeSet<String> = BTreeSet::new();
+    let mut env_rc_paths: Vec<String> = Vec::new();
     for v in &parsed.all_views {
+        for a in &v.assigns {
+            if let Some((k, val)) = a.split_once('=') {
+                if matches!(k, "BASH_ENV" | "ENV") && !val.is_empty() {
+                    env_rc_paths.push(val.to_string());
+                }
+            }
+        }
         if v.words.is_empty() {
             continue;
         }
         let head = cmd_base(&v.words[0]);
+        if matches!(head, "export" | "declare" | "typeset") {
+            for w in &v.words[1..] {
+                if let Some((k, val)) = w.split_once('=') {
+                    if matches!(k, "BASH_ENV" | "ENV") && !val.is_empty() {
+                        env_rc_paths.push(val.to_string());
+                    }
+                }
+            }
+        }
         if matches!(head, "curl" | "wget") {
             for p in fetch_outputs(head, &v.words[1..]) {
                 fetched.insert(posix_basename(&p).to_string());
@@ -2494,7 +2570,23 @@ fn fetch_runs(parsed: &ParsedPayload) -> bool {
             }
             continue;
         }
-        let code = code_words(&v.words);
+        let mut code = code_words(&v.words);
+        let mut stage_env_rc: Vec<String> = Vec::new();
+        for a in &v.assigns {
+            if let Some((k, val)) = a.split_once('=') {
+                if matches!(k, "BASH_ENV" | "ENV") && !val.is_empty() {
+                    stage_env_rc.push(val.to_string());
+                }
+            }
+        }
+        if shlex_util::SHELLS.contains(&head) {
+            stage_env_rc.extend(env_rc_paths.iter().cloned());
+        }
+        if !stage_env_rc.is_empty() {
+            if let Some(ref mut c) = code {
+                c.extend(stage_env_rc);
+            }
+        }
         if fetch_sub
             && code.is_some()
             && (code

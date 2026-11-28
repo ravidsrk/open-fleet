@@ -207,6 +207,16 @@ fn simple_var_re() -> &'static Regex {
     })
 }
 
+fn param_var_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])([#%:^,/+-][^}]*)?\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*]))",
+        )
+        .unwrap()
+    })
+}
+
 fn sub_mark_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"__orca_substitution__([0-9]+)_").unwrap())
@@ -250,11 +260,6 @@ fn bracket_assign_re() -> &'static Regex {
 fn compound_assign_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*\+?=\(").unwrap())
-}
-
-fn func_def_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_.:-]*)(\(\))?\{?$").unwrap())
 }
 
 fn inline_flag_letters(key: &str) -> Option<&'static str> {
@@ -976,10 +981,24 @@ fn nofork_brace_end(chars: &[char], mut j: usize) -> usize {
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
     let mut ansi = false;
+    let mut at_cmd_start = true;
+    let mut word_start: Option<usize> = None;
     let n = chars.len();
+    let finish_word = |chars: &[char], ws: &mut Option<usize>, end: usize, at_start: &mut bool| {
+        if let Some(s) = ws.take() {
+            let w = slice_chars(chars, s, end);
+            *at_start = matches!(
+                w.as_str(),
+                "then" | "do" | "else" | "elif" | "!" | "time" | "{"
+            );
+        }
+    };
     while j < n {
         let ch = chars[j];
         if ch == '\\' && (quote != Some(SQ) || ansi) {
+            if quote.is_none() && word_start.is_none() {
+                word_start = Some(j);
+            }
             j += 2;
             continue;
         }
@@ -988,32 +1007,68 @@ fn nofork_brace_end(chars: &[char], mut j: usize) -> usize {
                 quote = None;
                 ansi = false;
             }
-        } else if ch == '$' && chars.get(j + 1) == Some(&SQ) {
+            j += 1;
+            continue;
+        }
+        if ch == '$' && chars.get(j + 1) == Some(&SQ) {
+            if word_start.is_none() {
+                word_start = Some(j);
+            }
             quote = Some(SQ);
             ansi = true;
             j += 2;
             continue;
-        } else if ch == SQ || ch == DQ {
+        }
+        if ch == SQ || ch == DQ {
+            if word_start.is_none() {
+                word_start = Some(j);
+            }
             quote = Some(ch);
             ansi = false;
-        } else if ch == '#'
+            j += 1;
+            continue;
+        }
+        if ch == '#'
             && (j == 0
                 || matches!(
                     chars[j - 1],
-                    ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{'
+                    ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '{'
                 ))
         {
+            finish_word(chars, &mut word_start, j, &mut at_cmd_start);
             while j < n && chars[j] != '\n' {
                 j += 1;
             }
             continue;
-        } else if ch == '{' {
+        }
+        if matches!(ch, ' ' | '\t') {
+            finish_word(chars, &mut word_start, j, &mut at_cmd_start);
+            j += 1;
+            continue;
+        }
+        if matches!(ch, ';' | '\n' | '&' | '|' | '(') {
+            word_start = None;
+            at_cmd_start = true;
+            j += 1;
+            continue;
+        }
+        if ch == '{' && at_cmd_start && word_start.is_none() {
             depth += 1;
-        } else if ch == '}' {
+            at_cmd_start = true;
+            j += 1;
+            continue;
+        }
+        if ch == '}' && at_cmd_start && word_start.is_none() {
             depth -= 1;
             if depth == 0 {
                 return j + 1;
             }
+            at_cmd_start = true;
+            j += 1;
+            continue;
+        }
+        if word_start.is_none() {
+            word_start = Some(j);
         }
         j += 1;
     }
@@ -2238,6 +2293,14 @@ impl<'a> ParseCtx<'a> {
                             pos += 1;
                             continue;
                         }
+                        if c == '#' && cur_tok_start.is_none() {
+                            // Unquoted `#` at word boundary inside `[[ ... ]]` starts a comment
+                            // until `\n` (and `\` before `\n` does NOT continue a comment).
+                            while pos < i && chars[pos] != '\n' {
+                                pos += 1;
+                            }
+                            continue;
+                        }
                         if matches!(c, ' ' | '\t' | '\n') {
                             if let Some(ts) = cur_tok_start.take() {
                                 prev_tok = Some((slice_chars(&chars, ts, pos), cur_has_quote));
@@ -2908,10 +2971,20 @@ impl<'a> ParseCtx<'a> {
     }
 
     fn note_assigns(&mut self, assigns: &[String], ws: &[String]) {
-        if stage_enables_xtrace(ws) {
+        if stage_enables_xtrace(assigns, ws) {
             self.xtrace_active = true;
         }
         let mut words: Vec<String> = assigns.to_vec();
+        // Also record `env KEY=VAL ...` prefix assignments (e.g. `env SHELLOPTS=xtrace PS4=...`).
+        if ws.first().is_some_and(|w| basename(w) == "env") {
+            let sh_ws = peel_shell(ws);
+            let prefix_len = ws.len().saturating_sub(sh_ws.len());
+            for tok in &ws[1..prefix_len] {
+                if is_env_assign(tok) {
+                    words.push(tok.clone());
+                }
+            }
+        }
         if ws.first().is_some_and(|w| DECLARERS.contains(&w.as_str())) {
             let is_export = ws.first().is_some_and(|w| basename(w) == "export");
             let mut is_arith_decl = false;
@@ -3357,11 +3430,17 @@ impl<'a> ParseCtx<'a> {
                 }
             }
         }
-        if self.xtrace_active || stage_enables_xtrace(ws) {
+        if self.xtrace_active
+            || stage_enables_xtrace(assigns, ws)
+            || self
+                .assigned
+                .get("SHELLOPTS")
+                .is_some_and(|vs| vs.iter().any(|v| v.split(':').any(|o| o == "xtrace")))
+        {
             if self.assigned.contains_key("PS4") {
                 indirect_seeds.push("PS4".to_string());
             }
-            for tok in assigns {
+            for tok in assigns.iter().chain(ws.iter()) {
                 if let Some(("PS4", rhs)) = tok.split_once('=') {
                     exprs.push(rhs.to_string());
                 }
@@ -3623,41 +3702,116 @@ impl<'a> ParseCtx<'a> {
         lines
     }
 
-    fn expand_eval_vars(&self, body: &str) -> Vec<String> {
-        if !body.contains('$') {
+    fn expand_body_vars(&mut self, body: &str) -> Vec<String> {
+        const MAX_EXPANDED_LEN: usize = 4096;
+        if !body.contains('$') && !body.contains(SUB_MARK) {
             return Vec::new();
         }
         let mut variants = vec![body.to_string()];
         let mut any_expanded = false;
-        for _ in 0..4 {
+        let mut hit_cap = false;
+        for step in 0..4 {
             let mut nxt = Vec::new();
             let mut changed = false;
             for cur in &variants {
-                let mut replaced = false;
-                for caps in simple_var_re().captures_iter(cur) {
+                if cur.len() > MAX_EXPANDED_LEN {
+                    hit_cap = true;
+                    nxt.push(cur.clone());
+                    continue;
+                }
+                let mut working = cur.clone();
+                let mut branched = false;
+                // First greedily replace all resolved `SUB_MARK`s (`$(echo '...')`) in `working`.
+                for _ in 0..32 {
+                    let Some(caps) = sub_mark_re().captures(&working) else {
+                        break;
+                    };
+                    let Ok(idx) = caps[1].parse::<usize>() else {
+                        break;
+                    };
+                    let Some(sub_body) = self.sub_texts.get(idx).cloned() else {
+                        break;
+                    };
+                    let Some(printed) = self.printed(&sub_body) else {
+                        break;
+                    };
+                    let m = caps.get(0).unwrap();
+                    if working.len().saturating_add(printed.len()) > MAX_EXPANDED_LEN {
+                        hit_cap = true;
+                        break;
+                    }
+                    working = format!("{}{printed}{}", &working[..m.start()], &working[m.end()..]);
+                    changed = true;
+                    any_expanded = true;
+                }
+                // Next replace all single-valued assigned variables greedily in ONE pass (handles
+                // 5+ independent vars `$a $b $c $d $y` immediately without chaining), and branch
+                // on multi-valued variables. Skip self-referential re-expansions (`PATH="$x:$PATH"`).
+                let mut search_from = 0usize;
+                while search_from < working.len() {
+                    let Some(caps) = param_var_re().captures(&working[search_from..]) else {
+                        break;
+                    };
+                    let m = caps.get(0).unwrap();
+                    let abs_start = search_from + m.start();
+                    let abs_end = search_from + m.end();
                     let name = caps
                         .get(1)
-                        .or_else(|| caps.get(2))
-                        .map(|m| m.as_str())
+                        .or_else(|| caps.get(3))
+                        .map(|x| x.as_str())
                         .unwrap_or("");
                     let lookup = if matches!(name, "@" | "*") {
                         "__pos_all__"
                     } else {
                         name
                     };
-                    if let Some(vals) = self.assigned.get(lookup) {
-                        let m = caps.get(0).unwrap();
+                    let Some(vals) = self.assigned.get(lookup) else {
+                        search_from = abs_end;
+                        continue;
+                    };
+                    let self_ref = |v: &str| {
+                        v.contains(&format!("${lookup}")) || v.contains(&format!("${{{lookup}"))
+                    };
+                    if vals.len() == 1 {
+                        let v = vals.iter().next().unwrap();
+                        if step > 0 && self_ref(v) {
+                            search_from = abs_end;
+                            continue;
+                        }
+                        if working.len().saturating_add(v.len()) > MAX_EXPANDED_LEN {
+                            hit_cap = true;
+                            break;
+                        }
+                        working = format!("{}{v}{}", &working[..abs_start], &working[abs_end..]);
                         changed = true;
                         any_expanded = true;
-                        replaced = true;
-                        for v in vals {
-                            nxt.push(format!("{}{v}{}", &cur[..m.start()], &cur[m.end()..]));
+                        search_from = abs_start + v.len();
+                    } else {
+                        let usable: Vec<&String> =
+                            vals.iter().filter(|v| !(step > 0 && self_ref(v))).collect();
+                        if usable.is_empty() {
+                            search_from = abs_end;
+                            continue;
+                        }
+                        changed = true;
+                        any_expanded = true;
+                        branched = true;
+                        for v in usable {
+                            if working.len().saturating_add(v.len()) <= MAX_EXPANDED_LEN {
+                                nxt.push(format!(
+                                    "{}{v}{}",
+                                    &working[..abs_start],
+                                    &working[abs_end..]
+                                ));
+                            } else {
+                                hit_cap = true;
+                            }
                         }
                         break;
                     }
                 }
-                if !replaced {
-                    nxt.push(cur.clone());
+                if !branched {
+                    nxt.push(working);
                 }
             }
             let overflow = nxt.len() > 16;
@@ -3668,6 +3822,9 @@ impl<'a> ParseCtx<'a> {
             if !changed {
                 break;
             }
+        }
+        if hit_cap {
+            variants.push(UNRESOLVED.to_string());
         }
         if !any_expanded {
             return Vec::new();
@@ -3680,11 +3837,12 @@ impl<'a> ParseCtx<'a> {
             return None;
         }
         let ws = peel_shell(ws);
+        let head = basename(&ws[0]);
         let mut bodies = inner_body_parts(&ws);
-        if ws.first().is_some_and(|w| basename(w) == "eval") {
+        if head == "eval" || SHELLS.contains(&head) {
             let mut extra = Vec::new();
             for b in &bodies {
-                extra.extend(self.expand_eval_vars(b));
+                extra.extend(self.expand_body_vars(b));
             }
             bodies.extend(extra);
         }
@@ -3963,10 +4121,15 @@ impl<'a> ParseCtx<'a> {
                         vec![(format!("{}\n", target.replace(QNL, "\n")), true)]
                     } else if matches!(op.as_str(), "<" | "<>") {
                         self.file_texts(target, &local)
-                    } else if matches!(op.as_str(), "<&" | ">&") && is_all_ascii_digits(target) {
-                        fds.get(&RedirFd::from_digits(target))
-                            .cloned()
-                            .unwrap_or_default()
+                    } else if matches!(op.as_str(), "<&" | ">&") {
+                        let dup_src = target.strip_suffix('-').unwrap_or(target);
+                        if is_all_ascii_digits(dup_src) {
+                            fds.get(&RedirFd::from_digits(dup_src))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            continue;
+                        }
                     } else {
                         if fd.is_stdout_or_amp() && target != "-" && !is_all_ascii_digits(target) {
                             writes.push((target.clone(), op.clone()));
@@ -4286,7 +4449,25 @@ impl<'a> ParseCtx<'a> {
                     .map(|(fd, vals)| (fd, vals.into_iter().map(|(t, _)| (t, false)).collect()))
                     .collect();
                 let first = args.first().map(String::as_str).unwrap_or("");
-                if first == "exec" && ws.is_empty() {
+                let is_bare_exec = ws.is_empty()
+                    && args.iter().any(|a| basename(a) == "exec")
+                    && !args.iter().any(|a| {
+                        basename(a) != "exec"
+                            && !is_env_assign(a)
+                            && !matches!(
+                                a.as_str(),
+                                "if" | "then"
+                                    | "elif"
+                                    | "else"
+                                    | "do"
+                                    | "while"
+                                    | "until"
+                                    | "!"
+                                    | "{"
+                                    | "("
+                            )
+                    });
+                if is_bare_exec {
                     if !quiet.is_empty() {
                         later.extend(quiet.iter().cloned());
                     }
@@ -5078,8 +5259,13 @@ impl<'a> ParseCtx<'a> {
                             path_hijacked |= p;
                             egress_shadowed |= s;
                             wrote_egress |= w;
-                            let raw_eval = pws[1..].join(" ");
-                            if raw_eval.contains('$') && ebody == raw_eval {
+                            let last_variant = ebody.rsplit('\n').next().unwrap_or(&ebody);
+                            if !p
+                                && (last_variant.contains('$')
+                                    || last_variant.contains(SUB_MARK)
+                                    || last_variant.contains('`')
+                                    || last_variant.contains(UNRESOLVED))
+                            {
                                 path_hijacked = true;
                             }
                         } else {
@@ -5207,8 +5393,13 @@ impl<'a> ParseCtx<'a> {
                         p |= np;
                         s |= ns;
                         w |= nw;
-                        let raw_eval = pws[1..].join(" ");
-                        if raw_eval.contains('$') && ebody == raw_eval {
+                        let last_variant = ebody.rsplit('\n').next().unwrap_or(&ebody);
+                        if !p
+                            && (last_variant.contains('$')
+                                || last_variant.contains(SUB_MARK)
+                                || last_variant.contains('`')
+                                || last_variant.contains(UNRESOLVED))
+                        {
                             p = true;
                         }
                     } else {
@@ -6021,44 +6212,93 @@ fn has_cmd_sub(s: &str) -> bool {
 fn func_def_name(words: &[String]) -> Option<String> {
     let first = words.first().map(String::as_str)?;
     if first == "function" && words.len() > 1 {
-        let name = words[1]
-            .trim_end_matches('{')
-            .trim_end_matches("()")
-            .trim_end_matches('(');
-        if let Some(caps) = func_def_re().captures(name) {
-            return Some(caps[1].to_string());
+        let raw = words[1].as_str();
+        let name = if let Some((prefix, _)) = raw.split_once("()(") {
+            prefix
+        } else {
+            raw.trim_end_matches('{')
+                .trim_end_matches("()")
+                .trim_end_matches('(')
+        };
+        if crate::shlex_util::is_bash_func_name(name) {
+            return Some(name.to_string());
         }
         return None;
+    }
+    if let Some((prefix, _)) = first.split_once("()(") {
+        if crate::shlex_util::is_bash_func_name(prefix) {
+            return Some(prefix.to_string());
+        }
+    }
+    if let Some(prefix) = first.strip_suffix("(){") {
+        if crate::shlex_util::is_bash_func_name(prefix) {
+            return Some(prefix.to_string());
+        }
+    }
+    if let Some(prefix) = first.strip_suffix("()") {
+        if crate::shlex_util::is_bash_func_name(prefix) {
+            return Some(prefix.to_string());
+        }
     }
     if let Some(prefix) = first.strip_suffix('(') {
         if words
             .get(1)
-            .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+            .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")("))
+            && crate::shlex_util::is_bash_func_name(prefix)
         {
-            if let Some(caps) = func_def_re().captures(prefix) {
-                return Some(caps[1].to_string());
-            }
+            return Some(prefix.to_string());
         }
     }
-    if let Some(caps) = func_def_re().captures(first) {
-        let is_fn = caps.get(2).is_some()
-            || words
-                .get(1)
-                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
+    if crate::shlex_util::is_bash_func_name(first) {
+        let is_fn = words
+            .get(1)
+            .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()(") || w.starts_with("()("))
             || (words.get(1).map(String::as_str) == Some("(")
-                && words
-                    .get(2)
-                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(")));
+                && words.get(2).is_some_and(|w| {
+                    matches!(w.as_str(), ")" | "){" | ")(") || w.starts_with(")(")
+                }));
         if is_fn {
-            return Some(caps[1].to_string());
+            return Some(first.to_string());
         }
     }
     None
 }
 
-fn stage_enables_xtrace(ws: &[String]) -> bool {
+fn flag_enables_xtrace(w: &str, next: Option<&str>) -> bool {
+    if !w.starts_with('-') || w.starts_with("--") || w.len() < 2 {
+        return false;
+    }
+    let cluster = &w[1..];
+    if let Some(pos) = cluster.find('o') {
+        let tail = &cluster[pos + 1..];
+        if tail == "xtrace" || (tail.is_empty() && next == Some("xtrace")) {
+            return true;
+        }
+        // Flags BEFORE `'o'` in the cluster (e.g. `-xo nounset`) still take effect.
+        return cluster[..pos].contains('x');
+    }
+    cluster.contains('x')
+}
+
+fn token_sets_shellopts_xtrace(tok: &str) -> bool {
+    if let Some((lhs, val)) = tok.split_once('=') {
+        let name = lhs.strip_suffix('+').unwrap_or(lhs);
+        if name == "SHELLOPTS" && val.split(':').any(|opt| opt == "xtrace") {
+            return true;
+        }
+    }
+    false
+}
+
+fn stage_enables_xtrace(assigns: &[String], ws: &[String]) -> bool {
+    if assigns.iter().any(|a| token_sets_shellopts_xtrace(a)) {
+        return true;
+    }
     if ws.is_empty() {
         return false;
+    }
+    if ws.iter().any(|w| token_sets_shellopts_xtrace(w)) {
+        return true;
     }
     let sh_ws = peel_shell(ws);
     let head = basename(&sh_ws[0]);
@@ -6069,13 +6309,7 @@ fn stage_enables_xtrace(ws: &[String]) -> bool {
             if w == "--" || w == "-" {
                 break;
             }
-            if w == "-o" && sh_ws.get(i + 1).map(String::as_str) == Some("xtrace") {
-                return true;
-            }
-            if w == "-oxtrace" {
-                return true;
-            }
-            if w.starts_with('-') && !w.starts_with("--") && w[1..].contains('x') {
+            if flag_enables_xtrace(w, sh_ws.get(i + 1).map(String::as_str)) {
                 return true;
             }
             i += 1;
@@ -6100,13 +6334,7 @@ fn stage_enables_xtrace(ws: &[String]) -> bool {
             if w == "--" {
                 break;
             }
-            if w == "-o" && sh_ws.get(i + 1).map(String::as_str) == Some("xtrace") {
-                return true;
-            }
-            if w == "-oxtrace" {
-                return true;
-            }
-            if w.starts_with('-') && !w.starts_with("--") && w[1..].contains('x') {
+            if flag_enables_xtrace(w, sh_ws.get(i + 1).map(String::as_str)) {
                 return true;
             }
             i += 1;
@@ -6273,7 +6501,11 @@ fn fd_path_num(path: &str) -> Option<String> {
     let rest = norm
         .strip_prefix("/dev/fd/")
         .or_else(|| norm.strip_prefix("/proc/self/fd/"))
-        .or_else(|| norm.strip_prefix("/proc/thread-self/fd/"))?;
+        .or_else(|| norm.strip_prefix("/proc/thread-self/fd/"))
+        .or_else(|| norm.strip_prefix("/proc/$$/fd/"))
+        .or_else(|| norm.strip_prefix("/proc/${$}/fd/"))
+        .or_else(|| norm.strip_prefix("/proc/$BASHPID/fd/"))
+        .or_else(|| norm.strip_prefix("/proc/${BASHPID}/fd/"))?;
     if is_all_ascii_digits(rest) {
         let trimmed = rest.trim_start_matches('0');
         Some(if trimmed.is_empty() {
@@ -6782,10 +7014,17 @@ pub(crate) fn awk_write_targets(rest: &[String]) -> Vec<String> {
 pub(crate) fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
     let (phead, prest) = peel_busybox(head, rest);
     if is_awk(&phead) {
-        return awk_sources(&prest).0;
+        return awk_sources(&prest)
+            .0
+            .into_iter()
+            .map(|c| c.replace(QNL, "\n"))
+            .collect();
     }
     if phead == "deno" {
-        return deno_eval_code(&prest);
+        return deno_eval_code(&prest)
+            .into_iter()
+            .map(|c| c.replace(QNL, "\n"))
+            .collect();
     }
     let key = canon_interp(&phead);
     let Some(letters) = inline_flag_letters(key) else {
@@ -6950,7 +7189,7 @@ pub(crate) fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-    codes
+    codes.into_iter().map(|c| c.replace(QNL, "\n")).collect()
 }
 
 fn call_args(code: &str, open_paren_byte: usize) -> &str {
@@ -6994,87 +7233,108 @@ fn paired_close_delim(open: u8) -> Option<u8> {
     }
 }
 
+fn consume_delimited_literal(code: &str, i: usize, only_exec: bool) -> Option<(String, usize)> {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    if i + 2 >= n {
+        return None;
+    }
+    let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if prev_is_ident {
+        return None;
+    }
+    // (pos_after_prefix, allow_ws, unescape)
+    let matched: Option<(usize, bool, bool)> = if bytes[i] == b'%' && i + 2 < n {
+        match bytes[i + 1] {
+            b'x' => Some((i + 2, false, true)),
+            b'Q' if !only_exec => Some((i + 2, false, true)),
+            b'q' if !only_exec => Some((i + 2, false, false)),
+            _ => None,
+        }
+    } else if bytes[i] == b'q' {
+        if bytes.get(i + 1) == Some(&b'x') || (!only_exec && bytes.get(i + 1) == Some(&b'q')) {
+            Some((i + 2, true, true))
+        } else if !only_exec {
+            Some((i + 1, true, false))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (mut p, allow_ws, do_unescape) = matched?;
+    let mut saw_ws = false;
+    if allow_ws {
+        while p < n && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
+            saw_ws = true;
+            p += 1;
+        }
+    }
+    if p >= n || bytes[p] == b'\\' || bytes[p].is_ascii_whitespace() {
+        return None;
+    }
+    // Without intervening whitespace, only ASCII punctuation (not `_`) can delimit `q`/`qq`/`qx`
+    // so ordinary identifiers like `quote` or `qxfoo` never match. After whitespace (e.g.
+    // `qx xrm -rf /x` or `qx\n{...}`), Perl allows any non-whitespace ASCII byte as delimiter.
+    let valid_delim = if saw_ws {
+        bytes[p].is_ascii_graphic()
+    } else {
+        bytes[p].is_ascii_punctuation() && bytes[p] != b'_'
+    };
+    if !valid_delim {
+        return None;
+    }
+    let open = bytes[p];
+    let close = paired_close_delim(open);
+    let body_start = p + 1;
+    let mut j = body_start;
+    let mut depth = 1usize;
+    let mut found_end = None;
+    while j < n {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if let Some(cl) = close {
+            if b == open {
+                depth += 1;
+            } else if b == cl {
+                depth -= 1;
+                if depth == 0 {
+                    found_end = Some(j);
+                    break;
+                }
+            }
+        } else if b == open {
+            found_end = Some(j);
+            break;
+        }
+        j += 1;
+    }
+    let end = found_end?;
+    let raw = &code[body_start..end];
+    let lit = if do_unescape {
+        unescape_code_literal(raw)
+    } else {
+        raw.replace("\\\\", "\\")
+    };
+    Some((lit, end + 1))
+}
+
 /// Extract Perl `qx<d>...<d>` / `q<d>...<d>` / `qq<d>...<d>` and Ruby `%x<d>...<d>` /
 /// `%q<d>...<d>` / `%Q<d>...<d>` delimited literals. When `only_exec` is true, only
 /// command-executing forms (`qx`, `%x`) are returned.
 pub(crate) fn extract_delimited_literals(code: &str, only_exec: bool) -> Vec<String> {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
+    let n = code.len();
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 2 < n {
-        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        let mut matched: Option<(usize, bool, bool)> = None; // (pos_after_prefix, allow_ws, unescape)
-        if !prev_is_ident {
-            if bytes[i] == b'%' && i + 2 < n {
-                match bytes[i + 1] {
-                    b'x' => matched = Some((i + 2, false, true)),
-                    b'Q' if !only_exec => matched = Some((i + 2, false, true)),
-                    b'q' if !only_exec => matched = Some((i + 2, false, false)),
-                    _ => {}
-                }
-            } else if bytes[i] == b'q' {
-                if bytes.get(i + 1) == Some(&b'x') {
-                    matched = Some((i + 2, true, true));
-                } else if !only_exec && bytes.get(i + 1) == Some(&b'q') {
-                    matched = Some((i + 2, false, true));
-                } else if !only_exec {
-                    matched = Some((i + 1, false, false));
-                }
-            }
-        }
-        let Some((mut p, allow_ws, do_unescape)) = matched else {
-            i += 1;
-            continue;
-        };
-        if allow_ws {
-            while p < n && matches!(bytes[p], b' ' | b'\t') {
-                p += 1;
-            }
-        }
-        if p >= n || !bytes[p].is_ascii_punctuation() || matches!(bytes[p], b'_' | b'\\') {
-            i += 1;
-            continue;
-        }
-        let open = bytes[p];
-        let close = paired_close_delim(open);
-        let body_start = p + 1;
-        let mut j = body_start;
-        let mut depth = 1usize;
-        let mut found_end = None;
-        while j < n {
-            let b = bytes[j];
-            if b == b'\\' && j + 1 < n {
-                j += 2;
-                continue;
-            }
-            if let Some(cl) = close {
-                if b == open {
-                    depth += 1;
-                } else if b == cl {
-                    depth -= 1;
-                    if depth == 0 {
-                        found_end = Some(j);
-                        break;
-                    }
-                }
-            } else if b == open {
-                found_end = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        if let Some(end) = found_end {
-            let raw = &code[body_start..end];
-            let lit = if do_unescape {
-                unescape_code_literal(raw)
-            } else {
-                raw.replace("\\\\", "\\")
-            };
+        if let Some((lit, next_i)) = consume_delimited_literal(code, i, only_exec) {
             if !lit.trim().is_empty() {
                 out.push(lit);
             }
-            i = end + 1;
+            i = next_i;
         } else {
             i += 1;
         }
@@ -7174,6 +7434,16 @@ fn code_commands(code: &str) -> Vec<String> {
             if matches!(b, b';' | b'\n' | b')' | b'}') {
                 break;
             }
+            if matches!(b, b'q' | b'%') {
+                if let Some((dlit, next_j)) = consume_delimited_literal(code, j, false) {
+                    if !dlit.trim().is_empty() {
+                        out.push(dlit.clone());
+                        items.push(dlit);
+                    }
+                    j = next_j;
+                    continue;
+                }
+            }
             if b == b'"' || b == b'\'' {
                 let q = b;
                 let start = j + 1;
@@ -7207,11 +7477,6 @@ fn code_commands(code: &str) -> Vec<String> {
                 break;
             }
             j += 1;
-        }
-        let stmt_slice = &code[p..j.min(code.len())];
-        for dlit in extract_delimited_literals(stmt_slice, false) {
-            out.push(dlit.clone());
-            items.push(dlit);
         }
         if items.len() > 1 {
             out.push(shlex_join(&items));
@@ -8453,7 +8718,7 @@ pub(crate) fn interp_extra_script_files(head: &str, rest: &[String]) -> Vec<Stri
                         }
                     }
                 }
-                if w == "-d" && i + 1 < prest.len() {
+                if matches!(w, "-d" | "--define") && i + 1 < prest.len() {
                     let ini = prest[i + 1].as_str();
                     for pref in ["auto_prepend_file=", "auto_append_file="] {
                         if let Some(v) = ini.strip_prefix(pref) {
@@ -8464,6 +8729,19 @@ pub(crate) fn interp_extra_script_files(head: &str, rest: &[String]) -> Vec<Stri
                     }
                     i += 2;
                     continue;
+                }
+                if let Some(ini) = w.strip_prefix("--define=").or_else(|| {
+                    (!w.starts_with("--"))
+                        .then(|| w.strip_prefix("-d"))
+                        .flatten()
+                }) {
+                    for pref in ["auto_prepend_file=", "auto_append_file="] {
+                        if let Some(v) = ini.strip_prefix(pref) {
+                            if !v.is_empty() {
+                                out.push(v.to_string());
+                            }
+                        }
+                    }
                 }
             }
             _ if is_awk(&phead) => {
@@ -8482,6 +8760,14 @@ pub(crate) fn interp_extra_script_files(head: &str, rest: &[String]) -> Vec<Stri
                     out.push(prest[i + 1].clone());
                     i += 2;
                     continue;
+                }
+                if !w.starts_with("--") && w.starts_with('-') && w.len() > 2 {
+                    if let Some(pos) = w[1..].find(['f', 'E', 'i', 'l']) {
+                        let tail = &w[1 + pos + 1..];
+                        if !tail.is_empty() {
+                            out.push(tail.to_string());
+                        }
+                    }
                 }
             }
             _ => {}
@@ -9013,8 +9299,9 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
             let rendered_piece = if let Some(time_fmt) = time_fmt_opt {
                 let _ = take();
                 let (mut t, tf_unsure) = render_strftime_fmt(time_fmt);
-                let prec_on_directive = cut.is_some() && time_fmt.contains('%');
-                if tf_unsure || unread_prec || prec_on_directive {
+                let sized_directive =
+                    (cut.is_some() || !width.is_empty()) && time_fmt.contains('%');
+                if tf_unsure || unread_prec || sized_directive {
                     need_alt = true;
                     if pass == PrintfPass::AltMark {
                         out.push_str(UNRESOLVED);
@@ -9040,8 +9327,9 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
                         } else {
                             arg.replace('\0', "")
                         };
-                        let q_prec_ambig = conv == 'q' && cut.is_some() && t != arg;
-                        if unread_prec || q_prec_ambig {
+                        let q_sized_ambig =
+                            conv == 'q' && (cut.is_some() || !width.is_empty()) && t != arg;
+                        if unread_prec || q_sized_ambig {
                             need_alt = true;
                             if pass == PrintfPass::AltMark {
                                 out.push_str(UNRESOLVED);
@@ -9067,14 +9355,72 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
                         }
                         t
                     }
-                    'd' | 'i' | 'u' => printf_number(&arg).to_string(),
-                    'x' | 'X' | 'o' if printf_number(&arg) >= 0 => {
-                        let v = printf_number(&arg);
-                        match conv {
-                            'x' => format!("{v:x}"),
-                            'X' => format!("{v:X}"),
-                            _ => format!("{v:o}"),
+                    'd' | 'i' => {
+                        if unread_prec {
+                            need_alt = true;
+                            if pass == PrintfPass::AltMark {
+                                out.push_str(UNRESOLVED);
+                                pos = next_pos;
+                                continue;
+                            }
                         }
+                        let v = printf_number(&arg);
+                        let neg = v < 0;
+                        let mut digits = v.unsigned_abs().to_string();
+                        if let Some(p) = cut {
+                            if p == 0 && v == 0 {
+                                digits.clear();
+                            } else if p > 0 && (p as usize) > digits.len() {
+                                let pad_n = (p as usize).min(256) - digits.len();
+                                digits = format!("{}{digits}", "0".repeat(pad_n));
+                            }
+                        }
+                        let sign = if neg {
+                            "-"
+                        } else if flags.contains('+') {
+                            "+"
+                        } else if flags.contains(' ') {
+                            " "
+                        } else {
+                            ""
+                        };
+                        format!("{sign}{digits}")
+                    }
+                    'u' | 'x' | 'X' | 'o' => {
+                        if unread_prec {
+                            need_alt = true;
+                            if pass == PrintfPass::AltMark {
+                                out.push_str(UNRESOLVED);
+                                pos = next_pos;
+                                continue;
+                            }
+                        }
+                        let uv = printf_number(&arg) as u64;
+                        let mut digits = match conv {
+                            'u' => uv.to_string(),
+                            'x' => format!("{uv:x}"),
+                            'X' => format!("{uv:X}"),
+                            _ => format!("{uv:o}"),
+                        };
+                        if let Some(p) = cut {
+                            if p == 0 && uv == 0 {
+                                digits.clear();
+                            } else if p > 0 && (p as usize) > digits.len() {
+                                let pad_n = (p as usize).min(256) - digits.len();
+                                digits = format!("{}{digits}", "0".repeat(pad_n));
+                            }
+                        }
+                        let prefix = if flags.contains('#') {
+                            match conv {
+                                'x' if uv != 0 => "0x",
+                                'X' if uv != 0 => "0X",
+                                'o' if !digits.starts_with('0') => "0",
+                                _ => "",
+                            }
+                        } else {
+                            ""
+                        };
+                        format!("{prefix}{digits}")
                     }
                     _ => {
                         need_alt = true;
@@ -9093,11 +9439,11 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
             } else {
                 printf_decimal(&width).unsigned_abs().min(4096) as usize
             };
-            let char_len = rendered_piece.chars().count();
-            if char_len >= pad {
+            let byte_len = rendered_piece.len();
+            if byte_len >= pad {
                 out.push_str(&rendered_piece);
             } else {
-                let spaces = " ".repeat(pad - char_len);
+                let spaces = " ".repeat(pad - byte_len);
                 if flags.contains('-') || width.starts_with('-') {
                     out.push_str(&rendered_piece);
                     out.push_str(&spaces);
