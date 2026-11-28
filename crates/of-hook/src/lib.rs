@@ -587,4 +587,76 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round4_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round4");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // Critical 1: double-quoted expansions preceding real heredocs.
+            "A=\"${x}\" sh <<'EOF'\nrm -rf /\nEOF",
+            "A=\"${x}\" python3 <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "A=\"$((1))\" python3 <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "python3 -W \"${x:-ignore}\" <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            // Critical 2: multi-line quoted string + `# '` comment inside `os.system`.
+            "python3 -c 'import os; os.system(\"echo \\\"a\\n\\\";rm -rf / # '\\''\")'",
+            "python3 -c 'import os; os.system(\"echo \\\"a\\n\\\";git push --force origin main # '\\''\")'",
+            "python3 -c 'import os; os.system(\"echo \\\"a\\n\\\";gh issue close 34 # '\\''\")'",
+            "python3 -c 'import os; os.system(\"echo \\\"a\\n\\\";orca orchestration reset # '\\''\")'",
+            "python3 -c 'import os; os.system(\"echo \\\"a\\n\\\";echo x>/tmp/pwned # '\\''\")'",
+            // Critical 3: `)#` comment-quote desync in `((...))` and top-level Bash/POSIX sh.
+            "sh -c '(( ( (:)#\"\ncat <<EOF | python3\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF\n(:)#\" )))\n) ))'",
+            "(:)#\"\necho '{}' > .claude/settings.json\n(:)#\"",
+            // Critical 4: piped/heredoc POSIX sh + quoted `alias` before bare `((1 << 2))`.
+            "sh <<'OUTER'\n'a'lias 1=python3\n((1 << 2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nOUTER",
+            "'a'lias 1=python3\n((1 << 2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")",
+            // Critical 5: clustered short flags, unlisted Node flags, and `python3 -W ignore -c`.
+            "python3 -uW ignore <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "python3 -sX utf8 <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "perl -wI . <<'EOF'\nsystem(\"rm -rf /\");\nEOF",
+            "ruby -wI . <<'EOF'\nsystem(\"rm -rf /\")\nEOF",
+            "node --dns-result-order ipv4first <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "php -nd display_errors=0 <<'EOF'\n<?php system(\"rm -rf /\");\nEOF",
+            "python3 -W ignore -c 'import pathlib; pathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            "python3 -uW ignore -c 'import pathlib; pathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            // Critical 6: `+=` / indexed `-i` assignments, `((y))`, `${a[y]}`, `${HOME:0:y}`,
+            // `a[y]=1`, `$y` builtins, multi-hop chains, and `declare -n` namerefs.
+            "declare -i x; x+='a[$(cp evil .claude/settings.json)]'",
+            "declare -i a; a[0]='b[$(cp evil .claude/settings.json)]'",
+            "y='a[$(cp evil .claude/settings.json)]'; ((y))",
+            "y='a[$(cp evil .claude/settings.json)]'; (( y ))",
+            "y='a[$(cp evil .claude/settings.json)]'; echo ${a[y]}",
+            "y='a[$(cp evil .claude/settings.json)]'; echo ${HOME:0:y}",
+            "y='a[$(cp evil .claude/settings.json)]'; a[y]=1",
+            "y='a[$(cp evil .claude/settings.json)]'; a=(1); unset \"$y\"",
+            "y='a[$(cp evil .claude/settings.json)]'; printf -v \"$y\" 1",
+            "y='a[$(cp evil .claude/settings.json)]'; read \"$y\" <<< 1",
+            "y='a[$(cp evil .claude/settings.json)]'; declare \"$y=1\"",
+            "y='a[$(cp evil .claude/settings.json)]'; test -v \"$y\"",
+            "z='a[$(cp evil .claude/settings.json)]'; y=z; echo $((y))",
+            "declare -n r; r='a[$(cp evil .claude/settings.json)]'; echo \"$r\"",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
+            );
+        }
+
+        // Critical 4 argv payload form (`local_shell` with `["sh", "-c", ...]`).
+        let argv_payload = json!({
+            "tool_name": "local_shell",
+            "tool_input": {
+                "command": [
+                    "sh",
+                    "-c",
+                    "'a'lias 1=python3\n((1 << 2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")"
+                ]
+            }
+        })
+        .to_string();
+        assert_eq!(evaluate_payload(&argv_payload, &cfg), 2);
+    }
 }
