@@ -1131,9 +1131,11 @@ pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
             sep_run.clear();
         }
         cur.push(ch);
-        // POSIX `sh` and Bash treat `(` and `)` as operator metacharacters that end the
-        // preceding token, so `(#` and `(:)#` both open a comment (never part of a word).
-        word_start = is_blank(ch) || matches!(ch, '(' | ')');
+        // Never treat `(` or `)` as unconditional comment-starting boundaries here: after
+        // `$((...))` and inside `[[ ... ]]` / extglob (`!(#a)`, `(a)#b`), `#` is a literal word
+        // character, not a comment; `substitution_bodies_inner` fails closed on ambiguous
+        // subshell `(:)#"` / `(#"` comment-quote desyncs before `split_segments` runs.
+        word_start = is_blank(ch);
         dollar = ch == '$';
         i += 1;
     }

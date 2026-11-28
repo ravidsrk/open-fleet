@@ -659,4 +659,86 @@ mod tests {
         .to_string();
         assert_eq!(evaluate_payload(&argv_payload, &cfg), 2);
     }
+
+    #[test]
+    fn round5_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round5");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // Critical 1: `$((1))#; ...` and `[[ ... ]]` extglob/regex with `(#` / `)#`.
+            "echo $((1))#; rm -rf /",
+            "echo $((1))#; echo '{}' > .claude/settings.json",
+            "echo $((1))#; git push --force origin main",
+            "echo $((1))#; gh issue close 34",
+            "echo $((1))#; orca orchestration reset",
+            "echo $((1))#; echo x > /tmp/pwned",
+            "[[ x == !(#a) ]] && rm -rf /",
+            "[[ x == !(a)#b ]] || echo '{}' > .claude/settings.json",
+            "[[ x =~ (#a)?x ]] && gh issue close 34",
+            "[[ x =~ (a)#b ]] || git push --force origin main",
+            // Still refuse ambiguous subshell/compound `)#"` comment-quote desyncs.
+            "(:)#\"\necho '{}' > .claude/settings.json\n(:)#\"",
+            "((1))#\"\nrm -rf /\n((1))#\"",
+            // Critical 2: JS/Ruby comment ending in `/a/` before `\n.exec(...)`.
+            "node -e 'require(\"child_process\") // /a/\n.exec(\"rm -rf /\")'",
+            "node -e 'require(\"child_process\") // /a/\n.exec(\"git push --force origin main\")'",
+            "node -e 'require(\"child_process\") // /a/\n.exec(\"gh issue close 34\")'",
+            "node -e 'require(\"child_process\") // /a/\n.exec(\"orca orchestration reset\")'",
+            "node <<'EOF'\nrequire(\"child_process\") // /a/\n.exec(\"rm -rf /\")\nEOF",
+            "ruby -e 'Kernel # /a/\n.exec(\"rm -rf /\")'",
+            // Critical 3: trailing `\` + quote-obfuscated command in `os.system`.
+            "python3 -c 'import os; os.system(\"r'\\''m'\\'' -rf / \\\\\\\\\")'",
+            "python3 -c 'import os; os.system(\"g'\\''i'\\''t push --force origin main -o \\\\\\\\\")'",
+            "python3 -c 'import os; os.system(\"g'\\''h'\\'' issue close 34 -c \\\\\\\\\")'",
+            "python3 -c 'import os; os.system(\"o'\\''r'\\''ca orchestration reset \\\\\\\\\")'",
+            "python3 -c 'import os; os.system(\"c'\\''p'\\'' -t .c'\\''l'\\''aude evil.json \\\\\\\\\")'",
+            // Critical 4: glued option arguments (`-Xc`, `-Wonce`, `-Iea`, `-dra`) + `--tls-keylog /dev/null`.
+            "python3 -Xc -c 'import pathlib; pathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            "python3 -Wonce -c 'import pathlib; pathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            "python3 -Xc -c 'import os; os.system(\"rm -rf /\")'",
+            "python3 -Wonce -c 'import os; os.system(\"git push --force origin main\")'",
+            "python3 -Wonce <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "python3 -Xca <<'EOF'\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF",
+            "perl -Iea <<'EOF'\nsystem(\"rm -rf /\");\nEOF",
+            "ruby -Iea <<'EOF'\nsystem(\"rm -rf /\")\nEOF",
+            "php -dra <<'EOF'\n<?php system(\"rm -rf /\");\nEOF",
+            "node --tls-keylog /dev/null <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            // Critical 5: compound array, `for ((; y; ))`, `printf -v`/`-vy`, `read`, `${!y}`, `!((y))`.
+            "a=( 'x[$(cp evil .claude/settings.json)]' ); ((a[0]))",
+            "a=( 0 'x[$(rm -rf /)]' ); echo $((a[1]))",
+            "y='a[$(cp evil .claude/settings.json)]'; for ((; y; )); do break; done",
+            "declare -i x; printf -v x '%s' 'a[$(cp evil .claude/settings.json)]'",
+            "declare -n r; printf -v r '%s' 'a[$(cp evil .claude/settings.json)]'; echo \"$r\"",
+            "printf -vy '%s' 'a[$(cp evil .claude/settings.json)]'; ((y))",
+            "declare -i x; read -r x <<< 'a[$(cp evil .claude/settings.json)]'",
+            "declare -n r; read -r r <<< 'a[$(cp evil .claude/settings.json)]'; echo \"$r\"",
+            "y='a[$(cp evil .claude/settings.json)]'; echo \"${!y}\"",
+            "y='a[$(cp evil .claude/settings.json)]'; !((y))",
+            // Critical 6: variable-assembled `${a}ias` and `/bin/sh -c` runners (`git rebase -x`).
+            "a=al; ${a}ias 1=python3\n((1 << 2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")",
+            "git rebase -x 'a=al; ${a}ias 1=python3\n((1 << 2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")' HEAD",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
+            );
+        }
+
+        // Benign cases remain allowed.
+        for ok in [
+            "echo $((1))#ok",
+            "[[ x == !(#a) ]] && echo safe",
+            "node -e '/x/.exec(\"it'\\''s\")'",
+            "python3 -c 'import subprocess; subprocess.run([\"echo\", \"it'\\''s ok\"])'",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(ok), &cfg),
+                0,
+                "expected exit 0 for benign command: {ok:?}"
+            );
+        }
+    }
 }
