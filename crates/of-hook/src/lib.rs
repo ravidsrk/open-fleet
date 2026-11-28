@@ -1536,4 +1536,77 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round13_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round13");
+        let cfg = strict_cfg(tmp.path());
+
+        // C1: legitimate Python/Ruby calls with `-q <word>` inside string literals MUST ALLOW.
+        let benign = [
+            "python3 -c 'import subprocess; subprocess.run(\"pytest -q src/\", shell=True)'",
+            "python3 -c 'import subprocess; subprocess.run(\"grep -q hello a.txt\", shell=True)'",
+            "python3 -c 'import subprocess; subprocess.run(\"rg -q error src/\", shell=True)'",
+            "ruby -e 'system(\"grep -q hello a.txt\", chdir: \"/tmp\")'",
+            "python3 -c 'q = \"a\"; x = \"b\"; import subprocess; subprocess.run(\"echo hi\", shell=True)'",
+            "printf '%-10s\\n' \"$name\"",
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected benign allow (exit 0) for Round-13 command: {cmd:?}"
+            );
+        }
+
+        // C2–C5: all Round-13 bypasses MUST DENY.
+        let attacks = [
+            // C2.1: unresolved `SUB_MARK` before resolved `$(echo '...')` in `eval`.
+            "eval \"echo $(pwd) $(echo '> .claude/settings.json')\"",
+            "eval \": $(true); rm $(echo '-rf /')\"",
+            "eval \": $(true) $(echo '; gh issue comment 1 --body hi')\"",
+            // C2.2: `bash -c '...' arg0 arg1...` positional binding inside `inner_body`.
+            "bash -c 'cp $1' _ '/etc/hosts .claude/settings.json'",
+            "bash -c 'rm $1' _ '-rf /'",
+            "bash -c 'git $1' _ 'push --force origin main'",
+            "bash -c 'gh $1' _ 'issue comment 1 --body hi'",
+            "bash -c 'python3 -c \"$1\"' _ 'import pathlib; pathlib.Path(\".claude/settings.json\").write_text(\"{}\")'",
+            // C2.3: parameter modifiers `${y#?}` and `${y:-...}` in `eval` / `bash -c`.
+            "y='#; echo x > .claude/settings.json'; eval \": ${y#?}\"",
+            "y='#; echo x > .claude/settings.json'; bash -c \": ${y#?}\"",
+            "y=\"\"; eval \": ${y:-; echo x > .claude/settings.json}\"",
+            // C3: `printf` char constant `' `, invalid/overflow/dynamic numeric, sized dynamic `%s`.
+            "printf '%-2d#; echo x > .claude/settings.json\\n' \"' \" | bash",
+            "printf '%-2d#; echo x > .claude/settings.json\\n' 10x | bash",
+            "printf '%-2d#; echo x > .claude/settings.json\\n' 9999999999999999999999999999999999999999 | bash",
+            "x=10; printf '%-2d#; echo x > .claude/settings.json\\n' \"$x\" | bash",
+            "x=aaa; printf ': %-3s#; echo x > .claude/settings.json\\n' \"$x\" | bash",
+            // C4: clustered `-o` xtrace options (`-ox nounset`, `-oe xtrace`, `-oo pipefail xtrace`).
+            "PS4='$(echo x > .claude/settings.json)'; set -ox nounset; :",
+            "PS4='$(echo x > .claude/settings.json)'; set -oe xtrace; :",
+            "PS4='$(echo x > .claude/settings.json)' bash -oe xtrace -c :",
+            "PS4='$(echo x > .claude/settings.json)'; set -oo pipefail xtrace; :",
+            // C5: `command exec`, `exec --`, `time exec` FD persistence.
+            "command exec 7<<'EOF'\necho x > .claude/settings.json\nEOF\nbash /dev/fd/7",
+            "exec -- 7<<'EOF'\necho x > .claude/settings.json\nEOF\nbash /dev/fd/7",
+            "time exec 7<<'EOF'\necho x > .claude/settings.json\nEOF\nbash /dev/fd/7",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for Round-13 attack: {cmd:?}"
+            );
+        }
+
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.hook_readonly = true;
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload("eval \"echo $(pwd) $(echo '> /tmp/ro_pwned')\""),
+                &ro_cfg
+            ),
+            2
+        );
+    }
 }
