@@ -1753,6 +1753,10 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             i += 1;
             break;
         }
+        if word == "+" {
+            i += 1;
+            continue;
+        }
         if matches!(word, "--rcfile" | "--init-file") {
             if i + 1 < ws.len() {
                 rcfiles.push(ws[i + 1].clone());
@@ -1775,11 +1779,10 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             continue;
         }
         if is_shell_short_opts(word) {
-            let neg = word.starts_with('-');
-            if neg && word[1..].contains('c') {
+            if word[1..].contains('c') {
                 has_c = true;
             }
-            if neg && word[1..].contains('s') {
+            if word[1..].contains('s') {
                 from_stdin = true;
             }
             let o_count = word[1..]
