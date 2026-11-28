@@ -1149,23 +1149,14 @@ impl<'a> ParseCtx<'a> {
         let n = chars.len();
         let mut j = body_start;
         let mut depth = 0usize;
-        let mut in_sq = false;
         let mut in_dq = false;
+        let mut saw_lshift = false;
+        let mut saw_nl_after_lshift = false;
 
         while j < n {
             let ch = chars[j];
-            if ch == '\\' && !in_sq {
+            if ch == '\\' {
                 j += 2;
-                continue;
-            }
-            if in_sq {
-                if ch == '\n' {
-                    return Ok(false);
-                }
-                if ch == SQ {
-                    in_sq = false;
-                }
-                j += 1;
                 continue;
             }
             if in_dq {
@@ -1176,9 +1167,22 @@ impl<'a> ParseCtx<'a> {
                 continue;
             }
             if ch == SQ {
-                in_sq = true;
-                j += 1;
-                continue;
+                // Single quotes inside `((...))` / `$((...))` cannot be tracked identically
+                // across Bash arithmetic vs subshell quote rules (e.g. `((a['))']=1))` or
+                // `(( '$(...)' ))`), so refuse fail-closed rather than risking a quote desync.
+                return Err(
+                    "ambiguous single-quoted expression inside ((...)) arithmetic context"
+                        .to_string(),
+                );
+            }
+            if saw_nl_after_lshift && !ch.is_ascii_whitespace() && ch != ')' {
+                // Under POSIX `sh`, `((cmd <<EOF\n...\nEOF\n))` (including numeric delimiters
+                // like `<<1\n...\n1\n`) has heredoc body lines after the newline and before the
+                // closing `))`. Refuse/treat as nested subshell rather than arithmetic shift.
+                return Ok(false);
+            }
+            if ch == '\n' && saw_lshift {
+                saw_nl_after_lshift = true;
             }
             if ch == DQ {
                 in_dq = true;
@@ -1206,6 +1210,7 @@ impl<'a> ParseCtx<'a> {
                 if chars.get(k).is_some_and(|c| matches!(c, '\'' | '"' | '\\')) {
                     return Ok(false);
                 }
+                saw_lshift = true;
                 j += 2;
                 continue;
             }
@@ -2589,17 +2594,55 @@ impl<'a> ParseCtx<'a> {
         mut texts: Option<&mut Vec<String>>,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
         let mut written = BTreeMap::new();
-        let (parts, _) = self.expand(body, 0, 0, &mut written)?;
+        // Security/parser refusals from `expand` (ambiguous `((`, nesting depth, quote desync,
+        // bracketed shifts) must ALWAYS propagate fail-closed — only plain unclosed-quote/escape
+        // tokenization errors from inner `sh -c` strings fall back to `UNSPLIT_SENTINEL`.
+        let (parts, _) = match self.expand(body, 0, 0, &mut written) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.as_str(),
+                    "No closing quotation" | "No escaped character" | "unclosed ANSI-C quote"
+                ) =>
+            {
+                if let Some(ref mut out_texts) = texts {
+                    out_texts.push(format!("{UNSPLIT_SENTINEL}{body}"));
+                }
+                return Ok(vec![(
+                    "start".to_string(),
+                    body.split_whitespace().map(str::to_string).collect(),
+                )]);
+            }
+            Err(e) => return Err(e),
+        };
         let pairs = split_segments(&parts.join("\n"));
-        if let Some(ref mut out_texts) = texts {
-            for (_, seg) in &pairs {
-                out_texts.push(seg.clone());
+        let mut res = Vec::with_capacity(pairs.len());
+        let mut tokenized = Vec::with_capacity(pairs.len());
+        let mut tok_ok = true;
+        for (join, seg) in &pairs {
+            match try_tokenize_seg(seg) {
+                Ok((args, _)) => tokenized.push((join.clone(), args)),
+                Err(_) => {
+                    tok_ok = false;
+                    break;
+                }
             }
         }
-        let mut res = Vec::with_capacity(pairs.len());
-        for (join, seg) in pairs {
-            let (args, _) = try_tokenize_seg(&seg)?;
-            res.push((join, args));
+        if tok_ok {
+            if let Some(ref mut out_texts) = texts {
+                for (_, seg) in &pairs {
+                    out_texts.push(seg.clone());
+                }
+            }
+            res = tokenized;
+        } else {
+            if let Some(ref mut out_texts) = texts {
+                out_texts.push(format!("{UNSPLIT_SENTINEL}{body}"));
+            }
+            res.push((
+                "start".to_string(),
+                body.split_whitespace().map(str::to_string).collect(),
+            ));
         }
         Ok(res)
     }
@@ -2620,18 +2663,7 @@ impl<'a> ParseCtx<'a> {
         };
         if let Some(raw_body) = body {
             let expanded = self.expand_braces(&raw_body);
-            let pairs = match self.body_pairs(&expanded, texts.as_deref_mut()) {
-                Ok(p) => p,
-                Err(_) => {
-                    if let Some(ref mut out_texts) = texts {
-                        out_texts.push(format!("{UNSPLIT_SENTINEL}{expanded}"));
-                    }
-                    vec![(
-                        "start".to_string(),
-                        expanded.split_whitespace().map(str::to_string).collect(),
-                    )]
-                }
-            };
+            let pairs = self.body_pairs(&expanded, texts.as_deref_mut())?;
             for (_, inner) in pairs {
                 out.extend(self.views(&inner, depth + 1, texts.as_deref_mut())?);
             }

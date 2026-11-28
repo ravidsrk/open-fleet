@@ -760,29 +760,13 @@ fn resolve_standalone_doors(explicit: Option<PathBuf>) -> Option<PathBuf> {
     if explicit.is_some() {
         return explicit;
     }
-    if let Ok(root) = env::var("OPEN_FLEET_ROOT") {
-        let trimmed = root.trim();
-        if !trimmed.is_empty()
-            && PathBuf::from(trimmed)
-                .join("runtime/one-way-doors.json")
-                .is_file()
-        {
-            return None;
-        }
-    }
+    // Resolve default one-way-doors.json strictly through the trusted catalog chain
+    // (OPEN_FLEET_ROOT -> current_exe() checkout -> embedded catalog); never walk untrusted cwd.
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut cur: Option<&Path> = Some(cwd.as_path());
-    while let Some(dir) = cur {
-        if dir.join("runtime/one-way-doors.json").is_file() {
-            // Preserve repo-local runtime/one-way-doors.json when present in a checkout.
-            return None;
-        }
-        cur = dir.parent();
-    }
     if let Ok((catalog_root, _)) = of_install::resolve_catalog_root(&cwd) {
-        let embedded_doors = catalog_root.join("runtime/one-way-doors.json");
-        if embedded_doors.is_file() {
-            return Some(embedded_doors);
+        let doors_path = catalog_root.join("runtime/one-way-doors.json");
+        if doors_path.is_file() {
+            return Some(doors_path);
         }
     }
     None
@@ -2182,7 +2166,13 @@ mod tests {
             resolve_standalone_doors(Some(explicit.clone())),
             Some(explicit)
         );
-        // Inside the open-fleet checkout, repo-local runtime/one-way-doors.json is preserved (returns None).
-        assert_eq!(resolve_standalone_doors(None), None);
+        // Without explicit --doors, resolves strictly from the trusted catalog chain
+        // (never from an untrusted cwd).
+        let resolved = resolve_standalone_doors(None).expect("trusted doors path");
+        assert!(
+            resolved.ends_with("runtime/one-way-doors.json") && resolved.is_file(),
+            "unexpected doors path: {}",
+            resolved.display()
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Shared types, environment configuration, and JSON decision formatting for `of-hook`.
 
-use of_install::find_catalog_root;
+use of_install::find_trusted_catalog_root;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::env;
@@ -185,7 +185,7 @@ impl HookConfig {
     }
 }
 
-pub fn resolve_canonical_hook_script(cwd: &Path, current_exe: Option<&Path>) -> Option<PathBuf> {
+pub fn resolve_canonical_hook_script(_cwd: &Path, current_exe: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = non_empty_env("DH_SELF") {
         let pb = PathBuf::from(p);
         return Some(fs::canonicalize(&pb).unwrap_or(pb));
@@ -198,7 +198,7 @@ pub fn resolve_canonical_hook_script(cwd: &Path, current_exe: Option<&Path>) -> 
             }
         }
     }
-    if let Some(root) = find_catalog_root(cwd) {
+    if let Ok(Some(root)) = find_trusted_catalog_root() {
         let cand = root.join("runtime/scripts/deny-hook.sh");
         if cand.is_file() {
             return Some(fs::canonicalize(&cand).unwrap_or(cand));
@@ -219,7 +219,7 @@ pub fn resolve_canonical_hook_script(cwd: &Path, current_exe: Option<&Path>) -> 
 
 pub fn resolve_egress_sibling(
     dh_self: Option<&Path>,
-    cwd: &Path,
+    _cwd: &Path,
     current_exe: Option<&Path>,
     unit_worktree: Option<&str>,
 ) -> Option<PathBuf> {
@@ -253,7 +253,7 @@ pub fn resolve_egress_sibling(
             }
         }
     }
-    if let Some(root) = find_catalog_root(cwd) {
+    if let Ok(Some(root)) = find_trusted_catalog_root() {
         let cand = root.join("runtime/scripts/egress.py");
         if cand.is_file() {
             let real = fs::canonicalize(&cand).unwrap_or(cand);
