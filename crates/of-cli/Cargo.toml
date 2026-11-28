@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+hex.workspace = true
 of-catalog.workspace = true
 of-common.workspace = true
 of-floor.workspace = true
@@ -21,3 +22,5 @@ of-mcp.workspace = true
 of-verify.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

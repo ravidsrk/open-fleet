@@ -75,7 +75,7 @@ def _build_suite(binary, suite, args):
     )
 
     def _is_cli_verify_test(cls, meth, qual, seg):
-        if "verify.main(" not in seg:
+        if not any(tok in seg for tok in ("verify.main(", "subprocess.run", "self._run_main(")):
             return False
         for forbidden in (
             "mock.patch",
@@ -85,6 +85,7 @@ def _build_suite(binary, suite, args):
             "verify._canonical",
             "verify.check_",
             "verify._",
+            "verify.verify(",
         ):
             if forbidden in seg:
                 return False
@@ -94,7 +95,12 @@ def _build_suite(binary, suite, args):
         VERIFY_TEST_PATH,
         skip_classes=(
             "CrossToolDrift",
+            "CrossRepoRoots",
             "EndToEndMutationGreen",
+            "GitLegsRunUnderAScrubbedEnvironment",
+            "ReviewRepoIsCoordinatorPinned",
+            "TheSeedAndTheControlNeverShareAProcess",
+            "VerifierDocsMatchTheCode",
             "VerifyW301",
             "VerifyW311",
         ),

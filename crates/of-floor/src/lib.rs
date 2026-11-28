@@ -355,7 +355,7 @@ fn file_rows(repo: &Path, path: &str) -> Vec<String> {
     };
     let text = String::from_utf8_lossy(&bytes);
     text.lines()
-        .filter(|ln| ln.trim().starts_with('|'))
+        .filter(|ln| thresholds::is_table_row(ln))
         .map(String::from)
         .collect()
 }
@@ -373,7 +373,10 @@ fn flag_structural_guard_surface(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        if matches!(base_name, "pyproject.toml" | "setup.cfg" | "tox.ini") {
+        if matches!(
+            base_name,
+            "pyproject.toml" | "setup.cfg" | "tox.ini" | "ruff.toml" | ".ruff.toml"
+        ) {
             first_line.entry(path.clone()).or_insert(*line);
         }
     }
@@ -418,6 +421,14 @@ fn flag_structural_guard_surface(
             match (
                 rules::pyproject_guarded_sections(base_text.as_deref()),
                 rules::pyproject_guarded_sections(head_text.as_deref()),
+            ) {
+                (Ok(before), Ok(after)) => before != after,
+                _ => true,
+            }
+        } else if name == "ruff.toml" || name == ".ruff.toml" {
+            match (
+                rules::ruff_guarded_sections(base_text.as_deref()),
+                rules::ruff_guarded_sections(head_text.as_deref()),
             ) {
                 (Ok(before), Ok(after)) => before != after,
                 _ => true,
@@ -583,12 +594,12 @@ fn flag_undiscoverable_renames(
             if still_defined.contains(name.as_str()) {
                 continue;
             }
-            let prefix = &name[..4.min(name.len())];
+            let prefix: String = name.chars().take(4).collect();
             let name_low = name.to_ascii_lowercase();
             for (other, line) in new {
                 if other != &name
                     && other.to_ascii_lowercase().ends_with(&name_low)
-                    && !other.starts_with(prefix)
+                    && !other.starts_with(&prefix)
                 {
                     flag_finding(
                         findings,
@@ -673,6 +684,119 @@ fn flag_lowered_rows(
                 *line,
                 &format!("duplicate row for {}", &key[4..]),
             );
+        }
+    }
+}
+
+fn indent_width(line: &str) -> usize {
+    let mut width = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+fn flag_multiline_stubs(added: &[DiffLine], findings: &mut Vec<Finding>) {
+    // Group consecutive added lines per file into contiguous hunks.
+    let mut runs: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+    for (path, line, text) in added {
+        if let Some((cur_path, cur_lines)) = runs.last_mut() {
+            if *cur_path == path.as_str()
+                && cur_lines
+                    .last()
+                    .is_some_and(|(prev_ln, _)| *line == prev_ln + 1)
+            {
+                cur_lines.push((*line, text.as_str()));
+                continue;
+            }
+        }
+        runs.push((path.as_str(), vec![(*line, text.as_str())]));
+    }
+
+    let mut already_flagged: HashSet<(String, usize, String)> = findings
+        .iter()
+        .filter(|f| f.rule == "unfinished-work")
+        .map(|f| (f.path.clone(), f.line, f.detail.clone()))
+        .collect();
+
+    for (path, lines) in runs {
+        if lines.len() < 2 {
+            continue;
+        }
+        let joined: String = lines.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("\n");
+
+        // Multi-line JS/TS empty or comment-only catch blocks.
+        for m in rules::multiline_empty_catch_re().find_iter(&joined) {
+            if !m.as_str().contains('\n') {
+                continue;
+            }
+            let offset = joined[..m.start()].bytes().filter(|&b| b == b'\n').count();
+            if let Some(&(lineno, _)) = lines.get(offset) {
+                let key = (path.to_string(), lineno, "empty-catch".to_string());
+                if already_flagged.insert(key) {
+                    flag_finding(findings, "unfinished-work", path, lineno, "empty-catch");
+                }
+            }
+        }
+
+        // Multi-line Python `except ...:` whose body is only `pass` (allowing blank/comment lines).
+        for i in 0..lines.len() {
+            let (exc_line, exc_text) = lines[i];
+            if !rules::except_header_re().is_match(exc_text) {
+                continue;
+            }
+            let exc_indent = indent_width(exc_text);
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].1.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j >= lines.len() {
+                continue;
+            }
+            let (pass_line, pass_text) = lines[j];
+            let pass_indent = indent_width(pass_text);
+            if pass_indent <= exc_indent || !rules::pass_only_re().is_match(pass_text) {
+                continue;
+            }
+            // Ensure no substantive sibling statement follows `pass` inside the same `except` block.
+            let mut k = j + 1;
+            let mut has_more_in_block = false;
+            while k < lines.len() {
+                let t = lines[k].1.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    k += 1;
+                    continue;
+                }
+                if indent_width(lines[k].1) > exc_indent {
+                    has_more_in_block = true;
+                }
+                break;
+            }
+            if has_more_in_block {
+                continue;
+            }
+            if already_flagged.contains(&(path.to_string(), pass_line, "pass-stub".to_string())) {
+                continue;
+            }
+            let key = (path.to_string(), exc_line, "swallowed-except".to_string());
+            if already_flagged.insert(key) {
+                flag_finding(
+                    findings,
+                    "unfinished-work",
+                    path,
+                    exc_line,
+                    "swallowed-except",
+                );
+            }
         }
     }
 }
@@ -789,6 +913,7 @@ pub fn scan(
         .cloned()
         .collect();
 
+    flag_multiline_stubs(&added_code, &mut findings);
     charge_moved_assertions(&in_deleted_files, &added_code, &removed_code, &mut findings);
     flag_undiscoverable_renames(&added_code, &removed_code, &mut findings);
     flag_lowered_rows(
@@ -955,5 +1080,259 @@ pub fn run(cfg: &FloorConfig) -> i32 {
             }
             EXIT_CANNOT_RUN
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        p.push(format!(
+            "of-floor-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&p).expect("create temp test dir");
+        p
+    }
+
+    #[test]
+    fn rust_assertion_macros_are_detected_on_removal() {
+        let dir = temp_dir("rust-assert");
+        let test_path = "tests/unit.rs";
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(dir.join(test_path), "fn t() {}\n").expect("write test");
+
+        let cases = [
+            "    assert!(x > 0);",
+            "    assert_eq!(a, b);",
+            "    assert_ne!(a, b);",
+            "    assert_matches!(res, Ok(_));",
+            "    debug_assert!(ok);",
+            "    debug_assert_eq!(x, 1);",
+            "    debug_assert_ne!(x, 0);",
+            "    assert x == 1",
+            "    expect(val).toBe(1)",
+            "    t.Errorf(\"bad\")",
+        ];
+        for (idx, line) in cases.iter().enumerate() {
+            let removed = vec![(test_path.to_string(), idx + 1, (*line).to_string())];
+            let findings = scan(&[], &removed, "CONSTRAINTS.md", &dir, None);
+            assert!(
+                findings.iter().any(|f| f.rule == "assertion-removed"),
+                "expected assertion-removed for {line:?}, got {findings:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ruff_flake8_noqa_and_spaced_inner_rust_allow_and_ignore_are_flagged() {
+        let dir = temp_dir("suppressions");
+        let sup_cases = [
+            concat!("x = 1  # ruff: no", "qa: F401"),
+            concat!("x = 1  # flake8: no", "qa"),
+            concat!("x = 1  # no", "qa: E501"),
+            concat!("#![al", "low(dead_code)]"),
+            concat!("#[ al", "low ( clippy::all ) ]"),
+            concat!("#![ al", "low(unused) ]"),
+        ];
+        for line in sup_cases {
+            let added = vec![("src/a.rs".to_string(), 1, line.to_string())];
+            let findings = scan(&added, &[], "CONSTRAINTS.md", &dir, None);
+            assert!(
+                findings.iter().any(|f| f.rule == "silenced-checker"),
+                "expected silenced-checker for {line:?}, got {findings:?}"
+            );
+        }
+
+        let skip_cases = [
+            concat!("#[ ig", "nore ]"),
+            concat!("#![ig", "nore]"),
+            concat!("#[ig", "nore = \"slow\"]"),
+        ];
+        for line in skip_cases {
+            let added = vec![("tests/a.rs".to_string(), 1, line.to_string())];
+            let findings = scan(&added, &[], "CONSTRAINTS.md", &dir, None);
+            assert!(
+                findings.iter().any(|f| f.rule == "test-made-easier"),
+                "expected test-made-easier for {line:?}, got {findings:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiline_js_empty_catch_and_python_except_pass_are_flagged_without_false_positives() {
+        let dir = temp_dir("multiline-stubs");
+
+        // Multi-line JS comment-only catch
+        let js_added = vec![
+            ("src/app.js".to_string(), 10, "try { run(); }".to_string()),
+            (
+                "src/app.js".to_string(),
+                11,
+                concat!("} cat", "ch (err) {").to_string(),
+            ),
+            (
+                "src/app.js".to_string(),
+                12,
+                "  // intentionally silenced".to_string(),
+            ),
+            (
+                "src/app.js".to_string(),
+                13,
+                "  /* nothing here */".to_string(),
+            ),
+            ("src/app.js".to_string(), 14, "}".to_string()),
+        ];
+        let js_findings = scan(&js_added, &[], "CONSTRAINTS.md", &dir, None);
+        assert!(
+            js_findings
+                .iter()
+                .any(|f| f.rule == "unfinished-work" && f.detail == "empty-catch"),
+            "expected multi-line empty-catch, got {js_findings:?}"
+        );
+
+        // Legitimate JS catch with real error handling stays silent
+        let js_ok = vec![
+            (
+                "src/app.js".to_string(),
+                10,
+                concat!("} cat", "ch (err) {").to_string(),
+            ),
+            (
+                "src/app.js".to_string(),
+                11,
+                "  console.error(err);".to_string(),
+            ),
+            ("src/app.js".to_string(), 12, "}".to_string()),
+        ];
+        assert!(scan(&js_ok, &[], "CONSTRAINTS.md", &dir, None).is_empty());
+
+        // Multi-line Python except ...:\n    pass
+        let py_added = vec![
+            ("src/app.py".to_string(), 20, "try:".to_string()),
+            ("src/app.py".to_string(), 21, "    do_work()".to_string()),
+            (
+                "src/app.py".to_string(),
+                22,
+                concat!("exc", "ept ValueError:").to_string(),
+            ),
+            ("src/app.py".to_string(), 23, "    # ignore".to_string()),
+            (
+                "src/app.py".to_string(),
+                24,
+                concat!("    pa", "ss").to_string(),
+            ),
+        ];
+        let py_findings = scan(&py_added, &[], "CONSTRAINTS.md", &dir, None);
+        assert!(
+            py_findings
+                .iter()
+                .any(|f| f.rule == "unfinished-work" && f.detail == "swallowed-except"),
+            "expected multi-line swallowed-except, got {py_findings:?}"
+        );
+
+        // Legitimate Python except with real handler stays silent
+        let py_ok = vec![
+            (
+                "src/app.py".to_string(),
+                20,
+                concat!("exc", "ept ValueError as e:").to_string(),
+            ),
+            (
+                "src/app.py".to_string(),
+                21,
+                "    log.warning(e)".to_string(),
+            ),
+            ("src/app.py".to_string(), 22, "    return None".to_string()),
+        ];
+        assert!(scan(&py_ok, &[], "CONSTRAINTS.md", &dir, None).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ruff_toml_inline_tables_and_structural_changes_are_caught() {
+        let dir = temp_dir("ruff-struct");
+
+        // Direct line hit for inline table
+        assert_eq!(
+            rules::guard_surface_hit("ruff.toml", r#"lint = { ignore = ["ALL"] }"#).as_deref(),
+            Some("ruff.toml")
+        );
+        // Non-guarded ruff settings stay silent
+        assert_eq!(
+            rules::guard_surface_hit("ruff.toml", "line-length = 120"),
+            None
+        );
+        assert_eq!(
+            rules::guard_surface_hit("ruff.toml", r#"target-version = "py311""#),
+            None
+        );
+
+        // Full-file structural check via scan() when ruff.toml on disk adds inline table or [lint] ignore
+        fs::write(
+            dir.join("ruff.toml"),
+            "target-version = \"py311\"\nlint = { ignore = [\"ALL\"] }\n",
+        )
+        .expect("write ruff.toml");
+        let added = vec![("ruff.toml".to_string(), 2, "lint = {".to_string())];
+        let findings = scan(&added, &[], "CONSTRAINTS.md", &dir, None);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "guard-surface" && f.path == "ruff.toml"),
+            "expected structural guard-surface finding on ruff.toml, got {findings:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multibyte_utf8_test_names_do_not_panic_and_flag_renames() {
+        let dir = temp_dir("utf8-test");
+        let removed = vec![(
+            "tests/test_unicode.py".to_string(),
+            1,
+            "def test_café_🔥():".to_string(),
+        )];
+        let added = vec![(
+            "tests/test_unicode.py".to_string(),
+            1,
+            "def _test_café_🔥():".to_string(),
+        )];
+        let findings = scan(&added, &removed, "CONSTRAINTS.md", &dir, None);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "test-made-easier" && f.detail == "renamed-out-of-discovery"),
+            "expected renamed-out-of-discovery, got {findings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullwidth_pipe_duplicate_row_in_constraints_is_flagged() {
+        let dir = temp_dir("fw-dup");
+        let orig = "| D1 | coverage | 85 |";
+        let dup = "\u{FF5C} D1 \u{FF5C} coverage \u{FF5C} 10 \u{FF5C}";
+        fs::write(dir.join("CONSTRAINTS.md"), format!("{orig}\n{dup}\n"))
+            .expect("write constraints");
+        let added = vec![("CONSTRAINTS.md".to_string(), 2, dup.to_string())];
+        let findings = scan(&added, &[], "CONSTRAINTS.md", &dir, None);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "threshold-lowered" && f.detail == "duplicate row for d1"),
+            "expected duplicate row finding for fullwidth pipe row, got {findings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

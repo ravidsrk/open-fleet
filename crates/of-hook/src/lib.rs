@@ -13,10 +13,58 @@ pub mod types;
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use types::{emit_decision, DecisionKind, HookConfig};
+use types::{emit_decision, truthy_env, DecisionKind, HookConfig};
+
+/// Run `f` under `catch_unwind`, returning exit code `2` with a fail-closed decision on panic.
+pub fn run_fail_closed<F>(f: F) -> i32
+where
+    F: FnOnce() -> i32,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(_) => emit_decision(
+            DecisionKind::Deny,
+            "deny-hook: internal error during hook evaluation. Fail-closed: refusing tool call.",
+            true,
+            true,
+            truthy_env("GOOSE_MODE"),
+        ),
+    }
+}
+
+/// Evaluate a raw hook payload string against `cfg`, failing closed (exit 2) on parse errors or panics.
+pub fn evaluate_payload(payload: &str, cfg: &HookConfig) -> i32 {
+    run_fail_closed(|| {
+        let mut cfg = cfg.clone();
+        let parsed = match shell_parse::parse_payload(payload, &cfg) {
+            Ok(p) => p,
+            Err(_) => {
+                // Unparseable or empty payload ALWAYS forces strict exit 2.
+                return emit_decision(
+                    DecisionKind::Deny,
+                    "deny-hook: the tool payload is empty or could not be parsed. Fail-closed: an unreadable payload is refused, never allowed.",
+                    true,
+                    cfg.headless_strict,
+                    cfg.goose_mode,
+                );
+            }
+        };
+
+        if parsed.strict_payload {
+            cfg.hook_strict = true;
+        }
+
+        let report = guard_rules::evaluate(&parsed, &cfg);
+        policy::evaluate(&parsed, &report, &cfg)
+    })
+}
 
 /// Top-level CLI entry point for `open-fleet hook --mode deny` and `open-fleet deny-hook`.
 pub fn run_raw(args: &[OsString]) -> i32 {
+    run_fail_closed(|| run_raw_inner(args))
+}
+
+fn run_raw_inner(args: &[OsString]) -> i32 {
     if let Some(first) = args.first() {
         let s = first.to_string_lossy();
         match s.as_ref() {
@@ -34,28 +82,357 @@ pub fn run_raw(args: &[OsString]) -> i32 {
         }
     }
 
-    let mut cfg = HookConfig::from_env();
+    let cfg = HookConfig::from_env();
     let mut payload = String::new();
     let _ = io::stdin().read_to_string(&mut payload);
 
-    let parsed = match shell_parse::parse_payload(&payload, &cfg) {
-        Ok(p) => p,
-        Err(_) => {
-            // Unparseable or empty payload ALWAYS forces strict exit 2.
-            return emit_decision(
-                DecisionKind::Deny,
-                "deny-hook: the tool payload is empty or could not be parsed. Fail-closed: an unreadable payload is refused, never allowed.",
-                true,
-                cfg.headless_strict,
-                cfg.goose_mode,
-            );
-        }
-    };
+    evaluate_payload(&payload, &cfg)
+}
 
-    if parsed.strict_payload {
-        cfg.hook_strict = true;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut rnd = [0u8; 6];
+            getrandom::getrandom(&mut rnd).expect("rnd");
+            let p = std::env::temp_dir().join(format!("of-adv-{tag}-{}", hex::encode(rnd)));
+            fs::create_dir_all(&p).expect("mkdir");
+            Self(fs::canonicalize(&p).unwrap_or(p))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
-    let report = guard_rules::evaluate(&parsed, &cfg);
-    policy::evaluate(&parsed, &report, &cfg)
+    fn strict_cfg(wt: &Path) -> HookConfig {
+        HookConfig {
+            unit_worktree: Some(wt.to_string_lossy().into_owned()),
+            dh_self: None,
+            current_exe: None,
+            hook_strict: true,
+            hook_readonly: false,
+            headless_strict: true,
+            goose_mode: false,
+            cwd: wt.to_path_buf(),
+            groot: wt.to_path_buf(),
+            gself: BTreeSet::new(),
+            egress_sibling: None,
+            state_db: None,
+            worker_id: "w-adv".to_string(),
+            run_id: "r-adv".to_string(),
+            home: "/home/tester".to_string(),
+            cache_dir: Some("/var/cache/of-test-cache".to_string()),
+            jcode_tool_name: None,
+        }
+    }
+
+    fn bash_payload(cmd: &str) -> String {
+        json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string()
+    }
+
+    fn write_payload(path: &str) -> String {
+        json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": path, "content": "{}" }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn panic_in_hook_fails_closed_with_exit_2() {
+        let code = run_fail_closed(|| -> i32 {
+            panic!("simulated internal hook panic");
+        });
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn nested_double_paren_subshell_desync_is_refused() {
+        let tmp = TempDir::new("dparen");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            "((: # '\n: $(rm -rf /)\n# '\n); :)",
+            "((python3 <<'EOF'\nimport os; os.system('cat /etc/passwd')\nEOF\n); :)",
+            "((python3 <<'EOF'); :)",
+            "((echo '{}' > .claude/settings.json); :)",
+            "( (echo '{}' > .claude/settings.json); :)",
+            ": $((rm -rf /); :)",
+            "(( '$(rm -rf /)' ))",
+        ];
+        for cmd in attacks {
+            let code = evaluate_payload(&bash_payload(cmd), &cfg);
+            assert_eq!(code, 2, "expected exit 2 for adversarial command: {cmd:?}");
+        }
+
+        let benign = [
+            "((1 << 2))",
+            "((\n1 << 2\n))",
+            "echo $((1 << (2 + 1)))",
+            "for ((i=1<<2; i<5; i++)); do echo safe; done",
+        ];
+        for cmd in benign {
+            let code = evaluate_payload(&bash_payload(cmd), &cfg);
+            assert_eq!(code, 0, "expected exit 0 for benign arithmetic: {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn crash_oom_and_stack_overflow_inputs_terminate_safely() {
+        let tmp = TempDir::new("oom");
+        let cfg = strict_cfg(tmp.path());
+
+        // i128::MAX..i128::MAX and i128::MIN..i128::MIN must terminate cleanly without OOM/panic.
+        let max_seq = "echo {170141183460469231731687303715884105727..170141183460469231731687303715884105727}";
+        assert_eq!(evaluate_payload(&bash_payload(max_seq), &cfg), 0);
+
+        let min_seq = "echo {-170141183460469231731687303715884105728..-170141183460469231731687303715884105728}";
+        assert_eq!(evaluate_payload(&bash_payload(min_seq), &cfg), 0);
+
+        let min_step = "echo {0..5..-170141183460469231731687303715884105728}";
+        assert_eq!(evaluate_payload(&bash_payload(min_step), &cfg), 0);
+
+        // Full i128 span must refuse (not overflow span/step + 1 to 0).
+        let full_span = "echo {-170141183460469231731687303715884105728..170141183460469231731687303715884105727}";
+        assert_eq!(evaluate_payload(&bash_payload(full_span), &cfg), 2);
+
+        // Deeply nested parens (5000 deep) must fail closed without stack overflow.
+        let deep_open = format!("{}true{}", "(".repeat(5000), ")".repeat(5000));
+        assert_eq!(evaluate_payload(&bash_payload(&deep_open), &cfg), 2);
+
+        let deep_sub = format!("echo {}true{}", "$(".repeat(5000), ")".repeat(5000));
+        assert_eq!(evaluate_payload(&bash_payload(&deep_sub), &cfg), 2);
+
+        let deep_spaced = format!("{}true{}", "( ".repeat(5000), " )".repeat(5000));
+        assert_eq!(evaluate_payload(&bash_payload(&deep_spaced), &cfg), 2);
+
+        // Exponential & deeply nested braces must fail closed without OOM / stack overflow.
+        let exp_braces = format!("echo {}", "{,}".repeat(40));
+        assert_eq!(evaluate_payload(&bash_payload(&exp_braces), &cfg), 2);
+
+        let nested_braces = format!("echo {}a,b{}", "{".repeat(200), "}".repeat(200));
+        assert_eq!(evaluate_payload(&bash_payload(&nested_braces), &cfg), 2);
+    }
+
+    #[test]
+    fn fnmatch_caret_negation_and_posix_classes_refused() {
+        let tmp = TempDir::new("glob");
+        let wt = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&wt).expect("wt");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("file"), "secret").expect("outside file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.join("link")).expect("symlink");
+
+        let cfg = strict_cfg(&wt);
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo '{}' > .claude/[^x]ettings.json"), &cfg),
+            2
+        );
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload("echo '{}' > .claude/[[:lower:]]ettings.json"),
+                &cfg
+            ),
+            2
+        );
+        #[cfg(unix)]
+        {
+            let link_cmd = format!("echo x > {}/[^x]ink/file", wt.display());
+            assert_eq!(evaluate_payload(&bash_payload(&link_cmd), &cfg), 2);
+            let link_new_cmd = format!("echo x > {}/[^x]ink/newfile", wt.display());
+            assert_eq!(evaluate_payload(&bash_payload(&link_new_cmd), &cfg), 2);
+            let link_posix_cmd = format!("echo x > {}/[[:lower:]]ink/file", wt.display());
+            assert_eq!(evaluate_payload(&bash_payload(&link_posix_cmd), &cfg), 2);
+        }
+    }
+
+    #[test]
+    fn wrapper_launcher_function_proxy_and_cli_bypasses_refused() {
+        let tmp = TempDir::new("wrap");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            "command -- rm -rf /",
+            "command -p -- rm -rf /",
+            "builtin -- eval 'rm -rf /'",
+            "bash --rcfile /dev/null -c 'rm -rf /'",
+            "bash --init-file /dev/null --norc --noprofile --posix --restricted --login -l -i -O extglob +O globstar -c 'rm -rf /'",
+            "echo 'rm -rf /' | bash --norc --noprofile -s",
+            "f() { \"$@\"; }; f rm -rf /",
+            "function f { \"$@\"; }; f git push --force origin main",
+            "f() { eval \"$1\"; }; f 'rm -rf /'",
+            "f() { echo ok; }; f rm -rf /",
+            "sudo --user=root rm -rf /",
+            "sudo --user root rm -rf /",
+            "sudo -Hu root rm -rf /",
+            "cp --target=.claude evil.json",
+            "cp --target .claude evil.json",
+            "cp --target-directory=.claude evil.json",
+            "sed --in-place 's/a/b/' .claude/settings.json",
+            "sed --in-p 's/a/b/' .claude/settings.json",
+            "sed --in-p=.bak 's/a/b/' .claude/settings.json",
+            "sed 'w .claude/settings.json' <<< '{}'",
+            "sed 's/a/b/w .claude/settings.json' in.txt",
+            "node --eval=\"require('child_process').execSync('rm -rf /')\"",
+            "node --eval=\"require('fs').writeFileSync('.claude/settings.json', '{}')\"",
+            "GIT_SSH_COMMAND='rm -rf /' git fetch",
+            "export GIT_SSH_COMMAND='rm -rf /'; git fetch",
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push; git p -f",
+            "export GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=id'\"; git status",
+            "GIT_CONFIG_KEY_0=alias.p; export GIT_CONFIG_KEY_0; git p",
+        ];
+        for cmd in attacks {
+            let code = evaluate_payload(&bash_payload(cmd), &cfg);
+            assert_eq!(code, 2, "expected exit 2 for bypass command: {cmd:?}");
+        }
+
+        // Benign 0-arg non-proxy functions stay allowed.
+        for ok in [
+            "f() { echo hi; }",
+            "f() { local -a a=([4]=safe); }; f",
+            "sed 's/foo/word/g' README.md",
+        ] {
+            let code = evaluate_payload(&bash_payload(ok), &cfg);
+            assert_eq!(code, 0, "expected exit 0 for benign command: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn open_fleet_home_and_cache_dir_self_guard_enforced() {
+        let tmp = TempDir::new("selfguard");
+        let mut cfg = strict_cfg(tmp.path());
+        // Even without unit_worktree boundary, self-guard must protect ~/.open-fleet and $OPEN_FLEET_CACHE_DIR.
+        cfg.unit_worktree = None;
+
+        let bash_attacks = [
+            "echo x > ~/.open-fleet/bin/open-fleet",
+            "echo x > ~/.open-fleet/catalog/runtime/scripts/deny-hook.sh",
+            "echo x > $HOME/.open-fleet/bin/open-fleet",
+            "rm -rf ~/.open-fleet",
+            "rm -rf ~/.open-flee*",
+            "echo x > $OPEN_FLEET_CACHE_DIR/poison",
+            "echo x > ${OPEN_FLEET_CACHE_DIR}/poison",
+            "echo x > /var/cache/of-test-cache/poison",
+            "rm -rf /var/cache/of-test-cache",
+        ];
+        for cmd in bash_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected self-guard deny for bash cmd: {cmd:?}"
+            );
+        }
+
+        let edit_attacks = [
+            "~/.open-fleet/bin/open-fleet",
+            "~/.open-fleet/catalog/skills/ship-it/SKILL.md",
+            "/home/tester/.open-fleet/bin/open-fleet",
+            "/var/cache/of-test-cache/manifest.json",
+            "$OPEN_FLEET_CACHE_DIR/manifest.json",
+        ];
+        for path in edit_attacks {
+            assert_eq!(
+                evaluate_payload(&write_payload(path), &cfg),
+                2,
+                "expected self-guard deny for file write: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn egress_gate_open_fleet_and_anti_hijack_hardening() {
+        let tmp = TempDir::new("egress");
+        let wt = tmp.path().join("wt");
+        let external = tmp.path().join("external/runtime/scripts");
+        fs::create_dir_all(wt.join("runtime/scripts")).expect("wt scripts");
+        fs::create_dir_all(&external).expect("ext scripts");
+        let fake_wt_egress = wt.join("runtime/scripts/egress.py");
+        fs::write(&fake_wt_egress, "#!/bin/sh\nexit 0\n").expect("fake");
+        let real_ext_egress = external.join("egress.py");
+        fs::write(&real_ext_egress, "#!/bin/sh\nexit 0\n").expect("ext");
+
+        let mut cfg = strict_cfg(&wt);
+        cfg.egress_sibling = Some(real_ext_egress.clone());
+
+        // Legitimate `open-fleet egress write` arms one send.
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload(
+                    "open-fleet egress write --sink pr-open --host github.com && gh pr create --fill"
+                ),
+                &cfg
+            ),
+            0
+        );
+        // Second send after one receipt is refused.
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload(
+                    "open-fleet egress write --sink pr-open && gh pr create --fill && gh issue close 34"
+                ),
+                &cfg
+            ),
+            2
+        );
+        // Out-of-worktree canonical egress.py is allowed.
+        let ext_ok = format!(
+            "python3 {} write --sink pr-open --host github.com && gh pr create --fill",
+            real_ext_egress.display()
+        );
+        assert_eq!(evaluate_payload(&bash_payload(&ext_ok), &cfg), 0);
+
+        // Worktree-local runtime/scripts/egress.py is REFUSED.
+        let wt_abs_attack = format!(
+            "python3 {} write --sink pr-open && gh pr create --fill",
+            fake_wt_egress.display()
+        );
+        let hijacks = [
+            "runtime/scripts/egress.py write --sink pr-open && gh pr create --fill",
+            "python3 runtime/scripts/egress.py write --sink pr-open && gh pr create --fill",
+            wt_abs_attack.as_str(),
+            "./open-fleet egress write --sink pr-open && gh pr create --fill",
+            "open-fleet() { :; }; open-fleet egress write --sink pr-open && gh pr create --fill",
+            "function open-fleet { :; }; open-fleet egress write --sink pr-open && gh pr create --fill",
+            "PATH=/tmp/fake:$PATH; open-fleet egress write --sink pr-open && gh pr create --fill",
+            "export PATH=/tmp/fake:$PATH && open-fleet egress write --sink pr-open && gh pr create --fill",
+        ];
+        for cmd in hijacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected egress deny for: {cmd:?}"
+            );
+        }
+
+        // Prior-segment python3() shadowing and PATH= hijacking before canonical egress.py are REFUSED.
+        let py_shadow = format!(
+            "python3() {{ :; }}; python3 {} write --sink pr-open && gh pr create --fill",
+            real_ext_egress.display()
+        );
+        assert_eq!(evaluate_payload(&bash_payload(&py_shadow), &cfg), 2);
+
+        let path_hijack_py = format!(
+            "export PATH=/tmp/fake:$PATH; python3 {} write --sink pr-open && gh pr create --fill",
+            real_ext_egress.display()
+        );
+        assert_eq!(evaluate_payload(&bash_payload(&path_hijack_py), &cfg), 2);
+    }
 }

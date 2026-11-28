@@ -651,8 +651,14 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-def _resolve_native_engine(root: Path) -> Path | None:
-    """Locate the native Rust `open-fleet` binary unless OPEN_FLEET_ENGINE=python."""
+def _resolve_native_engine(root: Path | None = None) -> Path | None:
+    """Locate the native Rust `open-fleet` binary unless OPEN_FLEET_ENGINE=python.
+
+    Never executes `<untrusted_root>/target/release/open-fleet` discovered from cwd/repo;
+    only accepts an explicit `OPEN_FLEET_BIN` or a build sitting beside this installed
+    `open_fleet` package itself.
+    """
+    _ = root  # Untrusted cwd/repo roots are never searched for executables.
     if os.environ.get("OPEN_FLEET_ENGINE", "").strip().lower() == "python":
         return None
     ext = ".exe" if os.name == "nt" else ""
@@ -661,7 +667,9 @@ def _resolve_native_engine(root: Path) -> Path | None:
         cand = Path(explicit).expanduser()
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
-    local = root / "target" / "release" / f"open-fleet{ext}"
+        return None
+    pkg_root = Path(__file__).resolve().parent.parent
+    local = pkg_root / "target" / "release" / f"open-fleet{ext}"
     if local.is_file() and os.access(local, os.X_OK):
         return local
     return None
@@ -701,12 +709,19 @@ def _maybe_exec_native(argv: list[str]) -> int | None:
     """Delegate matching CLI invocations directly to the native Rust engine binary."""
     if not argv or argv[0] not in _NATIVE_DIRECT_VERBS:
         return None
-    root = find_catalog_root()
-    native = _resolve_native_engine(root)
+    pkg_root = Path(__file__).resolve().parent.parent
+    native = _resolve_native_engine(pkg_root)
     if native is None:
         return None
     env = dict(os.environ)
-    env.setdefault("OPEN_FLEET_ROOT", str(root))
+    if (
+        "OPEN_FLEET_ROOT" not in env
+        and (pkg_root / "skills").is_dir()
+        and (pkg_root / "playbooks").is_dir()
+        and (pkg_root / "runtime" / "quarantine.json").is_file()
+        and (pkg_root / "runtime" / "providers" / "capabilities.json").is_file()
+    ):
+        env["OPEN_FLEET_ROOT"] = str(pkg_root)
     proc = subprocess.run([str(native), *argv], env=env)
     return proc.returncode
 

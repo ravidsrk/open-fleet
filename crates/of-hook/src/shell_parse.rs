@@ -3,12 +3,13 @@
 
 use crate::shlex_util::{
     basename, canon_interp, coarse_writes_raw, expanduser, gh_alias_detail, git_bodies, home_path,
-    is_awk, is_blank, is_env_assign, is_ident, is_keyword, is_receipt_launcher, is_send_words,
-    is_wrapper_word, is_write_redirect_op, launcher_spec, operands, patch_targets, peel_busybox,
-    peel_launcher, peel_shell, peel_sudo, peel_wrapper, plain_words, policy_word, posix_normpath,
-    sh_home_path, shlex_join, shlex_split, split_env_string, split_segments,
-    try_command_words_with_assigns, try_is_send_words, try_shell_tokens, try_tokenize_seg,
-    wrapper_operands, PeelMode, RedirFd, ShellToken, AWKS, SHELLS,
+    is_awk, is_blank, is_env_assign, is_ident, is_keyword, is_receipt_launcher,
+    is_sed_in_place_long, is_send_words, is_wrapper_word, is_write_redirect_op, launcher_spec,
+    operands, parse_shell_invocation, patch_targets, peel_busybox, peel_launcher, peel_shell,
+    peel_sudo, peel_wrapper, peel_wrapper_word, plain_words, policy_word, posix_normpath,
+    sed_scripts, sed_write_targets, sh_home_path, shlex_join, shlex_split, split_env_string,
+    split_segments, try_command_words_with_assigns, try_is_send_words, try_shell_tokens,
+    try_tokenize_seg, wrapper_operands, PeelMode, RedirFd, ShellToken, AWKS, SHELLS,
 };
 use crate::types::{CommandView, HookConfig, ParsedPayload, RoWriteKind, QNL, UNSPLIT_SENTINEL};
 use regex::{Captures, NoExpand, Regex};
@@ -27,6 +28,8 @@ const REPLACED_MARK: &str = "\0replaced\0";
 
 const BRACE_CAP: usize = 512;
 const BRACE_TOTAL: isize = 4096;
+const MAX_BRACE_DEPTH: usize = 32;
+const MAX_PARSE_DEPTH: usize = 64;
 
 const SHELL_TOOLS: &[&str] = &[
     "Bash",
@@ -325,22 +328,22 @@ fn seq_items(body: &str) -> Result<Option<Vec<String>>, String> {
 
         let lo: i128 = m1.parse().map_err(|_| cap_err())?;
         let hi: i128 = m2.parse().map_err(|_| cap_err())?;
-        let step_abs: i128 = match m3 {
+        let step_abs: u128 = match m3 {
             Some(s) => {
                 let parsed: i128 = s.parse().map_err(|_| cap_err())?;
                 if parsed == 0 {
                     1
                 } else {
-                    parsed.abs()
+                    parsed.unsigned_abs()
                 }
             }
             None => 1,
         };
         let span = hi.abs_diff(lo);
-        if span / step_abs.unsigned_abs() + 1 > BRACE_CAP as u128 {
+        if span / step_abs >= BRACE_CAP as u128 {
             return Err(cap_err());
         }
-        let step = if lo <= hi { step_abs } else { -step_abs };
+        let ascending = lo <= hi;
         let padded = [m1, m2].iter().any(|x| {
             let s = x.trim_start_matches('-');
             s.len() > 1 && s.starts_with('0')
@@ -353,13 +356,23 @@ fn seq_items(body: &str) -> Result<Option<Vec<String>>, String> {
                 out.push(format!("{v:0width$}"));
             } else {
                 let w = width.saturating_sub(1);
-                let abs_v = -v;
+                let abs_v = v.unsigned_abs();
                 out.push(format!("-{abs_v:0w$}"));
             }
-            let next = v + step;
-            if (step > 0 && next > hi) || (step < 0 && next < hi) {
-                break;
+            if out.len() > BRACE_CAP {
+                return Err(cap_err());
             }
+            let next = if ascending {
+                match v.checked_add_unsigned(step_abs) {
+                    Some(n) if n <= hi => n,
+                    _ => break,
+                }
+            } else {
+                match v.checked_sub_unsigned(step_abs) {
+                    Some(n) if n >= hi => n,
+                    _ => break,
+                }
+            };
             v = next;
         }
         return Ok(Some(out));
@@ -371,7 +384,7 @@ fn seq_items(body: &str) -> Result<Option<Vec<String>>, String> {
         let step_abs: i32 = match caps.get(3).map(|m| m.as_str()) {
             Some(s) => match s.parse::<i128>() {
                 Ok(0) => 1,
-                Ok(v) => v.abs().min(1000) as i32,
+                Ok(v) => v.unsigned_abs().min(1000) as i32,
                 Err(_) => 1000,
             },
             None => 1,
@@ -421,6 +434,9 @@ fn brace_group(chars: &[char], i: usize) -> Result<Option<(usize, Vec<String>)>,
             continue;
         } else if ch == '{' {
             depth += 1;
+            if depth > MAX_BRACE_DEPTH {
+                return Err(format!("brace nesting depth exceeds {MAX_BRACE_DEPTH}"));
+            }
         } else if ch == '}' {
             depth = depth.saturating_sub(1);
             if depth == 0 {
@@ -447,7 +463,14 @@ fn brace_group(chars: &[char], i: usize) -> Result<Option<(usize, Vec<String>)>,
     }
 }
 
-fn brace_word(word: &str, budget: &mut isize) -> Result<Vec<String>, String> {
+fn brace_word(word: &str, budget: &mut isize, depth: usize) -> Result<Vec<String>, String> {
+    if depth > MAX_BRACE_DEPTH {
+        return Err(format!("brace nesting depth exceeds {MAX_BRACE_DEPTH}"));
+    }
+    *budget -= 1;
+    if *budget < 0 {
+        return Err(format!("more than {BRACE_CAP} words from one word"));
+    }
     let chars: Vec<char> = word.chars().collect();
     let n = chars.len();
     let mut i = 0;
@@ -470,12 +493,15 @@ fn brace_word(word: &str, budget: &mut isize) -> Result<Vec<String>, String> {
             continue;
         } else if ch == '{' {
             if let Some((end, items)) = brace_group(&chars, i)? {
+                if items.len() > BRACE_CAP {
+                    return Err(format!("more than {BRACE_CAP} words from one word"));
+                }
                 let prefix: String = chars[..i].iter().collect();
                 let suffix: String = chars[end + 1..].iter().collect();
                 let mut out = Vec::new();
                 for item in items {
                     let combined = format!("{item}{suffix}");
-                    for rest in brace_word(&combined, budget)? {
+                    for rest in brace_word(&combined, budget, depth + 1)? {
                         out.push(format!("{prefix}{rest}"));
                         *budget -= 1;
                         if out.len() > BRACE_CAP || *budget < 0 {
@@ -563,7 +589,7 @@ fn brace_expand_text(text: &str) -> Result<String, String> {
         }
 
         if word.contains('{') && word.contains('}') && !in_test {
-            let expanded = brace_word(&word, &mut budget)?;
+            let expanded = brace_word(&word, &mut budget, 0)?;
             let mut rendered = Vec::new();
             for w in expanded {
                 if w.is_empty() {
@@ -909,6 +935,8 @@ struct ScopeOpts {
     nest: usize,
     dir_changed: bool,
     wrote_egress: bool,
+    path_hijacked: bool,
+    egress_shadowed: bool,
 }
 
 fn realpath_lexical(path: &Path) -> PathBuf {
@@ -988,7 +1016,6 @@ fn which_exec(name: &str) -> Option<PathBuf> {
 struct ParseCtx<'a> {
     cfg: &'a HookConfig,
     egress_sibling_real: Option<PathBuf>,
-    egress_sibling_bytes: Option<Vec<u8>>,
     sub_texts: Vec<String>,
     brace_refusal: Option<String>,
     assigned: BTreeMap<String, BTreeSet<String>>,
@@ -996,6 +1023,7 @@ struct ParseCtx<'a> {
     fed_interp: Vec<String>,
     fed_blind: Vec<String>,
     flow_out: HashMap<FlowOutKey, Option<String>>,
+    scan_depth: usize,
 }
 
 impl<'a> ParseCtx<'a> {
@@ -1005,11 +1033,9 @@ impl<'a> ParseCtx<'a> {
             .as_ref()
             .filter(|p| p.is_file())
             .map(|p| realpath_lexical(p));
-        let egress_sibling_bytes = egress_sibling_real.as_ref().and_then(|p| fs::read(p).ok());
         Self {
             cfg,
             egress_sibling_real,
-            egress_sibling_bytes,
             sub_texts: Vec::new(),
             brace_refusal: None,
             assigned: BTreeMap::new(),
@@ -1017,6 +1043,7 @@ impl<'a> ParseCtx<'a> {
             fed_interp: Vec::new(),
             fed_blind: Vec::new(),
             flow_out: HashMap::new(),
+            scan_depth: 0,
         }
     }
 
@@ -1093,7 +1120,131 @@ impl<'a> ParseCtx<'a> {
         Ok(out)
     }
 
+    fn is_preceded_by_for(chars: &[char], idx: usize) -> bool {
+        let mut k = idx;
+        while k > 0 && matches!(chars[k - 1], ' ' | '\t' | '\n') {
+            k -= 1;
+        }
+        if k < 3 {
+            return false;
+        }
+        if chars[k - 3] == 'f' && chars[k - 2] == 'o' && chars[k - 1] == 'r' {
+            k == 3
+                || matches!(
+                    chars[k - 4],
+                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | '{'
+                )
+        } else {
+            false
+        }
+    }
+
+    /// Verify that `((` or `$((` starting at `body_start` is a genuine Bash arithmetic construct
+    /// closing cleanly with `))` rather than an ambiguous nested subshell `( (...) ... )`.
+    fn classify_arith_paren(
+        chars: &[char],
+        body_start: usize,
+        allow_semi: bool,
+    ) -> Result<bool, String> {
+        let n = chars.len();
+        let mut j = body_start;
+        let mut depth = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+
+        while j < n {
+            let ch = chars[j];
+            if ch == '\\' && !in_sq {
+                j += 2;
+                continue;
+            }
+            if in_sq {
+                if ch == '\n' {
+                    return Ok(false);
+                }
+                if ch == SQ {
+                    in_sq = false;
+                }
+                j += 1;
+                continue;
+            }
+            if in_dq {
+                if ch == DQ {
+                    in_dq = false;
+                }
+                j += 1;
+                continue;
+            }
+            if ch == SQ {
+                in_sq = true;
+                j += 1;
+                continue;
+            }
+            if ch == DQ {
+                in_dq = true;
+                j += 1;
+                continue;
+            }
+            if ch == '#'
+                && depth == 0
+                && (j == body_start
+                    || matches!(chars[j - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '('))
+            {
+                return Ok(false);
+            }
+            if ch == ';' && depth == 0 && !allow_semi {
+                return Ok(false);
+            }
+            if starts_with_chars(chars, j, "<<") && !starts_with_chars(chars, j, "<<<") {
+                let mut k = j + 2;
+                if chars.get(k) == Some(&'-') {
+                    k += 1;
+                }
+                while k < n && is_blank(chars[k]) {
+                    k += 1;
+                }
+                if chars.get(k).is_some_and(|c| matches!(c, '\'' | '"' | '\\')) {
+                    return Ok(false);
+                }
+                j += 2;
+                continue;
+            }
+            if ch == '(' {
+                depth += 1;
+                if depth > MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
+                    ));
+                }
+            } else if ch == ')' {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    return Ok(chars.get(j + 1) == Some(&')'));
+                }
+            }
+            j += 1;
+        }
+        Ok(false)
+    }
+
     fn substitution_bodies(&mut self, text: &str, opts: SubScanOpts) -> Result<SubResult, String> {
+        if self.scan_depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
+            ));
+        }
+        self.scan_depth += 1;
+        let res = self.substitution_bodies_inner(text, opts);
+        self.scan_depth -= 1;
+        res
+    }
+
+    fn substitution_bodies_inner(
+        &mut self,
+        text: &str,
+        opts: SubScanOpts,
+    ) -> Result<SubResult, String> {
         let mut chars: Vec<char> = text.chars().collect();
         let mut n = chars.len();
         let source_length = n;
@@ -1115,6 +1266,7 @@ impl<'a> ParseCtx<'a> {
         let mut in_dq = false;
         let mut ansi = false;
         let mut paren_level = 1usize;
+        let mut bare_paren_depth = 0usize;
         let mut line_start = 0usize;
         let mut surface_start = 0usize;
         let mut brackets = 0usize;
@@ -1333,14 +1485,22 @@ impl<'a> ParseCtx<'a> {
                 }
             }
 
-            if ch == '$' && chars.get(i + 1) == Some(&SQ) && !in_sq && !in_dq && !param_quoted {
+            let in_arith = contexts.last().is_some_and(|c| c.open == '(');
+
+            if ch == '$'
+                && chars.get(i + 1) == Some(&SQ)
+                && !in_sq
+                && !in_dq
+                && !param_quoted
+                && !in_arith
+            {
                 in_sq = true;
                 ansi = true;
                 i += 2;
                 continue;
             }
 
-            if ch == SQ && !in_dq && !param_quoted {
+            if ch == SQ && !in_dq && !param_quoted && !in_arith {
                 in_sq = !in_sq;
                 ansi = false;
             } else if ch == DQ && !in_sq {
@@ -1377,6 +1537,11 @@ impl<'a> ParseCtx<'a> {
                 && ch == '$'
                 && chars.get(i + 1).is_some_and(|c| matches!(c, '{' | '['))
             {
+                if contexts.len() >= MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "shell expansion nesting exceeds limit ({MAX_PARSE_DEPTH})"
+                    ));
+                }
                 let opening = chars[i + 1];
                 let parent_quoted = contexts
                     .last()
@@ -1406,6 +1571,17 @@ impl<'a> ParseCtx<'a> {
                 i += 2;
                 continue;
             } else if !in_sq && starts_with_chars(&chars, i, "$((") {
+                if !Self::classify_arith_paren(&chars, i + 3, false)? {
+                    return Err(
+                        "ambiguous '$((' construct; separate nested subshells with a space '$( ('"
+                            .to_string(),
+                    );
+                }
+                if contexts.len() >= MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "shell expansion nesting exceeds limit ({MAX_PARSE_DEPTH})"
+                    ));
+                }
                 contexts.push(ExpContext {
                     open: '(',
                     close: ')',
@@ -1423,6 +1599,18 @@ impl<'a> ParseCtx<'a> {
                 && starts_with_chars(&chars, i, "((")
                 && contexts.last().is_none_or(|c| c.open == '(')
             {
+                let allow_semi = Self::is_preceded_by_for(&chars, i);
+                if !Self::classify_arith_paren(&chars, i + 2, allow_semi)? {
+                    return Err(
+                        "ambiguous nested '((' construct; separate nested subshells with a space '( ('"
+                            .to_string(),
+                    );
+                }
+                if contexts.len() >= MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "shell expansion nesting exceeds limit ({MAX_PARSE_DEPTH})"
+                    ));
+                }
                 contexts.push(ExpContext {
                     open: '(',
                     close: ')',
@@ -1444,6 +1632,11 @@ impl<'a> ParseCtx<'a> {
                     if ch != '{' || ctx.open != '{' {
                         if ch == ctx.open {
                             ctx.level += 1;
+                            if ctx.level > MAX_PARSE_DEPTH {
+                                return Err(format!(
+                                    "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
+                                ));
+                            }
                         } else {
                             ctx.level = ctx.level.saturating_sub(1);
                         }
@@ -1466,6 +1659,11 @@ impl<'a> ParseCtx<'a> {
             {
                 if ch == '(' {
                     paren_level += 1;
+                    if paren_level > MAX_PARSE_DEPTH {
+                        return Err(format!(
+                            "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
+                        ));
+                    }
                 } else {
                     paren_level -= 1;
                 }
@@ -1479,6 +1677,22 @@ impl<'a> ParseCtx<'a> {
                         paren_end: end_pos,
                         paren_closed: true,
                     });
+                }
+            } else if !opts.stop_paren
+                && !in_sq
+                && !in_dq
+                && contexts.is_empty()
+                && matches!(ch, '(' | ')')
+            {
+                if ch == '(' {
+                    bare_paren_depth += 1;
+                    if bare_paren_depth > MAX_PARSE_DEPTH {
+                        return Err(format!(
+                            "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
+                        ));
+                    }
+                } else {
+                    bare_paren_depth = bare_paren_depth.saturating_sub(1);
                 }
             } else if !in_sq && !in_dq && contexts.is_empty() && matches!(ch, '[' | ']') {
                 if bracket_kind == "conditional" {
@@ -1736,29 +1950,9 @@ impl<'a> ParseCtx<'a> {
             };
             bodies.push(rest.join(" "));
         } else if SHELLS.contains(&head) {
-            let mut has_c = false;
-            let mut i = 1;
-            while i < ws.len() {
-                let word = ws[i].as_str();
-                if word == "--" {
-                    i += 1;
-                    break;
-                }
-                if matches!(word, "-o" | "+o" | "-O" | "+O") {
-                    i += 2;
-                } else if is_shell_short_opts(word) {
-                    if word.starts_with('-') && word.contains('c') {
-                        has_c = true;
-                    }
-                    i += 1;
-                } else if word.starts_with("--") {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if has_c && i < ws.len() {
-                bodies.push(ws[i].clone());
+            let inv = parse_shell_invocation(&ws);
+            if inv.has_c && inv.operand_idx < ws.len() {
+                bodies.push(ws[inv.operand_idx].clone());
             }
         } else if head == "trap" {
             let rest = if ws.get(1).map(String::as_str) == Some("--") {
@@ -1829,10 +2023,11 @@ impl<'a> ParseCtx<'a> {
             return Some(ws[1].clone());
         }
         if SHELLS.contains(&head) && stdin_kind(&ws).is_none() && self.inner_body(&ws).is_none() {
-            return ws[1..]
-                .iter()
-                .find(|w| !w.starts_with('-') && !w.starts_with('+'))
-                .cloned();
+            let inv = parse_shell_invocation(&ws);
+            if inv.operand_idx < ws.len() {
+                return Some(ws[inv.operand_idx].clone());
+            }
+            return None;
         }
         if ws[0].contains('/') {
             Some(ws[0].clone())
@@ -2160,6 +2355,16 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
+                if !ws.is_empty() && SHELLS.contains(&basename(&peel_shell(&ws)[0])) {
+                    let sh_ws = peel_shell(&ws);
+                    for rc in parse_shell_invocation(&sh_ws).rcfiles {
+                        if !STDIN_FILES.contains(&rc.as_str()) {
+                            for (t, a) in self.file_texts(&rc, &local) {
+                                feeds.push(("shell", t, a));
+                            }
+                        }
+                    }
+                }
                 for line in xargs_lines(args, &ws, &stdin) {
                     feeds.push(("shell", line, false));
                 }
@@ -2434,6 +2639,15 @@ impl<'a> ParseCtx<'a> {
         Ok(out)
     }
 
+    fn path_in_worktree(&self, p: &Path) -> bool {
+        let Some(ref wt) = self.cfg.unit_worktree else {
+            return false;
+        };
+        let wt_real = realpath_lexical(Path::new(wt));
+        let p_real = realpath_lexical(p);
+        p == wt_real || p.starts_with(&wt_real) || p_real == wt_real || p_real.starts_with(&wt_real)
+    }
+
     fn is_egress_script(&self, word: &str, dir_changed: bool, wrote_egress: bool) -> bool {
         if wrote_egress || word.is_empty() || basename(word) != "egress.py" {
             return false;
@@ -2442,6 +2656,9 @@ impl<'a> ParseCtx<'a> {
             let Some(found) = which_exec("egress.py") else {
                 return false;
             };
+            if self.path_in_worktree(&found) {
+                return false;
+            }
             return self
                 .egress_sibling_real
                 .as_ref()
@@ -2449,7 +2666,11 @@ impl<'a> ParseCtx<'a> {
         }
         if word.starts_with('/') || word.starts_with('~') {
             let exp = expanduser(word, &self.cfg.home);
-            let real = realpath_lexical(Path::new(&exp));
+            let exp_path = Path::new(&exp);
+            if self.path_in_worktree(exp_path) {
+                return false;
+            }
+            let real = realpath_lexical(exp_path);
             if let Some(ref sib) = self.egress_sibling_real {
                 return real == *sib && real.is_file();
             }
@@ -2464,24 +2685,128 @@ impl<'a> ParseCtx<'a> {
         let norm = posix_normpath(word);
         let cand = self.cfg.cwd.join(word);
         if cand.symlink_metadata().is_ok() {
-            let real = realpath_lexical(&cand);
-            if let Some(ref sib) = self.egress_sibling_real {
-                if real == *sib {
-                    return true;
-                }
-                if norm == "runtime/scripts/egress.py" && real.is_file() {
-                    if let Some(ref sib_bytes) = self.egress_sibling_bytes {
-                        return fs::read(&real).ok().as_deref() == Some(sib_bytes.as_slice());
-                    }
-                }
+            // Never trust an existing worktree-local egress.py — a worker owns its worktree
+            // and could plant or symlink runtime/scripts/egress.py in a prior turn.
+            if self.path_in_worktree(&cand) {
                 return false;
             }
-            return norm == "runtime/scripts/egress.py";
+            let real = realpath_lexical(&cand);
+            if self.path_in_worktree(&real) {
+                return false;
+            }
+            if let Some(ref sib) = self.egress_sibling_real {
+                return real == *sib && real.is_file();
+            }
+            return false;
         }
         if self.cfg.cwd.join("runtime").join("scripts").is_dir() {
             return false;
         }
         norm == "runtime/scripts/egress.py"
+    }
+
+    fn is_safe_open_fleet_bin(
+        &self,
+        tok: &str,
+        wrote_egress: bool,
+        path_hijacked: bool,
+        egress_shadowed: bool,
+    ) -> bool {
+        if wrote_egress || path_hijacked || egress_shadowed || tok.is_empty() {
+            return false;
+        }
+        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        if !matches!(
+            base.to_ascii_lowercase().as_str(),
+            "open-fleet" | "open-fleet.exe"
+        ) {
+            return false;
+        }
+        let has_sep = tok.contains('/') || tok.contains('\\');
+        let bad_path = |p: &Path| -> bool {
+            let real = realpath_lexical(p);
+            let real_str = real.to_string_lossy();
+            let mut bad_roots: Vec<String> = vec![
+                "/tmp".to_string(),
+                "/var/tmp".to_string(),
+                "/dev/shm".to_string(),
+                realpath_lexical(Path::new("/tmp"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ];
+            if let Some(ref wt) = self.cfg.unit_worktree {
+                bad_roots.push(
+                    realpath_lexical(Path::new(wt))
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            if let Ok(tmpdir) = env::var("TMPDIR") {
+                if !tmpdir.is_empty() {
+                    bad_roots.push(
+                        realpath_lexical(Path::new(&tmpdir))
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+            bad_roots.iter().any(|root| {
+                !root.is_empty()
+                    && root != "/"
+                    && (real_str.as_ref() == root.as_str()
+                        || real_str.starts_with(&format!("{root}/")))
+            })
+        };
+        let in_open_fleet_home_bin = |real: &Path| -> bool {
+            if self.cfg.home.is_empty() {
+                return false;
+            }
+            let home_bin = realpath_lexical(&PathBuf::from(&self.cfg.home).join(".open-fleet/bin"));
+            real.starts_with(&home_bin)
+        };
+        if !has_sep {
+            if let Some(found) = which_exec(tok) {
+                if self.path_in_worktree(&found) || bad_path(&found) {
+                    return false;
+                }
+                let real = realpath_lexical(&found);
+                if let Some(ref exe) = self.cfg.current_exe {
+                    return real == realpath_lexical(exe)
+                        || check_root_owned_safe_binary(&real)
+                        || in_open_fleet_home_bin(&real);
+                }
+                return check_root_owned_safe_binary(&real) || in_open_fleet_home_bin(&real);
+            }
+            // Bare `open-fleet` not found on PATH: allow only in synthetic unit tests without
+            // `current_exe` (in real runs, missing PATH binary fails with exit 127 anyway).
+            return self.cfg.current_exe.is_none();
+        }
+        // Reject relative paths like ./open-fleet or bin/open-fleet.
+        let is_abs = tok.starts_with('/')
+            || tok.starts_with('~')
+            || tok.starts_with('\\')
+            || (tok.len() >= 3
+                && tok.as_bytes()[0].is_ascii_alphabetic()
+                && tok.as_bytes()[1] == b':'
+                && matches!(tok.as_bytes()[2], b'/' | b'\\'));
+        if !is_abs {
+            return false;
+        }
+        let exp = expanduser(tok, &self.cfg.home);
+        let p = Path::new(&exp);
+        if self.path_in_worktree(p) || bad_path(p) {
+            return false;
+        }
+        let real = realpath_lexical(p);
+        if !(real.is_file() && is_executable(&real)) {
+            return false;
+        }
+        if let Some(ref exe) = self.cfg.current_exe {
+            return real == realpath_lexical(exe)
+                || check_root_owned_safe_binary(&real)
+                || in_open_fleet_home_bin(&real);
+        }
+        check_root_owned_safe_binary(&real) || in_open_fleet_home_bin(&real)
     }
 
     fn is_safe_receipt_python(&self, tok: &str) -> bool {
@@ -2559,7 +2884,12 @@ impl<'a> ParseCtx<'a> {
         args: &[String],
         dir_changed: bool,
         wrote_egress: bool,
+        path_hijacked: bool,
+        egress_shadowed: bool,
     ) -> Result<bool, String> {
+        if path_hijacked || egress_shadowed {
+            return Ok(false);
+        }
         let mut ws = receipt_words(args)?;
         if ws.last().is_some_and(|w| w.ends_with(')')) {
             if let Some(last) = ws.pop() {
@@ -2568,6 +2898,13 @@ impl<'a> ParseCtx<'a> {
                     ws.push(trimmed.to_string());
                 }
             }
+        }
+        if ws.len() >= 3
+            && self.is_safe_open_fleet_bin(&ws[0], wrote_egress, path_hijacked, egress_shadowed)
+            && ws[1] == "egress"
+            && ws[2] == "write"
+        {
+            return Ok(valid_receipt_args(&ws[3..]));
         }
         if ws.len() >= 2
             && self.is_egress_script(&ws[0], dir_changed, wrote_egress)
@@ -2616,10 +2953,20 @@ impl<'a> ParseCtx<'a> {
                 .any(stage_writes_egress);
         let mut armed = opts.armed;
         let mut dir_changed = opts.dir_changed;
+        let mut path_hijacked = opts.path_hijacked;
+        let mut egress_shadowed = opts.egress_shadowed;
 
         for (n, (join, stages)) in pipes.iter().enumerate() {
             let mut token = armed && (*join == "&&" || n == 0);
-            if stages.len() == 1 && self.is_receipt(&stages[0].args, dir_changed, wrote_egress)? {
+            if stages.len() == 1
+                && self.is_receipt(
+                    &stages[0].args,
+                    dir_changed,
+                    wrote_egress,
+                    path_hijacked,
+                    egress_shadowed,
+                )?
+            {
                 armed = true;
                 continue;
             }
@@ -2636,6 +2983,12 @@ impl<'a> ParseCtx<'a> {
             armed = false;
             if stages.iter().any(stage_changes_dir) {
                 dir_changed = true;
+            }
+            if stages.iter().any(stage_taints_egress_env) {
+                path_hijacked = true;
+            }
+            if stages.iter().any(stage_shadows_egress_cmd) {
+                egress_shadowed = true;
             }
 
             for (k, st) in stages.iter().enumerate() {
@@ -2668,6 +3021,8 @@ impl<'a> ParseCtx<'a> {
                         nest: 0,
                         dir_changed,
                         wrote_egress,
+                        path_hijacked,
+                        egress_shadowed,
                     };
                     match self.unreceipted_scope_inner(text, sub_opts) {
                         Ok(true) => return Ok(true),
@@ -2735,6 +3090,8 @@ impl<'a> ParseCtx<'a> {
                 nest: opts.nest + 1,
                 dir_changed: opts.dir_changed,
                 wrote_egress: opts.wrote_egress,
+                path_hijacked: opts.path_hijacked,
+                egress_shadowed: opts.egress_shadowed,
             };
             if self.unreceipted_scope_inner(&raw, nested_opts)? {
                 return Ok(true);
@@ -2818,6 +3175,9 @@ impl<'a> ParseCtx<'a> {
             if head == "tee" && !operands(&rest, &[]).is_empty() {
                 return true;
             }
+            if head == "sed" && (!sed_write_targets(&rest).is_empty() || has_sed_in_place(&rest)) {
+                return true;
+            }
             if depth < 4 {
                 if let Some(body) = self.inner_body(&ws) {
                     if !body.is_empty() {
@@ -2857,7 +3217,8 @@ fn check_root_owned_safe_binary(real: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn check_root_owned_safe_binary(_real: &Path) -> bool {
-    true
+    // Fail closed on non-Unix platforms where POSIX ownership/mode checks are unavailable.
+    false
 }
 
 fn is_python_basename(base: &str) -> bool {
@@ -2881,15 +3242,6 @@ fn is_safe_python_short_flags(word: &str) -> bool {
                 'u' | 'E' | 'I' | 's' | 'S' | 'v' | 'q' | 'B' | 'O' | 'b' | 'd' | 'i'
             )
         })
-}
-
-fn is_shell_short_opts(word: &str) -> bool {
-    let Some(first) = word.chars().next() else {
-        return false;
-    };
-    matches!(first, '-' | '+')
-        && word.len() > 1
-        && word[1..].bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 fn is_echo_flags(word: &str) -> bool {
@@ -2993,14 +3345,11 @@ fn receipt_words(args: &[String]) -> Result<Vec<String>, String> {
             }
             ws = peeled;
         } else if is_wrapper_word(&head) {
-            if ws.get(1).is_some_and(|w| matches!(w.as_str(), "-v" | "-V")) {
+            let (peeled, stopped) = peel_wrapper_word(&ws, &head, true);
+            if stopped {
                 return Ok(ws);
             }
-            if ws.get(1).is_some_and(|w| w == "-p") {
-                ws = ws[2.min(ws.len())..].to_vec();
-            } else {
-                ws = ws[1..].to_vec();
-            }
+            ws = peeled;
         } else if is_receipt_launcher(&head) {
             let (short_arg, long_arg, positional) = launcher_spec(&head).unwrap_or(("", &[], 0));
             let (peeled, stopped) = peel_launcher(&ws, short_arg, long_arg, positional);
@@ -3113,7 +3462,13 @@ fn repeats(args: &[String], ws: &[String]) -> bool {
 }
 
 fn stage_writes_egress(st: &Stage) -> bool {
-    if st.writes.iter().any(|w| basename(w) == "egress.py") {
+    let touches_egress = |w: &str| {
+        let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
+        base == "egress.py"
+            || base.eq_ignore_ascii_case("open-fleet")
+            || base.eq_ignore_ascii_case("open-fleet.exe")
+    };
+    if st.writes.iter().any(|w| touches_egress(w)) {
         return true;
     }
     let Some(first) = st.ws.first() else {
@@ -3123,7 +3478,9 @@ fn stage_writes_egress(st: &Stage) -> bool {
     if matches!(
         head,
         "cp" | "mv" | "ln" | "install" | "tee" | "touch" | "dd" | "chmod" | "python" | "python3"
-    ) && st.ws[1..].iter().any(|w| w.contains("egress.py"))
+    ) && st.ws[1..]
+        .iter()
+        .any(|w| w.contains("egress.py") || w.contains("open-fleet"))
     {
         return !(matches!(head, "python" | "python3") && st.ws.len() >= 2 && st.ws[1] != "-c");
     }
@@ -3134,6 +3491,146 @@ fn stage_changes_dir(st: &Stage) -> bool {
     st.ws
         .first()
         .is_some_and(|w| matches!(basename(w), "cd" | "pushd" | "popd"))
+}
+
+fn is_egress_taint_var(name: &str) -> bool {
+    matches!(
+        name,
+        "PATH"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "PYTHONSTARTUP"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+    )
+}
+
+fn stage_taints_egress_env(st: &Stage) -> bool {
+    if let Ok((assigns, ws)) = try_command_words_with_assigns(&st.args) {
+        for a in &assigns {
+            if let Some(eq) = a.find('=') {
+                let lhs = a[..eq].strip_suffix('+').unwrap_or(&a[..eq]);
+                if is_egress_taint_var(lhs) {
+                    return true;
+                }
+            }
+        }
+        if let Some(head) = ws.first().map(|w| basename(w)) {
+            if DECLARERS.contains(&head) {
+                for w in &ws[1..] {
+                    if w.starts_with('-') {
+                        continue;
+                    }
+                    let lhs = match w.find('=') {
+                        Some(eq) => w[..eq].strip_suffix('+').unwrap_or(&w[..eq]),
+                        None => w.as_str(),
+                    };
+                    if is_egress_taint_var(lhs) {
+                        return true;
+                    }
+                }
+            } else if head == "unset" {
+                for w in &ws[1..] {
+                    if !w.starts_with('-') && is_egress_taint_var(w) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_egress_shadow_name(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    is_python_basename(base)
+        || base.eq_ignore_ascii_case("open-fleet")
+        || base.eq_ignore_ascii_case("open-fleet.exe")
+        || base == "egress.py"
+        || matches!(
+            base,
+            "env"
+                | "sudo"
+                | "command"
+                | "builtin"
+                | "timeout"
+                | "stdbuf"
+                | "ionice"
+                | "chrt"
+                | "taskset"
+                | "doas"
+                | "nice"
+                | "time"
+                | "nohup"
+        )
+}
+
+fn stage_shadows_egress_cmd(st: &Stage) -> bool {
+    let mut start = 0usize;
+    while start < st.args.len()
+        && matches!(
+            st.args[start].as_str(),
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "("
+        )
+    {
+        start += 1;
+    }
+    let words = &st.args[start..];
+    if !words.is_empty() {
+        let cand = if words[0] == "function" && words.len() > 1 {
+            words[1].as_str()
+        } else {
+            words[0].as_str()
+        };
+        if let Some(caps) = func_def_re().captures(cand) {
+            let is_fn = words[0] == "function"
+                || caps.get(2).is_some()
+                || words.get(1).map(String::as_str) == Some("()");
+            if is_fn && is_egress_shadow_name(&caps[1]) {
+                return true;
+            }
+        }
+    }
+    if st.ws.first().map(|w| basename(w)) == Some("alias") {
+        for w in &st.ws[1..] {
+            if !w.starts_with('-') {
+                if let Some((name, _)) = w.split_once('=') {
+                    if is_egress_shadow_name(name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_sed_in_place(rest: &[String]) -> bool {
+    for w in rest {
+        let s = w.as_str();
+        if s == "--" {
+            break;
+        }
+        if is_sed_in_place_long(s) {
+            return true;
+        }
+        if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
+            for flag in s[1..].chars() {
+                if flag == 'i' {
+                    return true;
+                }
+                if matches!(flag, 'e' | 'f' | 'l') {
+                    break;
+                }
+                if !flag.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn awk_sources(rest: &[String]) -> (Vec<String>, bool) {
@@ -3253,6 +3750,14 @@ fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < prest.len() {
         let w = prest[i].as_str();
+        if let Some(val) = w
+            .strip_prefix("--eval=")
+            .or_else(|| w.strip_prefix("--print="))
+        {
+            codes.push(val.to_string());
+            i += 1;
+            continue;
+        }
         if matches!(w, "--eval" | "--print") && i + 1 < prest.len() {
             codes.push(prest[i + 1].clone());
             i += 2;
@@ -3756,43 +4261,7 @@ fn shell_launcher_lines(head: &str, rest: &[String]) -> Vec<String> {
             }
         }
     } else if head == "sed" {
-        let mut scripts = Vec::new();
-        let mut i = 0;
-        while i < rest.len() {
-            let w = rest[i].as_str();
-            if matches!(w, "-e" | "--expression") && i + 1 < rest.len() {
-                scripts.push(rest[i + 1].clone());
-                i += 2;
-                continue;
-            }
-            if matches!(w, "-f" | "--file" | "-l" | "--line-length") {
-                i += 2;
-                continue;
-            }
-            if let Some(val) = w.strip_prefix("--expression=") {
-                scripts.push(val.to_string());
-            } else if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
-                let chars: Vec<char> = w[1..].chars().collect();
-                for (k, &flag) in chars.iter().enumerate() {
-                    if matches!(flag, 'e' | 'f' | 'l') {
-                        let mut operand: String = chars[k + 1..].iter().collect();
-                        if operand.is_empty() && i + 1 < rest.len() {
-                            i += 1;
-                            operand = rest[i].clone();
-                        }
-                        if flag == 'e' {
-                            scripts.push(operand);
-                        }
-                        break;
-                    }
-                }
-            } else if !w.starts_with('-') {
-                scripts.push(w.to_string());
-                break;
-            }
-            i += 1;
-        }
-        for script in scripts {
+        for script in sed_scripts(rest) {
             for piece in script.split([';', '\n']) {
                 if let Some(caps) = sed_e_re().captures(piece) {
                     lines.push(caps[1].trim().to_string());
@@ -3869,34 +4338,11 @@ fn stdin_kind(ws: &[String]) -> Option<&'static str> {
     let ws = peel_shell(ws);
     let head = basename(&ws[0]);
     if SHELLS.contains(&head) {
-        let mut i = 1;
-        let mut from_stdin = false;
-        while i < ws.len() {
-            let word = ws[i].as_str();
-            if matches!(word, "--" | "-") {
-                if word == "-" {
-                    from_stdin = true;
-                }
-                i += 1;
-                break;
-            }
-            if matches!(word, "-o" | "+o" | "-O" | "+O") {
-                i += 2;
-            } else if is_shell_short_opts(word) {
-                if word.starts_with('-') && word.contains('c') {
-                    return None;
-                }
-                if word.starts_with('-') && word.contains('s') {
-                    from_stdin = true;
-                }
-                i += 1;
-            } else if word.starts_with("--") {
-                i += 1;
-            } else {
-                break;
-            }
+        let inv = parse_shell_invocation(&ws);
+        if inv.has_c {
+            return None;
         }
-        return if from_stdin || i >= ws.len() {
+        return if inv.from_stdin || inv.operand_idx >= ws.len() {
             Some("shell")
         } else {
             None
@@ -3931,9 +4377,14 @@ fn reader_kind(ws: &[String]) -> Option<&'static str> {
     }
     let ws = peel_shell(ws);
     let head = basename(&ws[0]);
-    let first_op = ws[1..]
-        .iter()
-        .find(|w| !w.starts_with('-') && !w.starts_with('+'))?;
+    let first_op = if SHELLS.contains(&head) {
+        let inv = parse_shell_invocation(&ws);
+        ws.get(inv.operand_idx)?
+    } else {
+        ws[1..]
+            .iter()
+            .find(|w| !w.starts_with('-') && !w.starts_with('+'))?
+    };
     if !STDIN_FILES.contains(&first_op.as_str()) {
         return None;
     }
@@ -4338,7 +4789,7 @@ fn write_targets(seg: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = out_redirs;
     let tok_vals: Vec<String> = toks.iter().map(|(v, _)| v.clone()).collect();
     let (_, ws) = try_command_words_with_assigns(&tok_vals)?;
-    let (head, _) = match ws.first() {
+    let (head, rest) = match ws.first() {
         Some(first) => peel_busybox(basename(first), &ws[1..]),
         None => (String::new(), Vec::new()),
     };
@@ -4351,6 +4802,15 @@ fn write_targets(seg: &str) -> Result<Vec<(String, String)>, String> {
             }
             if matches!(v.as_str(), "-" | "--") || !(v.starts_with('-') && v.len() > 1) {
                 out.push((v, rawslice));
+            }
+        }
+    } else if head == "sed" {
+        for t in sed_write_targets(&rest) {
+            out.push((t.clone(), t));
+        }
+        if has_sed_in_place(&rest) {
+            for op in operands(&rest, &["-e", "-f", "--expression", "--file", "-l"]) {
+                out.push((op.clone(), op));
             }
         }
     }
@@ -4694,6 +5154,8 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
             nest: 0,
             dir_changed: false,
             wrote_egress: false,
+            path_hijacked: false,
+            egress_shadowed: false,
         },
     )?;
 
@@ -4779,6 +5241,8 @@ pub fn unreceipted_scope(text: &str, cfg: &HookConfig) -> bool {
             nest: 0,
             dir_changed: false,
             wrote_egress: false,
+            path_hijacked: false,
+            egress_shadowed: false,
         },
     ) {
         Ok(res) => res,
@@ -4811,6 +5275,7 @@ mod tests {
             worker_id: "w1".to_string(),
             run_id: "r1".to_string(),
             home: "/home/tester".to_string(),
+            cache_dir: None,
             jcode_tool_name: None,
         }
     }

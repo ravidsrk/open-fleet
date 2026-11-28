@@ -462,7 +462,9 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
             self.assertTrue(bench["all_within_ceiling"])
 
     def test_native_demo_ui_and_standalone_deny_settings(self):
+        import re
         import shutil
+        from urllib.error import HTTPError
         from urllib.request import Request, urlopen
 
         with tempfile.TemporaryDirectory(prefix="of-phase-b-") as tmp:
@@ -529,6 +531,9 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     html = resp.read().decode("utf-8")
                     self.assertIn("open-fleet Mission Control", html)
+                    m_csrf = re.search(r'<meta\s+name="open-fleet-csrf"\s+content="([0-9a-f]{32,})"', html)
+                    self.assertIsNotNone(m_csrf, "Mission Control HTML must inject CSRF meta token")
+                    csrf_token = m_csrf.group(1)
 
                 with urlopen(f"{base}/api/health", timeout=10) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
@@ -539,16 +544,36 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
                     ov = json.loads(resp.read().decode("utf-8"))
                     self.assertGreaterEqual(ov["catalog"]["mission_count"], 22)
                     self.assertGreaterEqual(len(ov["mcp_tools"]), 23)
+                    self.assertGreaterEqual(len(ov["mcp_tools"]), 24)
+                    self.assertIn("overall", ov["doctor"])
+                    self.assertIn("runtime", ov["doctor"])
+                    self.assertIn("checks", ov["doctor"])
+                    self.assertIn("harnesses", ov["doctor"])
 
                 with urlopen(f"{base}/api/setup/preview?host=codex&runtime=auto", timeout=10) as resp:
                     setup = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(setup["host"], "codex")
                     self.assertIn("mcp_servers.open-fleet", setup["mcp"]["content"])
+                    self.assertIn("actions", setup["preview"])
+
+                # Cross-origin / missing-CSRF POST must be rejected (403)
+                req_no_csrf = Request(
+                    f"{base}/api/route",
+                    data=json.dumps({"goal": "review PR #99"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx_err:
+                    urlopen(req_no_csrf, timeout=10)
+                self.assertEqual(ctx_err.exception.code, 403)
 
                 req = Request(
                     f"{base}/api/route",
                     data=json.dumps({"goal": "review PR #99"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Open-Fleet-Token": csrf_token,
+                    },
                     method="POST",
                 )
                 with urlopen(req, timeout=10) as resp:
@@ -558,7 +583,10 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
                 req_nc = Request(
                     f"{base}/api/demo/negative-control",
                     data=b"{}",
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Open-Fleet-Token": csrf_token,
+                    },
                     method="POST",
                 )
                 with urlopen(req_nc, timeout=30) as resp:
@@ -567,7 +595,13 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
                     self.assertEqual(nc["engine"], "rust")
 
                 with urlopen(f"{base}/api/events/stream", timeout=10) as resp:
-                    sse = resp.read().decode("utf-8")
+                    lines = []
+                    for _ in range(8):
+                        line = resp.readline().decode("utf-8", errors="replace")
+                        lines.append(line)
+                        if line.startswith("data:"):
+                            break
+                    sse = "".join(lines)
                     self.assertIn("event: snapshot", sse)
             finally:
                 proc.terminate()

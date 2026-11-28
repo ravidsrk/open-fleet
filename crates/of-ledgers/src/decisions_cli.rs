@@ -36,6 +36,7 @@ const RESERVED_HUMAN_NAMES: &[&str] = &[
     "agent",
     "ai",
     "anonymous",
+    "assistant",
     "auto",
     "automatic",
     "bot",
