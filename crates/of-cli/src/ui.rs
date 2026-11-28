@@ -1232,7 +1232,11 @@ fn is_allowed_origin(origin_header: &str, bind: &ServerBind) -> bool {
         return false;
     }
     let Some(rest) = trimmed.strip_prefix("http://").or_else(|| {
-        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+        {
             Some(&trimmed[7..])
         } else {
             None
@@ -2049,6 +2053,13 @@ mod tests {
             try_acquire_conn_permit(&counter, MAX_CONCURRENT_CONNECTIONS).is_none(),
             "33rd permit must be denied"
         );
+
+        // 17. Multibyte UTF-8 Origin header (e.g. "éééé") must be rejected with 403, never panic
+        let req_utf8_origin = format!(
+            "POST /api/route HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: éééé\r\nContent-Type: application/json\r\nX-Open-Fleet-Token: {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let (st, _, _) = send_raw_http(port, req_utf8_origin.as_bytes());
+        assert_eq!(st, 403);
         permits.pop();
         assert!(try_acquire_conn_permit(&counter, MAX_CONCURRENT_CONNECTIONS).is_some());
     }
