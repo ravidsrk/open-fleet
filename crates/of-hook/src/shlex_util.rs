@@ -1782,8 +1782,11 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             if neg && word[1..].contains('s') {
                 from_stdin = true;
             }
-            let takes_opt = word[1..].ends_with('o') || word[1..].ends_with('O');
-            i += if takes_opt { 2 } else { 1 };
+            let o_count = word[1..]
+                .bytes()
+                .filter(|&b| b == b'o' || b == b'O')
+                .count();
+            i = (i + 1 + o_count).min(ws.len());
             continue;
         }
         if word.starts_with("--") {
