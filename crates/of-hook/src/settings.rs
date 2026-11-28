@@ -1149,6 +1149,43 @@ fn build_probe_argv(
                 }
                 exe_path.to_string_lossy().into_owned()
             };
+            // Verify hook_path itself stays strictly outside the worktree fence and passes
+            // executable custody across every pre-canonicalization symlink hop.
+            let raw_hook = PathBuf::from(hook_path);
+            let abs_hook = if raw_hook.is_absolute() {
+                raw_hook.clone()
+            } else {
+                Path::new(tool_boundary).join(&raw_hook)
+            };
+            let hook_hops = interp_nodes(&abs_hook.to_string_lossy()).map_err(|err| {
+                format!("the registered hook '{hook_path}' cannot be resolved safely ({err})")
+            })?;
+            let hook_real = fs::canonicalize(&abs_hook).unwrap_or_else(|_| abs_hook.clone());
+            let hook_inside = path_in_fence(&hook_real, &fence)
+                || hook_hops.iter().any(|(n, _)| {
+                    path_in_fence(n, &fence)
+                        || path_in_fence(&realpath_or_self(&n.to_string_lossy()), &fence)
+                });
+            if hook_inside {
+                return Err(format!(
+                    "the registered hook '{hook_path}' lies inside the worktree boundary '{}'; a hook script or symlink the worker can write arms nothing",
+                    fence.display()
+                ));
+            }
+            let strict_sound = sound_lane_provenance();
+            let last_idx = hook_hops.len().saturating_sub(1);
+            if let Some((bad, _)) = hook_hops.iter().enumerate().find_map(|(idx, (n, st))| {
+                if native_bin_unsafe_custody(n, st, idx == last_idx, strict_sound) {
+                    Some((n, st))
+                } else {
+                    None
+                }
+            }) {
+                return Err(format!(
+                    "the registered hook '{hook_path}' fails executable custody at '{}'; a hook script the worker can write or swap arms nothing",
+                    bad.display()
+                ));
+            }
             Ok((vec![exe, hook_path.clone()], penv))
         }
         ParsedHookKind::Native {

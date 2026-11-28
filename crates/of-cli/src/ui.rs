@@ -422,10 +422,8 @@ impl MissionControlApp {
 
         // 2. Quarantine deny-list validation
         let (q_entries, q_errors, q_present) = load_strict_quarantine(&self.root);
-        let q_ok = if !q_errors.is_empty() {
+        let q_ok = if !q_errors.is_empty() || !q_present {
             false
-        } else if !q_present {
-            true
         } else {
             catalog_view(&self.root)
                 .map(|mut v| {
@@ -439,6 +437,8 @@ impl MissionControlApp {
             "ok": q_ok,
             "detail": if q_ok {
                 "catalog quarantine check passed".to_string()
+            } else if !q_present {
+                "runtime/quarantine.json not found — failing closed".to_string()
             } else {
                 format!("quarantine errors: {}", q_errors.join("; "))
             },
