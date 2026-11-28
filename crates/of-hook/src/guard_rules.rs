@@ -1912,7 +1912,10 @@ fn code_guard_targets(code: &str, depth: usize, cfg: &HookConfig) -> Vec<(String
             let segs = shlex_util::split_segments(lit);
             let mut any_parsed = false;
             for (_j, seg2) in segs {
-                let (a2, _w2) = shlex_util::tokenize_seg(&seg2);
+                let (a2, w2) = shlex_util::tokenize_seg(&seg2);
+                for w in w2 {
+                    out.push((w, false));
+                }
                 if !a2.is_empty() {
                     any_parsed = true;
                     out.extend(guard_targets(&a2, depth + 1, cfg));
@@ -2356,7 +2359,19 @@ fn code_words(ws: &[String]) -> Option<Vec<String>> {
     if !codes.is_empty() {
         return Some(codes);
     }
-    let first_op = ws[1..]
+    let (phead, prest) = shlex_util::peel_busybox(head, &ws[1..]);
+    if shlex_util::SHELLS.contains(&phead.as_str()) {
+        let mut sh_ws = Vec::with_capacity(1 + prest.len());
+        sh_ws.push(phead);
+        sh_ws.extend(prest);
+        let inv = shlex_util::parse_shell_invocation(&sh_ws);
+        return Some(sh_ws.get(inv.operand_idx).cloned().into_iter().collect());
+    }
+    let key = canon_interp(&phead);
+    if let Some(op) = shell_parse::interp_first_operand(key, &prest) {
+        return Some(vec![op.to_string()]);
+    }
+    let first_op = prest
         .iter()
         .find(|w| !w.starts_with('-'))
         .cloned()
