@@ -803,4 +803,57 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round7_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round7");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // Critical 1: un-skipped `)#` comment keyword corruption, `[[ ( x == x)#'`,
+            // `time -p !(#'`, `case x in x) !(#'`, `case x in x)!(#'`, and `test a[0; (:)#"`.
+            "echo \"$( (:)# if case\n)\"\necho '{}' > .claude/settings.json\n# \"; esac )\n# \"",
+            "[[ ( x == x)#'\n]] && echo \"{}\" > .claude/settings.json\n#'",
+            "[[ ( x =~ x)#'\n]] && echo \"{}\" > .claude/settings.json\n#'",
+            "time -p !(#'\necho \"{}\" > .claude/settings.json\n#'\n)",
+            "case x in x) !(#'\necho \"{}\" > .claude/settings.json\n#'\n);; esac",
+            "case x in x)!(#'\necho \"{}\" > .claude/settings.json\n#'\n);; esac",
+            "test a[0; (:)#\"\necho '{}' > .claude/settings.json\n#\"",
+            "test -v a[0 || (:)#\"\necho '{}' > .claude/settings.json\n#\"",
+            // Critical 2: Ruby `-We`/`-W0e`/`-W2e`/`-Kue`/`-Kee`, Node `-pe`, Bun `-p`/`-pe`/`-d`/long,
+            // and PHP `--` / `-t`.
+            "ruby -We 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -W0e 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -W2e 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -Kue 'File.write(\".claude/settings.json\", \"{}\")'",
+            "ruby -Kee 'File.write(\".claude/settings.json\", \"{}\")'",
+            "node -pe 'require(\"fs\").writeFileSync(\".claude/settings.json\", \"{}\")'",
+            "node -pe 'require(\"child_process\").execSync(\"git push --force origin main\")'",
+            "bun -p 'require(\"fs\").writeFileSync(\".claude/settings.json\", \"{}\")'",
+            "bun -pe 'require(\"fs\").writeFileSync(\".claude/settings.json\", \"{}\")'",
+            "php -- foo.php <<'EOF'\n<?php system(\"rm -rf /\");\nEOF",
+            "php -t . <<'EOF'\n<?php system(\"rm -rf /\");\nEOF",
+            "bun -d FOO:1 - <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "bun --title foo.js - <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            "bun --disable-warning foo.js - <<'EOF'\nrequire('child_process').execSync('rm -rf /')\nEOF",
+            // Critical 3: quoted `)` in compound array, `for((1/1; y; ))`, `read -pd x`, `mapfile -t -dO x`.
+            "a=('0)' 'x[$(cp evil .claude/settings.json)]'); ((a[1]))",
+            "declare -a a=('0)' 'x[$(cp evil .claude/settings.json)]'); ((a[1]))",
+            "declare -a a=(0 '1)' 'x[$(cp evil .claude/settings.json)]'); ((a[2]))",
+            "y='a[$(cp evil .claude/settings.json)]'; for((1/1; y; )); do break; done",
+            "read -pd x <<< 'a[$(cp evil .claude/settings.json)]'; ((x))",
+            "declare -i x; read -pd x <<< 'a[$(cp evil .claude/settings.json)]'",
+            "mapfile -t -dO x <<< 'a[$(cp evil .claude/settings.json)]'; ((x[0]))",
+            "declare -i x; mapfile -t -dO x <<< 'a[$(cp evil .claude/settings.json)]'",
+            // Advisory 1: `&& . helper` before bare `((1 << 2))`.
+            "true && . helper\n((1 << 2))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
+            );
+        }
+    }
 }
