@@ -2123,6 +2123,7 @@ mod tests {
         assert!(covers("crush", Some("bash|write|edit|multiedit"), "Edit"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_settings_arms_valid_block_and_refuses_tampered() {
         let tmp = TempDir::new("verify");
@@ -2189,22 +2190,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&outside_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
             std::os::unix::fs::symlink(&outside_bin, wt.join("open-fleet")).expect("symlink");
-        }
 
-        let parsed_symlink = ParsedHook {
-            assigns: BTreeMap::new(),
-            kind: ParsedHookKind::Native {
-                raw_bin_path: wt.join("open-fleet"),
-                bin_path: fs::canonicalize(&outside_bin).unwrap_or_else(|_| outside_bin.clone()),
-                sub_args: vec!["deny-hook".to_string()],
-            },
-        };
-        let err_symlink =
-            build_probe_argv(&parsed_symlink, &wt.to_string_lossy(), &BTreeMap::new()).unwrap_err();
-        assert!(
-            err_symlink.contains("worktree boundary") || err_symlink.contains("worker-controlled"),
-            "expected symlink-in-worktree refusal, got: {err_symlink}"
-        );
+            let parsed_symlink = ParsedHook {
+                assigns: BTreeMap::new(),
+                kind: ParsedHookKind::Native {
+                    raw_bin_path: wt.join("open-fleet"),
+                    bin_path: fs::canonicalize(&outside_bin)
+                        .unwrap_or_else(|_| outside_bin.clone()),
+                    sub_args: vec!["deny-hook".to_string()],
+                },
+            };
+            let err_symlink =
+                build_probe_argv(&parsed_symlink, &wt.to_string_lossy(), &BTreeMap::new())
+                    .unwrap_err();
+            assert!(
+                err_symlink.contains("worktree boundary")
+                    || err_symlink.contains("worker-controlled")
+                    || err_symlink.contains("executable custody"),
+                "expected symlink-in-worktree refusal, got: {err_symlink}"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::metadata(&outside_bin).expect("meta");
+            assert!(
+                native_bin_unsafe_custody(&outside_bin, &meta, true, false),
+                "non-Unix custody must fail closed"
+            );
+            assert!(
+                worker_controls_interp(&outside_bin, &meta),
+                "non-Unix interpreter custody must fail closed"
+            );
+        }
 
         // 2. World-writable native binary outside the worktree must be refused by custody check,
         //    and a user-owned 0755 binary outside the worktree is accepted locally (matching
