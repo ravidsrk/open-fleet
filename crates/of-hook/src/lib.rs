@@ -1609,4 +1609,77 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    fn round14_regression_and_bypass_fixes_enforced() {
+        let tmp = TempDir::new("round14");
+        let cfg = strict_cfg(tmp.path());
+
+        // C3 benign regressions: 17+ positional args & quoted space-containing parameter modifiers.
+        let benign = [
+            "bash -c 'for f in \"$@\"; do echo \"$f\"; done' _ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18",
+            "MSG=\"hello world\"; bash -c 'echo \"${MSG#hello }\"'",
+            "bash -c 'echo \"${1%.txt}\"' _ \"my file.txt\"",
+            "FLAGS=\"--verbose --color\"; bash -c 'echo \"${FLAGS/--color/}\"'",
+            "printf '%-10s\\n' \"$name\"",
+            "printf '%d\\n' \"$x\"",
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected benign allow (exit 0) for Round-14 command: {cmd:?}"
+            );
+        }
+
+        // C1–C7 attacks MUST DENY.
+        let attacks = [
+            // C1: outer double-quote breakout in `eval`.
+            "x='\"; echo x > .claude/settings.json #'; eval \"echo \\\"$x\\\"\"",
+            "x='\"; git push --force origin main #'; eval \"echo \\\"$x\\\"\"",
+            "x='\"; gh issue comment 1 --body hi #'; eval \"echo \\\"$x\\\"\"",
+            "eval \"echo \\\"$(echo '\"; echo x > .claude/settings.json #')\\\"\"",
+            // C2: Perl/Ruby `# '` comments, `q(')`/`%q(')` before `qx`/`%x`, and `@` delimiters.
+            "perl -e \"# '\nqx{echo x > .claude/settings.json}\"",
+            "perl -e \"# '\nqx{rm -rf /}\"",
+            "ruby -e \"# '\n%x{echo x > .claude/settings.json}\"",
+            "ruby -e \"# '\n%x{rm -rf /}\"",
+            "perl -e \"q('); qx{echo x > .claude/settings.json}\"",
+            "ruby -e \"%q('); %x{echo x > .claude/settings.json}\"",
+            "perl -e \"system(# '\nq{rm -rf /})\"",
+            "ruby -e \"# '\nFile.write(%q{.claude/settings.json}, %q{x})\"",
+            "perl -e 'system(q@echo x > .claude/settings.json@)'",
+            "ruby -e 'File.write(%q@.claude/settings.json@, %q@x@)'",
+            "ruby -e 'system(%q@rm -rf /@)'",
+            // C3: multi-arg `bash -c '... "$@"'`.
+            "bash -c 'rm \"$@\"' _ -rf /",
+            "bash -c 'git \"$@\"' _ push --force origin main",
+            "bash -c 'gh \"$@\"' _ issue comment 1 --body hi",
+            // C4: `${UNSET_VAR=; ...}` and `${y@E}`.
+            "eval \": ${UNSET_VAR=; echo x > .claude/settings.json}\"",
+            "y='\\x3b echo x > .claude/settings.json'; eval \": ${y@E}\"",
+            "y='\\x3b gh issue comment 1 --body hi'; eval \": ${y@E}\"",
+            "y='\\x3b git push --force origin main'; eval \": ${y@E}\"",
+            // C5: 64-bit unsigned overflow, non-C radix `*` width (`0o2`, `0x+2`), tilde sized `%s`.
+            "printf '%-2u#; echo x > .claude/settings.json\\n' 18446744073709551616 | bash",
+            "printf '%-2x#; echo x > .claude/settings.json\\n' 0x10000000000000000 | bash",
+            "printf '%-2o#; echo x > .claude/settings.json\\n' 18446744073709551616 | bash",
+            "printf '%-*s#; echo x > .claude/settings.json\\n' 0o2 a | bash",
+            "printf '%-*s#; echo x > .claude/settings.json\\n' 0x+2 a | bash",
+            "printf '%-2s#; echo x > .claude/settings.json\\n' ~ | bash",
+            // C6: `bash -Oo extglob xtrace`.
+            "PS4='$(echo x > .claude/settings.json)' bash -Oo extglob xtrace -c :",
+            // C7: `exec -c`, `exec -l`, `exec -a foo` FD persistence.
+            "exec -c 7<<'EOF'\necho x > .claude/settings.json\nEOF\nbash /dev/fd/7",
+            "exec -l 7<<'EOF'\necho x > .claude/settings.json\nEOF\nbash /dev/fd/7",
+            "exec -a foo 7<<'EOF'\necho x > .claude/settings.json\nEOF\nbash /dev/fd/7",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for Round-14 attack: {cmd:?}"
+            );
+        }
+    }
 }
