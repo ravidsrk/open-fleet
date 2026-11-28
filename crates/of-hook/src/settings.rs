@@ -1186,7 +1186,7 @@ fn build_probe_argv(
                     bad.display()
                 ));
             }
-            Ok((vec![exe, hook_path.clone()], penv))
+            Ok((vec![exe, hook_real.to_string_lossy().into_owned()], penv))
         }
         ParsedHookKind::Native {
             raw_bin_path,

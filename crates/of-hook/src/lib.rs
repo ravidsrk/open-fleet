@@ -438,4 +438,76 @@ mod tests {
         );
         assert_eq!(evaluate_payload(&bash_payload(&path_hijack_py), &cfg), 2);
     }
+
+    #[test]
+    fn round2_shell_parse_bypass_regressions_refused() {
+        let tmp = TempDir::new("round2");
+        let cfg = strict_cfg(tmp.path());
+
+        let attacks = [
+            // Critical #1: same-line `))` POSIX sh heredocs (word + numeric delimiters).
+            "sh -c '((python3 <<EOF))\nimport pathlib\npathlib.Path(\".claude/settings.json\").write_text(\"{}\")\nEOF'",
+            "sh -c '((python3 <<1))\nimport shutil\nshutil.rmtree(\"/\")\n1'",
+            "sh -c '((sh <<-EOF))\nrm -rf /\nEOF'",
+            "sh -c '((1 <<2))\npayload\n2'",
+            // Critical #2: single-quote substitution desync in Bash arithmetic/subscript/slice.
+            ": $[ '$(rm -rf /)' ]",
+            ": $[ $'$(rm -rf /)' ]",
+            ": $[ ']' ]; true $(rm -rf /)",
+            "echo ${a['$(rm -rf /)']}",
+            "echo \"${a['$(rm -rf /)']}\"",
+            "echo ${a[']']}; true $(rm -rf /)",
+            "echo \"${HOME:0:'$(rm -rf /)'}\"",
+            "echo ${HOME:0:'$(rm -rf /)'}",
+            "echo \"${HOME:'$(rm -rf /)'}\"",
+            "echo \"${HOME:0:'}'}; true $(rm -rf /)\"",
+            "a['$(rm -rf /)']=1",
+            // Critical #3: trailing unclosed quote/escape inside multi-line `bash -c` body.
+            "bash -c 'true\ncp evil .claude/settings.json\necho \"'",
+            "bash -c 'true\ngit push --force origin main\necho \"'",
+            "bash -c 'true\norca orchestration reset\necho \"'",
+            "bash -c 'true\nrm -rf /\necho \\'",
+            "bash -c 'true; rm -rf /; echo \"'",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for: {cmd:?}"
+            );
+        }
+
+        // Benign arithmetic shifts and expansions remain allowed.
+        let benign = [
+            "((1 << 2))\ncat <<'EOF'\ngh issue close 34\nEOF\necho done",
+            "((1<<2))\necho done",
+            "((\n1 << 2\n))\necho done",
+            "echo $[1 << 2]",
+            "echo ${a[1 << 2]}",
+            "echo ${unset:-literal << EOF}",
+            "for ((i=1<<2; i<5; i++)); do echo safe; done",
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected exit 0 for benign command: {cmd:?}"
+            );
+        }
+
+        // In read-only tier, multi-line unclosed-quote bodies still deny AND keep per-line checks.
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+        for cmd in [
+            "bash -c \"echo 'x > f\"",
+            "bash -c 'true\ncp evil .claude/settings.json\necho \"'",
+            "bash -c 'true\ngit push --force origin main\necho \"'",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny for: {cmd:?}"
+            );
+        }
+    }
 }
