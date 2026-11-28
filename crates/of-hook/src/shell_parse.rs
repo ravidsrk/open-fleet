@@ -12,7 +12,7 @@ use crate::shlex_util::{
     try_tokenize_seg, wrapper_operands, PeelMode, RedirFd, ShellToken, AWKS, SHELLS,
 };
 use crate::types::{CommandView, HookConfig, ParsedPayload, RoWriteKind, QNL, UNSPLIT_SENTINEL};
-use regex::{Captures, NoExpand, Regex};
+use regex::{NoExpand, Regex};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -178,11 +178,9 @@ fn exec_call_re() -> &'static Regex {
     })
 }
 
-fn bare_exec_call_re() -> &'static Regex {
+fn bare_exec_kw_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?m)(?:^|[^A-Za-z0-9_])(?:system|exec|spawn|popen)[ \t]+([^;\n]+)").unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"(system|exec|spawn|popen)").unwrap())
 }
 
 fn backtick_code_re() -> &'static Regex {
@@ -203,7 +201,10 @@ fn awk_pipe_after_re() -> &'static Regex {
 fn simple_var_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))").unwrap()
+        Regex::new(
+            r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*]))",
+        )
+        .unwrap()
     })
 }
 
@@ -231,7 +232,7 @@ fn printf_spec_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"%(?:(%)|\(([^)]*)\)T|([-+ #0']*)(-?[0-9]+|\*)?(\.(?:[0-9]*|\*))?(?:hh|h|ll|l|j|z|t|L)?([A-Za-z]))",
+            r"^%(?:(%)|([-+ #0']*)(-?[0-9]+|\*)?(\.(?:[0-9]*|\*))?(?:\(([^)]*)\)T|(?:hh|h|ll|l|j|z|t|L)?([A-Za-z])))",
         )
         .unwrap()
     })
@@ -1131,6 +1132,7 @@ struct ParseCtx<'a> {
     int_vars: BTreeSet<String>,
     for_arith_clauses: Vec<String>,
     heredoc_arith_seeds: Vec<String>,
+    heredoc_param_assigns: Vec<(String, String)>,
     in_posix_sh: bool,
     fed_sub: Vec<String>,
     fed_interp: Vec<String>,
@@ -1155,6 +1157,7 @@ impl<'a> ParseCtx<'a> {
             int_vars: BTreeSet::new(),
             for_arith_clauses: Vec::new(),
             heredoc_arith_seeds: Vec::new(),
+            heredoc_param_assigns: Vec::new(),
             in_posix_sh: false,
             fed_sub: Vec::new(),
             fed_interp: Vec::new(),
@@ -1368,9 +1371,15 @@ impl<'a> ParseCtx<'a> {
                     };
                     out.push(slice_chars(&chars, body_start, j.saturating_sub(1)));
                 } else {
+                    let full = slice_chars(&chars, i, j);
                     let inner = slice_chars(&chars, i + 2, j.saturating_sub(1));
+                    for (var, rhs) in param_assigns_in_token(&full) {
+                        let clean_rhs = unescape_heredoc_rhs(&rhs).replace(QNL, " ");
+                        self.assign(&var, clean_rhs.clone());
+                        self.heredoc_param_assigns.push((var, clean_rhs));
+                    }
                     if is_arith_param_expansion(&inner) {
-                        self.heredoc_arith_seeds.push(slice_chars(&chars, i, j));
+                        self.heredoc_arith_seeds.push(full);
                     }
                     if !inner.is_empty() {
                         out.extend(self.heredoc_body_subs(&inner)?);
@@ -2168,6 +2177,13 @@ impl<'a> ParseCtx<'a> {
                                 continue;
                             }
                             if rhs_in_class {
+                                if c == ')' {
+                                    // In real Bash (`parse.y`), an unquoted `)` inside `[...]`
+                                    // still closes an enclosing `(` / `@(` in `[[ ... ]]`, so
+                                    // fail closed rather than mispairing with an outer grouping `)`.
+                                    matched = false;
+                                    break;
+                                }
                                 if c == ']'
                                     && rhs_class_len > 0
                                     && !(rhs_class_len == 1 && rhs_class_neg)
@@ -2838,15 +2854,19 @@ impl<'a> ParseCtx<'a> {
                 self.assign(&var, rhs.replace(QNL, " "));
             }
         }
-        // Record `for var in vals...` / `select var in vals...` loop variables.
+        // Record `for var [in vals...]` / `select var [in vals...]`, `set`, `shift`, and `getopts`.
         if let Some(head) = ws.first().map(|w| basename(w)) {
-            if matches!(head, "for" | "select")
-                && ws.len() >= 4
-                && is_ident(&ws[1])
-                && ws[2] == "in"
-            {
-                for val in &ws[3..] {
-                    self.assign(&ws[1], val.replace(QNL, " "));
+            if matches!(head, "for" | "select") && ws.len() >= 2 && is_ident(&ws[1]) {
+                if ws.len() >= 4 && ws[2] == "in" {
+                    for val in &ws[3..] {
+                        self.assign(&ws[1], val.replace(QNL, " "));
+                    }
+                } else if ws.len() == 2 {
+                    if let Some(pos_vals) = self.assigned.get("__pos_all__").cloned() {
+                        for v in pos_vals {
+                            self.assign(&ws[1], v);
+                        }
+                    }
                 }
             } else if head == "set" {
                 let mut idx = 1usize;
@@ -2874,6 +2894,23 @@ impl<'a> ParseCtx<'a> {
                         let clean = val.replace(QNL, " ");
                         self.assign(&(pos_i + 1).to_string(), clean.clone());
                         self.assign("__pos_all__", clean);
+                    }
+                }
+            } else if head == "shift" {
+                if let Some(pos_vals) = self.assigned.get("__pos_all__").cloned() {
+                    let mut pos_keys: Vec<String> = self
+                        .assigned
+                        .keys()
+                        .filter(|k| is_all_ascii_digits(k) && k.as_str() != "0")
+                        .cloned()
+                        .collect();
+                    if !pos_keys.iter().any(|k| k == "1") {
+                        pos_keys.push("1".to_string());
+                    }
+                    for pk in pos_keys {
+                        for v in &pos_vals {
+                            self.assign(&pk, v.clone());
+                        }
                     }
                 }
             } else if head == "getopts" && ws.len() >= 3 {
@@ -3209,14 +3246,31 @@ impl<'a> ParseCtx<'a> {
                         indirect_seeds.push(clause.clone());
                     }
                     if matches!(h, "for" | "select")
-                        && ws.len() >= 4
+                        && ws.len() >= 2
                         && is_ident(&ws[1])
-                        && ws[2] == "in"
                         && self.int_vars.contains(&ws[1])
                     {
-                        for val in &ws[3..] {
-                            exprs.push(val.clone());
+                        if ws.len() >= 4 && ws[2] == "in" {
+                            for val in &ws[3..] {
+                                exprs.push(val.clone());
+                            }
+                        } else if ws.len() == 2 {
+                            indirect_seeds.push("$@".to_string());
                         }
+                    }
+                }
+                "getopts" if self.int_vars.contains("OPTARG") => {
+                    if ws.len() > 3 {
+                        for w in &ws[3..] {
+                            exprs.push(w.clone());
+                            if w.starts_with('-') && w.len() > 2 && !w.starts_with("--") {
+                                if let Some((byte_off, _)) = w.char_indices().nth(2) {
+                                    exprs.push(w[byte_off..].to_string());
+                                }
+                            }
+                        }
+                    } else {
+                        indirect_seeds.push("$@".to_string());
                     }
                 }
                 _ => {}
@@ -3225,11 +3279,13 @@ impl<'a> ParseCtx<'a> {
 
         // Scan conditional arithmetic operators (`-eq`, `-ne`, `-lt`, `-le`, `-gt`, `-ge`) and
         // `-v`/`-R` across BOTH whole `test`/`[`/`[[` commands AND split `[[ ... &&/|| ... ]]`
-        // right-hand / middle fragments.
-        let is_cond_fragment = ws.first().is_some_and(|w| {
+        // right-hand / middle fragments — without misclassifying negated commands like
+        // `! grep -v 'pattern'`.
+        let first_non_bang = ws.iter().find(|w| !matches!(w.as_str(), "!" | "("));
+        let is_cond_fragment = first_non_bang.is_some_and(|w| {
             let trimmed = w.trim_start_matches(['(', '!']);
             let h = basename(trimmed);
-            matches!(h, "test" | "[" | "[[" | "-v" | "-R" | "") || w.starts_with('(')
+            matches!(h, "test" | "[" | "[[" | "-v" | "-R")
         }) || ws.last().is_some_and(|w| w == "]]" || w.ends_with("]]"));
         for (idx, w) in ws.iter().enumerate() {
             let trimmed = w.trim_start_matches(['(', '!']);
@@ -3305,7 +3361,12 @@ impl<'a> ParseCtx<'a> {
                         .or_else(|| caps.get(2))
                         .map(|m| m.as_str())
                         .unwrap_or("");
-                    if let Some(vals) = self.assigned.get(name) {
+                    let lookup = if matches!(name, "@" | "*") {
+                        "__pos_all__"
+                    } else {
+                        name
+                    };
+                    if let Some(vals) = self.assigned.get(lookup) {
                         let m = caps.get(0).unwrap();
                         changed = true;
                         for v in vals {
@@ -3495,6 +3556,9 @@ impl<'a> ParseCtx<'a> {
             let Ok((_, ws)) = try_command_words_with_assigns(&args) else {
                 return true;
             };
+            if ws.iter().any(|w| w.contains(UNRESOLVED)) {
+                return true;
+            }
             if let Some(first) = ws.first() {
                 if first.contains('$') || first.contains('`') || first.contains(SUB_MARK) {
                     return true;
@@ -3646,7 +3710,8 @@ impl<'a> ParseCtx<'a> {
                     }
                     let newline = head == "echo" && !flags.iter().any(|f| f.contains('n'));
                     let rendered = if newline { format!("{data}\n") } else { data };
-                    (vec![(rendered, true)], false)
+                    let has_unresolved = rendered.contains(UNRESOLVED);
+                    (vec![(rendered, true)], has_unresolved)
                 } else if PASS_THROUGH.contains(&head) {
                     let ops: Vec<&String> =
                         ws[1..].iter().filter(|a| !a.starts_with('-')).collect();
@@ -3684,6 +3749,19 @@ impl<'a> ParseCtx<'a> {
                 let kind = reader_kind(&ws);
                 let mut feeds: Vec<(&'static str, String, bool)> = Vec::new();
                 if let Some(k) = kind {
+                    if matches!(k, "shell" | "posix_shell") && !ws.is_empty() {
+                        let sh_ws = peel_shell(&ws);
+                        if SHELLS.contains(&basename(&sh_ws[0])) {
+                            let inv = parse_shell_invocation(&sh_ws);
+                            if inv.from_stdin && inv.operand_idx < sh_ws.len() {
+                                for (pos_i, val) in sh_ws[inv.operand_idx..].iter().enumerate() {
+                                    let clean = val.replace(QNL, " ");
+                                    self.assign(&(pos_i + 1).to_string(), clean.clone());
+                                    self.assign("__pos_all__", clean);
+                                }
+                            }
+                        }
+                    }
                     for (t, a) in &stdin {
                         feeds.push((k, t.clone(), *a));
                     }
@@ -3703,6 +3781,33 @@ impl<'a> ParseCtx<'a> {
                         for (t, a) in self.file_texts(&script, &local) {
                             feeds.push((script_kind, t, a));
                         }
+                        if let Some(fd_num) = fd_path_num(&script) {
+                            if let Some(fd_entries) = fds.get(&RedirFd::Num(fd_num.to_string())) {
+                                for (t, a) in fd_entries {
+                                    feeds.push((script_kind, t.clone(), *a));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !ws.is_empty() {
+                    let sh_ws = peel_shell(&ws);
+                    let phead = basename(&sh_ws[0]);
+                    let ikey = canon_interp(phead);
+                    if inline_flag_letters(ikey).is_some() {
+                        if let Some(op) = interp_first_operand(ikey, &sh_ws[1..]) {
+                            if let Some(fd_num) = fd_path_num(op) {
+                                if fd_num != "0" {
+                                    if let Some(fd_entries) =
+                                        fds.get(&RedirFd::Num(fd_num.to_string()))
+                                    {
+                                        for (t, a) in fd_entries {
+                                            feeds.push(("interp", t.clone(), *a));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if !ws.is_empty() && SHELLS.contains(&basename(&peel_shell(&ws)[0])) {
@@ -3717,6 +3822,14 @@ impl<'a> ParseCtx<'a> {
                             for (t, a) in self.file_texts(&rc, &local) {
                                 feeds.push((rc_kind, t, a));
                             }
+                            if let Some(fd_num) = fd_path_num(&rc) {
+                                if let Some(fd_entries) = fds.get(&RedirFd::Num(fd_num.to_string()))
+                                {
+                                    for (t, a) in fd_entries {
+                                        feeds.push((rc_kind, t.clone(), *a));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3725,6 +3838,13 @@ impl<'a> ParseCtx<'a> {
                 }
                 if matches!(head, "read" | "mapfile" | "readarray") {
                     self.note_read(&ws, &stdin);
+                    if let Some(fd_num) = parse_read_fd(&ws) {
+                        if fd_num != "0" {
+                            if let Some(fd_entries) = fds.get(&RedirFd::Num(fd_num)) {
+                                self.note_read(&ws, fd_entries);
+                            }
+                        }
+                    }
                 }
                 if !stdin.is_empty() && seg.contains(SUB_MARK) {
                     let all_arm = stdin.iter().all(|(_, a)| *a);
@@ -3943,6 +4063,11 @@ impl<'a> ParseCtx<'a> {
                 self.fed_code(&sub.surface, &sub.flow_surface, &sub.docs, written)?
             {
                 if matches!(kind, "shell" | "posix_shell") {
+                    if code.contains(UNRESOLVED) && !self.cfg.hook_readonly {
+                        return Err(
+                            "unreadable dynamic printf/format expansion fed to shell".to_string()
+                        );
+                    }
                     let prev_posix = self.in_posix_sh;
                     if kind == "posix_shell" {
                         self.in_posix_sh = true;
@@ -4116,21 +4241,25 @@ impl<'a> ParseCtx<'a> {
             } else {
                 true
             };
-            // Bind positional parameters (`$1`..`$N`, `$@`, `$*`) when invoking `bash -c '...' _ arg1...`.
+            // Bind positional parameters (`$0`, `$1`..`$N`, `$@`, `$*`) when invoking `bash -c '...' arg0 arg1...`.
             let mut saved_pos: Vec<(String, Option<BTreeSet<String>>)> = Vec::new();
             if SHELLS.contains(&sh_head) {
                 let inv = parse_shell_invocation(&sh_ws);
-                if inv.has_c && inv.operand_idx + 2 < sh_ws.len() {
-                    saved_pos.push((
-                        "__pos_all__".to_string(),
-                        self.assigned.get("__pos_all__").cloned(),
-                    ));
-                    for (pos_i, val) in sh_ws[inv.operand_idx + 2..].iter().enumerate() {
-                        let key = (pos_i + 1).to_string();
-                        saved_pos.push((key.clone(), self.assigned.get(&key).cloned()));
-                        let clean = val.replace(QNL, " ");
-                        self.assign(&key, clean.clone());
-                        self.assign("__pos_all__", clean);
+                if inv.has_c && inv.operand_idx + 1 < sh_ws.len() {
+                    saved_pos.push(("0".to_string(), self.assigned.get("0").cloned()));
+                    self.assign("0", sh_ws[inv.operand_idx + 1].replace(QNL, " "));
+                    if inv.operand_idx + 2 < sh_ws.len() {
+                        saved_pos.push((
+                            "__pos_all__".to_string(),
+                            self.assigned.get("__pos_all__").cloned(),
+                        ));
+                        for (pos_i, val) in sh_ws[inv.operand_idx + 2..].iter().enumerate() {
+                            let key = (pos_i + 1).to_string();
+                            saved_pos.push((key.clone(), self.assigned.get(&key).cloned()));
+                            let clean = val.replace(QNL, " ");
+                            self.assign(&key, clean.clone());
+                            self.assign("__pos_all__", clean);
+                        }
                     }
                 }
             }
@@ -4479,7 +4608,7 @@ impl<'a> ParseCtx<'a> {
         pipes: &[(&str, Vec<Stage>)],
         opts: ScopeOpts,
     ) -> Result<bool, String> {
-        let wrote_egress = opts.wrote_egress
+        let mut wrote_egress = opts.wrote_egress
             || pipes
                 .iter()
                 .flat_map(|(_, stages)| stages.iter())
@@ -4522,6 +4651,37 @@ impl<'a> ParseCtx<'a> {
             }
             if stages.iter().any(stage_shadows_egress_cmd) {
                 egress_shadowed = true;
+            }
+            // Propagate current-shell mutations from `eval`, `source`, and `.` upward into the
+            // enclosing scope (`eval 'PATH=...'`, `eval 'cd /tmp'`, `. ./setup.sh`).
+            for st in stages {
+                let pws = peel_egress_cmd(&st.ws);
+                let phead = pws.first().map(|w| basename(w)).unwrap_or("");
+                if matches!(phead, "eval" | "source" | ".") {
+                    if phead == "eval" {
+                        if let Some(ebody) = self.inner_body(&pws) {
+                            let (d, p, s, w) = self.scan_shell_taint(&ebody);
+                            dir_changed |= d;
+                            path_hijacked |= p;
+                            egress_shadowed |= s;
+                            wrote_egress |= w;
+                        } else {
+                            path_hijacked = true;
+                        }
+                    } else if st.feeds.is_empty() {
+                        dir_changed = true;
+                        path_hijacked = true;
+                        egress_shadowed = true;
+                    } else {
+                        for (_, prog, _) in &st.feeds {
+                            let (d, p, s, w) = self.scan_shell_taint(prog);
+                            dir_changed |= d;
+                            path_hijacked |= p;
+                            egress_shadowed |= s;
+                            wrote_egress |= w;
+                        }
+                    }
+                }
             }
 
             for (k, st) in stages.iter().enumerate() {
@@ -4587,12 +4747,49 @@ impl<'a> ParseCtx<'a> {
         Ok(false)
     }
 
+    fn scan_shell_taint(&mut self, text: &str) -> (bool, bool, bool, bool) {
+        let mut d = false;
+        let mut p = false;
+        let mut s = false;
+        let mut w = false;
+        let mut scratch = BTreeMap::new();
+        let Ok(sub) = self.substitution_bodies(
+            text,
+            SubScanOpts {
+                depth: 1,
+                stop_paren: false,
+                flat: false,
+            },
+        ) else {
+            return (true, true, true, true);
+        };
+        let Ok(pipes) = self.flow(
+            &sub.surface,
+            &sub.flow_surface,
+            &sub.docs,
+            &[],
+            &mut scratch,
+        ) else {
+            return (true, true, true, true);
+        };
+        for (_, stages) in pipes {
+            for st in &stages {
+                d |= stage_changes_dir(st);
+                p |= stage_taints_egress_env(st);
+                s |= stage_shadows_egress_cmd(st);
+                w |= stage_writes_egress(st);
+            }
+        }
+        (d, p, s, w)
+    }
+
     fn unreceipted_scope_inner(&mut self, text: &str, opts: ScopeOpts) -> Result<bool, String> {
         if opts.depth > 4 {
             return Ok(false);
         }
         let expanded = self.expand_braces(text);
         let seeds_before = self.heredoc_arith_seeds.len();
+        let assigns_before = self.heredoc_param_assigns.len();
         let sub = self.substitution_bodies(
             &expanded,
             SubScanOpts {
@@ -4603,6 +4800,15 @@ impl<'a> ParseCtx<'a> {
         )?;
         let new_heredoc_seeds = if self.heredoc_arith_seeds.len() > seeds_before {
             self.heredoc_arith_seeds[seeds_before..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let new_heredoc_exprs: Vec<String> = if self.heredoc_param_assigns.len() > assigns_before {
+            self.heredoc_param_assigns[assigns_before..]
+                .iter()
+                .filter(|(var, _)| self.int_vars.contains(var))
+                .map(|(_, rhs)| rhs.clone())
+                .collect()
         } else {
             Vec::new()
         };
@@ -4630,8 +4836,8 @@ impl<'a> ParseCtx<'a> {
         if self.unreceipted_flow(&pipe_refs, opts)? {
             return Ok(true);
         }
-        if !new_heredoc_seeds.is_empty() && opts.depth < 4 {
-            for ab in self.resolve_arith_bodies(Vec::new(), new_heredoc_seeds)? {
+        if (!new_heredoc_seeds.is_empty() || !new_heredoc_exprs.is_empty()) && opts.depth < 4 {
+            for ab in self.resolve_arith_bodies(new_heredoc_exprs, new_heredoc_seeds)? {
                 let nested_opts = ScopeOpts {
                     armed: false,
                     depth: opts.depth + 1,
@@ -4742,6 +4948,9 @@ impl<'a> ParseCtx<'a> {
                 return true;
             }
             if head == "sed" && (!sed_write_targets(&rest).is_empty() || has_sed_in_place(&rest)) {
+                return true;
+            }
+            if is_awk(&head) && !awk_write_targets(&rest).is_empty() {
                 return true;
             }
             if depth < 4 {
@@ -5027,6 +5236,49 @@ fn repeats(args: &[String], ws: &[String]) -> bool {
         .any(|w| matches!(basename(w), "xargs" | "while" | "until"))
 }
 
+fn peel_egress_cmd(ws: &[String]) -> Vec<String> {
+    let mut cur = ws.to_vec();
+    for _ in 0..8 {
+        let Some(first) = cur.first() else {
+            break;
+        };
+        let head = basename(first);
+        if matches!(head, "builtin" | "command" | "nohup" | "time" | "nice") {
+            let mut i = 1usize;
+            while i < cur.len() {
+                let w = cur[i].as_str();
+                if w == "--" {
+                    i += 1;
+                    break;
+                }
+                if head == "nice" && matches!(w, "-n" | "--adjustment") {
+                    i += 2;
+                    continue;
+                }
+                if w.starts_with('-') && w.len() > 1 {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            cur = cur[i..].to_vec();
+            continue;
+        }
+        if head == "env" {
+            if let Ok((next, _)) = peel_wrapper(&cur, &["-u", "--unset", "-C", "--chdir"], true) {
+                let next_ws: Vec<String> =
+                    next.into_iter().skip_while(|w| is_env_assign(w)).collect();
+                if next_ws.len() < cur.len() {
+                    cur = next_ws;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    cur
+}
+
 fn stage_writes_egress(st: &Stage) -> bool {
     let touches_egress = |w: &str| {
         let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
@@ -5038,25 +5290,45 @@ fn stage_writes_egress(st: &Stage) -> bool {
     if st.writes.iter().any(|w| touches_egress(w)) {
         return true;
     }
-    let Some(first) = st.ws.first() else {
+    let pws = peel_egress_cmd(&st.ws);
+    let Some(first) = pws.first() else {
         return false;
     };
     let head = basename(first);
     if matches!(
         head,
-        "cp" | "mv" | "ln" | "install" | "tee" | "touch" | "dd" | "chmod" | "python" | "python3"
-    ) && st.ws[1..]
+        "cp" | "mv"
+            | "ln"
+            | "install"
+            | "tee"
+            | "touch"
+            | "dd"
+            | "chmod"
+            | "tar"
+            | "unzip"
+            | "patch"
+    ) && pws[1..]
         .iter()
         .any(|w| touches_egress(w) || w.contains("egress.py") || w.contains("open-fleet"))
     {
-        return !(matches!(head, "python" | "python3") && st.ws.len() >= 2 && st.ws[1] != "-c");
+        return true;
+    }
+    if is_python_basename(head) || inline_flag_letters(canon_interp(head)).is_some() {
+        let codes = inline_code(head, &pws[1..]);
+        if !codes.is_empty()
+            && codes.iter().any(|c| {
+                c.contains("egress.py") || c.contains("open-fleet") || c.contains("python")
+            })
+        {
+            return true;
+        }
     }
     false
 }
 
 fn stage_changes_dir(st: &Stage) -> bool {
-    st.ws
-        .first()
+    let pws = peel_egress_cmd(&st.ws);
+    pws.first()
         .is_some_and(|w| matches!(basename(w), "cd" | "pushd" | "popd"))
 }
 
@@ -5079,7 +5351,8 @@ fn stage_taints_egress_env(st: &Stage) -> bool {
         for a in &assigns {
             if let Some(eq) = a.find('=') {
                 let lhs = a[..eq].strip_suffix('+').unwrap_or(&a[..eq]);
-                if is_egress_taint_var(lhs) {
+                let base = lhs.split('[').next().unwrap_or(lhs);
+                if is_egress_taint_var(base) {
                     return true;
                 }
             }
@@ -5091,35 +5364,46 @@ fn stage_taints_egress_env(st: &Stage) -> bool {
                 }
             }
         }
-        if let Some(head) = ws.first().map(|w| basename(w)) {
+        let pws = peel_egress_cmd(&ws);
+        if let Some(head) = pws.first().map(|w| basename(w)) {
             if DECLARERS.contains(&head) {
-                for w in &ws[1..] {
-                    if w.starts_with('-') {
+                for w in &pws[1..] {
+                    if w.starts_with('-') || w.starts_with('+') {
                         continue;
                     }
-                    let lhs = match w.find('=') {
-                        Some(eq) => w[..eq].strip_suffix('+').unwrap_or(&w[..eq]),
-                        None => w.as_str(),
+                    let (lhs, rhs_opt) = match w.split_once('=') {
+                        Some((l, r)) => (l.strip_suffix('+').unwrap_or(l), Some(r)),
+                        None => (w.as_str(), None),
                     };
-                    if is_egress_taint_var(lhs) {
+                    let base = lhs.split('[').next().unwrap_or(lhs);
+                    if is_egress_taint_var(base) {
                         return true;
+                    }
+                    if let Some(rhs) = rhs_opt {
+                        let rbase = rhs.split('[').next().unwrap_or(rhs);
+                        if is_egress_taint_var(rbase) {
+                            return true;
+                        }
                     }
                 }
             } else if head == "unset" {
-                for w in &ws[1..] {
-                    if !w.starts_with('-') && is_egress_taint_var(w) {
-                        return true;
+                for w in &pws[1..] {
+                    if !w.starts_with('-') {
+                        let base = w.split('[').next().unwrap_or(w);
+                        if is_egress_taint_var(base) {
+                            return true;
+                        }
                     }
                 }
             } else if head == "printf" {
                 let mut k = 1usize;
-                while k < ws.len() {
-                    let w = ws[k].as_str();
+                while k < pws.len() {
+                    let w = pws[k].as_str();
                     if w == "--" {
                         break;
                     }
-                    if w == "-v" && k + 1 < ws.len() {
-                        let base = ws[k + 1].split('[').next().unwrap_or(&ws[k + 1]);
+                    if w == "-v" && k + 1 < pws.len() {
+                        let base = pws[k + 1].split('[').next().unwrap_or(&pws[k + 1]);
                         if is_egress_taint_var(base) {
                             return true;
                         }
@@ -5139,15 +5423,15 @@ fn stage_taints_egress_env(st: &Stage) -> bool {
                     break;
                 }
             } else if matches!(head, "read" | "mapfile" | "readarray") {
-                for target in parse_read_targets(&ws) {
+                for target in parse_read_targets(&pws) {
                     let base = target.split('[').next().unwrap_or(&target);
                     if is_egress_taint_var(base) {
                         return true;
                     }
                 }
             } else if (matches!(head, "for" | "select")
-                && ws.get(1).is_some_and(|v| is_egress_taint_var(v)))
-                || (head == "getopts" && ws.get(2).is_some_and(|v| is_egress_taint_var(v)))
+                && pws.get(1).is_some_and(|v| is_egress_taint_var(v)))
+                || (head == "getopts" && pws.get(2).is_some_and(|v| is_egress_taint_var(v)))
             {
                 return true;
             }
@@ -5206,14 +5490,25 @@ fn stage_shadows_egress_cmd(st: &Stage) -> bool {
             }
         }
     }
-    if st.ws.first().map(|w| basename(w)) == Some("alias") {
-        for w in &st.ws[1..] {
+    let pws = peel_egress_cmd(&st.ws);
+    let phead = pws.first().map(|w| basename(w)).unwrap_or("");
+    if phead == "alias" {
+        for w in &pws[1..] {
             if !w.starts_with('-') {
                 if let Some((name, _)) = w.split_once('=') {
                     if is_egress_shadow_name(name) {
                         return true;
                     }
                 }
+            }
+        }
+    } else if phead == "hash" {
+        for w in &pws[1..] {
+            if w == "-p"
+                || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('p'))
+                || (!w.starts_with('-') && is_egress_shadow_name(w))
+            {
+                return true;
             }
         }
     }
@@ -5298,9 +5593,31 @@ fn param_assigns_in_token(tok: &str) -> Vec<(String, String)> {
                 if k > 0 {
                     let var = &inner[..k];
                     if is_ident(var) {
-                        if let Some(rhs) = inner[k..]
+                        let mut rest_idx = k;
+                        if inner.as_bytes().get(rest_idx) == Some(&b'[') {
+                            let mut depth = 0usize;
+                            let mut found_close = false;
+                            for (off, ch) in inner[rest_idx..].char_indices() {
+                                match ch {
+                                    '[' => depth += 1,
+                                    ']' => {
+                                        depth = depth.saturating_sub(1);
+                                        if depth == 0 {
+                                            rest_idx += off + 1;
+                                            found_close = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !found_close {
+                                rest_idx = inner.len();
+                            }
+                        }
+                        if let Some(rhs) = inner[rest_idx..]
                             .strip_prefix(":=")
-                            .or_else(|| inner[k..].strip_prefix('='))
+                            .or_else(|| inner[rest_idx..].strip_prefix('='))
                         {
                             out.push((var.to_string(), rhs.to_string()));
                         }
@@ -5314,6 +5631,88 @@ fn param_assigns_in_token(tok: &str) -> Vec<(String, String)> {
         i += 1;
     }
     out
+}
+
+fn unescape_heredoc_rhs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '$' | '`' | '\\' | '"' => {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                '\n' => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn fd_path_num(path: &str) -> Option<&str> {
+    let rest = path
+        .strip_prefix("/dev/fd/")
+        .or_else(|| path.strip_prefix("/proc/self/fd/"))?;
+    if is_all_ascii_digits(rest) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn parse_read_fd(ws: &[String]) -> Option<String> {
+    let is_mapfile = ws
+        .first()
+        .map(|w| basename(w))
+        .is_some_and(|h| matches!(h, "mapfile" | "readarray"));
+    let mut fd = None;
+    let mut i = 1usize;
+    while i < ws.len() {
+        let w = ws[i].as_str();
+        if w == "--" {
+            break;
+        }
+        if w.starts_with('-') && w.len() > 1 {
+            let cluster = &w[1..];
+            let mut advance = 1usize;
+            for (byte_idx, ch) in cluster.char_indices() {
+                if ch == 'u' {
+                    let tail = &cluster[byte_idx + ch.len_utf8()..];
+                    if !tail.is_empty() {
+                        fd = Some(tail.to_string());
+                    } else if i + 1 < ws.len() {
+                        fd = Some(ws[i + 1].clone());
+                        advance = 2;
+                    }
+                    break;
+                }
+                let takes_arg = if is_mapfile {
+                    matches!(ch, 'd' | 'n' | 'O' | 's' | 'C' | 'c')
+                } else {
+                    matches!(ch, 'a' | 'd' | 'i' | 'n' | 'N' | 'p' | 't')
+                };
+                if takes_arg {
+                    if byte_idx + ch.len_utf8() == cluster.len() && i + 1 < ws.len() {
+                        advance = 2;
+                    }
+                    break;
+                }
+            }
+            i += advance;
+            continue;
+        }
+        break;
+    }
+    fd
 }
 
 fn has_arith_param_in_token(tok: &str) -> bool {
@@ -5344,6 +5743,22 @@ const DENO_VALUE_LONG_OPTS: &[&str] = &[
     "--seed",
 ];
 
+fn deno_short_takes_next(w: &str) -> bool {
+    if !w.starts_with('-') || w.starts_with("--") || w.len() < 2 {
+        return false;
+    }
+    let mut it = w[1..].chars().peekable();
+    while let Some(ch) = it.next() {
+        if matches!(ch, 'c' | 'L') {
+            return it.peek().is_none();
+        }
+        if ch == '=' {
+            return false;
+        }
+    }
+    false
+}
+
 fn deno_eval_code(rest: &[String]) -> Vec<String> {
     let mut i = 0usize;
     while i < rest.len() && rest[i].starts_with('-') {
@@ -5351,8 +5766,8 @@ fn deno_eval_code(rest: &[String]) -> Vec<String> {
         if w == "--" {
             return Vec::new();
         }
-        if !w.contains('=')
-            && (matches!(w, "-c" | "-P" | "-L") || DENO_VALUE_LONG_OPTS.contains(&w))
+        if !(w.starts_with("--") && w.contains('='))
+            && (deno_short_takes_next(w) || DENO_VALUE_LONG_OPTS.contains(&w))
         {
             i += 2;
         } else {
@@ -5379,11 +5794,11 @@ fn deno_eval_code(rest: &[String]) -> Vec<String> {
         if !w.starts_with('-') {
             return vec![w.to_string()];
         }
-        if w.contains('=') {
+        if w.starts_with("--") && w.contains('=') {
             i += 1;
             continue;
         }
-        if matches!(w, "-c" | "-P" | "-L") || DENO_VALUE_LONG_OPTS.contains(&w) {
+        if deno_short_takes_next(w) || DENO_VALUE_LONG_OPTS.contains(&w) {
             i += 2;
             continue;
         }
@@ -5403,8 +5818,8 @@ fn deno_first_operand(rest: &[String]) -> Option<&str> {
         if w == "--" {
             return None;
         }
-        if !w.contains('=')
-            && (matches!(w, "-c" | "-P" | "-L") || DENO_VALUE_LONG_OPTS.contains(&w))
+        if !(w.starts_with("--") && w.contains('='))
+            && (deno_short_takes_next(w) || DENO_VALUE_LONG_OPTS.contains(&w))
         {
             i += 2;
         } else {
@@ -5426,11 +5841,11 @@ fn deno_first_operand(rest: &[String]) -> Option<&str> {
         if !w.starts_with('-') {
             return Some(w);
         }
-        if w.contains('=') {
+        if w.starts_with("--") && w.contains('=') {
             i += 1;
             continue;
         }
-        if matches!(w, "-c" | "-P" | "-L") || DENO_VALUE_LONG_OPTS.contains(&w) {
+        if deno_short_takes_next(w) || DENO_VALUE_LONG_OPTS.contains(&w) {
             i += 2;
             continue;
         }
@@ -5605,6 +6020,118 @@ pub(crate) fn awk_sources(rest: &[String]) -> (Vec<String>, bool) {
         break;
     }
     (progs, saw_file)
+}
+
+fn awk_long_write_target(opt: &str) -> Option<String> {
+    let (name, eq_val) = match opt.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (opt, None),
+    };
+    if (name.len() >= 3 && "pretty-print".starts_with(name))
+        || (name.len() >= 3 && "profile".starts_with(name))
+    {
+        return Some(
+            eq_val
+                .filter(|v| !v.is_empty())
+                .unwrap_or("awkprof.out")
+                .to_string(),
+        );
+    }
+    if name.len() >= 2 && "dump-variables".starts_with(name) {
+        return Some(
+            eq_val
+                .filter(|v| !v.is_empty())
+                .unwrap_or("awkvars.out")
+                .to_string(),
+        );
+    }
+    None
+}
+
+pub(crate) fn awk_write_targets(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if w == "--" {
+            break;
+        }
+        if let Some(long_opt) = w.strip_prefix("--") {
+            let mut cur = long_opt;
+            while let Some((first, tail)) = cur.split_once(',') {
+                if let Some(t) = awk_long_write_target(first) {
+                    out.push(t);
+                }
+                cur = tail;
+            }
+            if let Some(t) = awk_long_write_target(cur) {
+                out.push(t);
+            } else if matches!(awk_long_kind(cur), Some((_, None))) && i + 1 < rest.len() {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(w, "-f" | "-E" | "-i" | "-l" | "-e" | "-v" | "-F") {
+            i += 2;
+            continue;
+        }
+        if w.starts_with('-') && w.len() > 1 {
+            let cluster = &w[1..];
+            for (byte_idx, flag) in cluster.char_indices() {
+                let tail = &cluster[byte_idx + flag.len_utf8()..];
+                if matches!(flag, 'o' | 'p') {
+                    out.push(if tail.is_empty() {
+                        "awkprof.out".to_string()
+                    } else {
+                        tail.to_string()
+                    });
+                    break;
+                }
+                if flag == 'd' {
+                    out.push(if tail.is_empty() {
+                        "awkvars.out".to_string()
+                    } else {
+                        tail.to_string()
+                    });
+                    break;
+                }
+                if matches!(flag, 'D' | 'L') {
+                    break;
+                }
+                if flag == 'W' {
+                    let mut operand = tail.to_string();
+                    if operand.is_empty() && i + 1 < rest.len() {
+                        i += 1;
+                        operand = rest[i].clone();
+                    }
+                    let mut cur = operand.as_str();
+                    while let Some((first, rem)) = cur.split_once(',') {
+                        if let Some(t) = awk_long_write_target(first) {
+                            out.push(t);
+                        }
+                        cur = rem;
+                    }
+                    if let Some(t) = awk_long_write_target(cur) {
+                        out.push(t);
+                    } else if matches!(awk_long_kind(cur), Some((_, None))) && i + 1 < rest.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                if matches!(flag, 'f' | 'E' | 'e' | 'F' | 'v' | 'i' | 'l') {
+                    if tail.is_empty() && i + 1 < rest.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    out
 }
 
 pub(crate) fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
@@ -5869,26 +6396,72 @@ fn code_commands(code: &str) -> Vec<String> {
             out.push(unescape_code_literal(val));
         }
     }
-    // Parenthesis-less Ruby/Perl exec calls (`system "rm -rf /"`, `system "rm", "-rf", "/"`).
-    for caps in bare_exec_call_re().captures_iter(code) {
-        let Some(tail) = caps.get(1).map(|m| m.as_str()) else {
+    // Parenthesis-less Ruby/Perl exec calls (`system "rm -rf /"`, `system"rm -rf /"`,
+    // `system ":; git push --force origin main"`, `system "rm", "-rf", "/"`): scan quote-aware
+    // so `;` inside quotes does not truncate the call and no space is required before `"` / `'`.
+    for m in bare_exec_kw_re().find_iter(code) {
+        if m.start() > 0 {
+            let prev = code_bytes[m.start() - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let mut p = m.end();
+        if p < code_bytes.len() && (code_bytes[p].is_ascii_alphanumeric() || code_bytes[p] == b'_')
+        {
             continue;
-        };
-        if tail.trim_start().starts_with('(') {
+        }
+        let mut saw_space = false;
+        while p < code_bytes.len() && matches!(code_bytes[p], b' ' | b'\t') {
+            saw_space = true;
+            p += 1;
+        }
+        if p >= code_bytes.len() || code_bytes[p] == b'(' {
+            continue;
+        }
+        if !saw_space && !matches!(code_bytes[p], b'"' | b'\'') {
             continue;
         }
         let mut items = Vec::new();
-        for lm in code_literal_re().captures_iter(tail) {
-            let val = lm
-                .get(1)
-                .or_else(|| lm.get(2))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            let unescaped = unescape_code_literal(val);
-            if !unescaped.trim().is_empty() {
-                out.push(unescaped.clone());
-                items.push(unescaped);
+        let mut j = p;
+        while j < code_bytes.len() {
+            let b = code_bytes[j];
+            if matches!(b, b';' | b'\n' | b')' | b'}') {
+                break;
             }
+            if b == b'"' || b == b'\'' {
+                let q = b;
+                let start = j + 1;
+                j += 1;
+                let mut closed = false;
+                while j < code_bytes.len() {
+                    if code_bytes[j] == b'\\' && j + 1 < code_bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if code_bytes[j] == q {
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    let raw_lit = &code[start..j];
+                    let unescaped = if q == b'"' {
+                        unescape_code_literal(raw_lit)
+                    } else {
+                        raw_lit.replace("\\'", "'").replace("\\\\", "\\")
+                    };
+                    if !unescaped.trim().is_empty() {
+                        out.push(unescaped.clone());
+                        items.push(unescaped);
+                    }
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            j += 1;
         }
         if items.len() > 1 {
             out.push(shlex_join(&items));
@@ -5908,23 +6481,101 @@ fn unescape_code_literal(raw: &str) -> String {
         return raw.to_string();
     }
     let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\'' => out.push('\''),
-                '\\' => out.push('\\'),
+    while i < n {
+        if chars[i] == '\\' && i + 1 < n {
+            let nxt = chars[i + 1];
+            match nxt {
+                'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                '"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                '\'' => {
+                    out.push('\'');
+                    i += 2;
+                }
+                '\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                'x' | 'u' | 'U' => {
+                    if matches!(nxt, 'x' | 'u') && chars.get(i + 2) == Some(&'{') {
+                        let mut end = i + 3;
+                        while end < n && chars[end].is_ascii_hexdigit() && end < i + 11 {
+                            end += 1;
+                        }
+                        if end > i + 3 && chars.get(end) == Some(&'}') {
+                            let digits: String = chars[i + 3..end].iter().collect();
+                            if let Ok(code) = u32::from_str_radix(&digits, 16) {
+                                if code != 0 {
+                                    if let Some(ch) = char::from_u32(code) {
+                                        out.push(ch);
+                                    }
+                                }
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    let max_len = match nxt {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let mut end = i + 2;
+                    while end < n && end < i + 2 + max_len && chars[end].is_ascii_hexdigit() {
+                        end += 1;
+                    }
+                    if end > i + 2 {
+                        let digits: String = chars[i + 2..end].iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&digits, 16) {
+                            if code != 0 {
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                }
+                            }
+                        }
+                        i = end;
+                    } else {
+                        out.push('\\');
+                        out.push(nxt);
+                        i += 2;
+                    }
+                }
+                '0'..='7' => {
+                    let mut end = i + 1;
+                    while end < n && end < i + 4 && ('0'..='7').contains(&chars[end]) {
+                        end += 1;
+                    }
+                    let digits: String = chars[i + 1..end].iter().collect();
+                    let code = u32::from_str_radix(&digits, 8).unwrap_or(0) & 255;
+                    if code != 0 {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    i = end;
+                }
                 other => {
                     out.push('\\');
                     out.push(other);
+                    i += 2;
                 }
             }
-            i += 2;
         } else {
             out.push(chars[i]);
             i += 1;
@@ -6704,9 +7355,6 @@ fn interp_takes_long_arg(key: &str, w: &str) -> bool {
                 | "--max-old-space-size-percentage"
                 | "--inspect-publish-uid"
                 | "--inspect-port"
-                | "--inspect"
-                | "--inspect-brk"
-                | "--inspect-wait"
                 | "--use-largepages"
                 | "--watch-kill-signal"
         ),
@@ -6790,9 +7438,6 @@ fn interp_takes_long_arg(key: &str, w: &str) -> bool {
                 | "--elide-lines"
                 | "--fetch-preconnect"
                 | "--max-http-header-size"
-                | "--inspect"
-                | "--inspect-brk"
-                | "--inspect-wait"
         ),
         _ => false,
     }
@@ -6837,7 +7482,7 @@ fn interp_first_operand_idx(key: &str, rest: &[String]) -> Option<usize> {
             }
             return (i + 1 < rest.len()).then_some(i + 1);
         }
-        if w.contains('=') {
+        if w.starts_with("--") && w.contains('=') {
             i += 1;
             continue;
         }
@@ -7015,6 +7660,17 @@ fn reader_kind(ws: &[String]) -> Option<&'static str> {
     }
     let first_op = if SHELLS.contains(&head) {
         let inv = parse_shell_invocation(&ws);
+        if inv
+            .rcfiles
+            .iter()
+            .any(|rc| STDIN_FILES.contains(&rc.as_str()))
+        {
+            return Some(if is_posix_shell_head(head) {
+                "posix_shell"
+            } else {
+                "shell"
+            });
+        }
         ws.get(inv.operand_idx).map(String::as_str)?
     } else if inline_flag_letters(canon_interp(head)).is_some() {
         interp_first_operand(canon_interp(head), &ws[1..])?
@@ -7041,6 +7697,81 @@ fn reader_kind(ws: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Decode a single backslash escape at `chars[i] == '\\'`. Returns `(emitted_opt, next_index, stop)`
+/// where `code == 0` emits `None` (matching Bash/dash stripping NUL bytes from stdin/scripts).
+fn decode_one_escape(chars: &[char], i: usize, percent_b: bool) -> (Option<String>, usize, bool) {
+    let n = chars.len();
+    if i + 1 >= n {
+        return (Some("\\".to_string()), n, false);
+    }
+    let nxt = chars[i + 1];
+    let simple = match nxt {
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'e' | 'E' => Some('\x1b'),
+        'f' => Some('\x0c'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\x0b'),
+        '\\' => Some('\\'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '?' => Some('?'),
+        _ => None,
+    };
+    if let Some(c) = simple {
+        return (Some(c.to_string()), i + 2, false);
+    }
+    if ('0'..='7').contains(&nxt) {
+        let max_digits = if percent_b && nxt == '0' { 4 } else { 3 };
+        let mut end = i + 1;
+        while end < n && end < i + 1 + max_digits && ('0'..='7').contains(&chars[end]) {
+            end += 1;
+        }
+        let raw_digits: String = chars[i + 1..end].iter().collect();
+        let digits = if percent_b && nxt == '0' {
+            &raw_digits[1..]
+        } else {
+            raw_digits.as_str()
+        };
+        let code =
+            u32::from_str_radix(if digits.is_empty() { "0" } else { digits }, 8).unwrap_or(0) & 255;
+        let emitted = if code == 0 {
+            None
+        } else {
+            Some(char::from_u32(code).unwrap_or('?').to_string())
+        };
+        return (emitted, end, false);
+    }
+    if matches!(nxt, 'x' | 'u' | 'U') {
+        let max_len = match nxt {
+            'x' => 2,
+            'u' => 4,
+            _ => 8,
+        };
+        let mut end = i + 2;
+        while end < n && end < i + 2 + max_len && chars[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        if end > i + 2 {
+            let digits: String = chars[i + 2..end].iter().collect();
+            let code = u32::from_str_radix(&digits, 16).unwrap_or(0x110000);
+            let emitted = if code == 0 {
+                None
+            } else {
+                Some(char::from_u32(code).unwrap_or('?').to_string())
+            };
+            return (emitted, end, false);
+        }
+        return (Some(format!("\\{nxt}")), i + 2, false);
+    }
+    if nxt == 'c' && percent_b {
+        return (None, n, true);
+    }
+    (Some(format!("\\{nxt}")), i + 2, false)
+}
+
 fn decode_escapes(text: &str, percent_b: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -7049,83 +7780,36 @@ fn decode_escapes(text: &str, percent_b: bool) -> String {
 
     while i < n {
         let ch = chars[i];
-        if ch != '\\' || i + 1 >= n {
-            out.push(ch);
+        if ch != '\\' {
+            if ch != '\0' {
+                out.push(ch);
+            }
             i += 1;
             continue;
         }
-        let nxt = chars[i + 1];
-        let simple = match nxt {
-            'a' => Some('\x07'),
-            'b' => Some('\x08'),
-            'e' | 'E' => Some('\x1b'),
-            'f' => Some('\x0c'),
-            'n' => Some('\n'),
-            'r' => Some('\r'),
-            't' => Some('\t'),
-            'v' => Some('\x0b'),
-            '\\' => Some('\\'),
-            '"' => Some('"'),
-            '\'' => Some('\''),
-            '?' => Some('?'),
-            _ => None,
-        };
-        if let Some(c) = simple {
-            out.push(c);
-            i += 2;
-        } else if ('0'..='7').contains(&nxt) {
-            let max_digits = if percent_b && nxt == '0' { 4 } else { 3 };
-            let mut end = i + 1;
-            while end < n && end < i + 1 + max_digits && ('0'..='7').contains(&chars[end]) {
-                end += 1;
-            }
-            let raw_digits: String = chars[i + 1..end].iter().collect();
-            let digits = if percent_b && nxt == '0' {
-                &raw_digits[1..]
-            } else {
-                raw_digits.as_str()
-            };
-            let code = u32::from_str_radix(if digits.is_empty() { "0" } else { digits }, 8)
-                .unwrap_or(0)
-                & 255;
-            out.push(char::from_u32(code).unwrap_or('?'));
-            i = end;
-        } else if matches!(nxt, 'x' | 'u' | 'U') {
-            let max_len = match nxt {
-                'x' => 2,
-                'u' => 4,
-                _ => 8,
-            };
-            let mut end = i + 2;
-            while end < n && end < i + 2 + max_len && chars[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            if end > i + 2 {
-                let digits: String = chars[i + 2..end].iter().collect();
-                let code = u32::from_str_radix(&digits, 16).unwrap_or(0x110000);
-                out.push(char::from_u32(code).unwrap_or('?'));
-                i = end;
-            } else {
-                out.push('\\');
-                out.push(nxt);
-                i += 2;
-            }
-        } else if nxt == 'c' && percent_b {
-            break;
-        } else {
-            out.push('\\');
-            out.push(nxt);
-            i += 2;
+        let (emitted, next_i, stop) = decode_one_escape(&chars, i, percent_b);
+        if let Some(s) = emitted {
+            out.push_str(&s);
         }
+        if stop {
+            break;
+        }
+        i = next_i;
     }
 
     out
 }
 
-fn py_int_base0(text: &str) -> i128 {
+fn printf_int_base0(text: &str) -> Option<i128> {
     let t = text.trim();
     if t.is_empty() {
-        return 0;
+        return None;
+    }
+    let mut chs = t.chars();
+    if let (Some(first), Some(second)) = (chs.next(), chs.next()) {
+        if first == SQ || first == DQ {
+            return Some(second as i128);
+        }
     }
     let (neg, body) = if let Some(rest) = t.strip_prefix('-') {
         (true, rest)
@@ -7140,32 +7824,20 @@ fn py_int_base0(text: &str) -> i128 {
         i128::from_str_radix(oct, 8).ok()
     } else if let Some(bin) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
         i128::from_str_radix(bin, 2).ok()
-    } else if body.starts_with('0') && body.len() > 1 && body.bytes().any(|b| b != b'0') {
-        None
+    } else if body.starts_with('0') && body.len() > 1 {
+        if body.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            i128::from_str_radix(body, 8).ok()
+        } else {
+            None
+        }
     } else {
         body.parse::<i128>().ok()
-    };
-    match parsed {
-        Some(v) => {
-            if neg {
-                -v
-            } else {
-                v
-            }
-        }
-        None => 0,
-    }
+    }?;
+    Some(if neg { -parsed } else { parsed })
 }
 
 fn printf_number(text: &str) -> i128 {
-    let t = text.trim();
-    let mut chars = t.chars();
-    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
-        if first == SQ || first == DQ {
-            return second as i128;
-        }
-    }
-    py_int_base0(t)
+    printf_int_base0(text).unwrap_or(0)
 }
 
 fn printf_decimal(text: &str) -> i64 {
@@ -7178,69 +7850,144 @@ fn printf_decimal(text: &str) -> i64 {
     }
 }
 
-fn printf_star(text: &str) -> Option<i64> {
+#[derive(Clone, Copy)]
+enum PrintfStarVal {
+    Decimal(i64),
+    Base0(i64),
+    Unread,
+}
+
+fn printf_star_kind(text: &str) -> PrintfStarVal {
     let t = text.trim();
     let body = t
         .strip_prefix('+')
         .or_else(|| t.strip_prefix('-'))
         .unwrap_or(t);
-    let valid = body == "0"
+    let valid_dec = body == "0"
         || (!body.is_empty() && !body.starts_with('0') && body.bytes().all(|b| b.is_ascii_digit()));
-    if valid {
-        t.parse::<i64>().ok()
-    } else {
-        None
+    if valid_dec {
+        if let Ok(v) = t.parse::<i64>() {
+            return PrintfStarVal::Decimal(v);
+        }
     }
+    if let Some(v) = printf_int_base0(t).and_then(|n| i64::try_from(n).ok()) {
+        return PrintfStarVal::Base0(v);
+    }
+    PrintfStarVal::Unread
 }
 
-fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
-    let mut out = String::new();
-    let mut next_idx = 0usize;
-    let mut unsure_flag = false;
-    let decoded_fmt = decode_escapes(fmt, false);
-
-    // Detect any `%` in `decoded_fmt` that `printf_spec_re()` does not recognize (e.g. POSIX
-    // positional `%1$s` or malformed specifiers) so unknown format specs fail closed via `unsure`.
-    let has_unrecognized_percent = {
-        let mut covered = vec![false; decoded_fmt.len()];
-        for m in printf_spec_re().find_iter(&decoded_fmt) {
-            for slot in &mut covered[m.start()..m.end()] {
-                *slot = true;
+/// Render a Bash `%(...)T` strftime format string: pure-numeric directives (`%s`, `%Y`, `%m`, ...)
+/// render as `"0"` without marking `unsure`, whereas locale-dependent or unknown `%` directives
+/// mark `unsure` so dynamic strftime text cannot hide commands.
+fn render_strftime_fmt(time_fmt: &str) -> (String, bool) {
+    let chars: Vec<char> = time_fmt.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(time_fmt.len());
+    let mut unsure = false;
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < n && matches!(chars[j], '-' | '_' | '0' | '^' | '#' | '+') {
+            j += 1;
+        }
+        while j < n && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j < n && matches!(chars[j], 'E' | 'O') {
+            j += 1;
+        }
+        if j >= n {
+            unsure = true;
+            break;
+        }
+        match chars[j] {
+            '%' => out.push('%'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            's' | 'Y' | 'm' | 'd' | 'H' | 'M' | 'S' | 'j' | 'u' | 'w' | 'W' | 'U' | 'C' | 'y'
+            | 'e' | 'k' | 'l' | 'g' | 'G' | 'V' | 'z' | 'F' | 'T' | 'R' | 'D' | 'I' => {
+                out.push('0');
+            }
+            _ => {
+                unsure = true;
             }
         }
-        decoded_fmt
-            .bytes()
-            .enumerate()
-            .any(|(idx, b)| b == b'%' && !covered[idx])
-    };
-    if has_unrecognized_percent {
-        unsure_flag = true;
+        i = j + 1;
     }
+    (out, unsure)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintfPass {
+    /// Emit base-0 (`07`, `0x7`, `'a`) truncated `*` values and whole arg on genuinely unread `*`.
+    Base0Cut,
+    /// Emit whole untruncated arg on base-0 `*` and `UNRESOLVED` on genuinely unread `*` / specs.
+    AltMark,
+}
+
+fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, bool) {
+    let fchars: Vec<char> = fmt.chars().collect();
+    let mut byte_offsets: Vec<usize> = fmt.char_indices().map(|(b, _)| b).collect();
+    byte_offsets.push(fmt.len());
+    let fn_len = fchars.len();
+
+    let mut out = String::new();
+    let mut next_idx = 0usize;
+    let mut need_alt = false;
+    let mut has_unrecognized_percent = false;
 
     loop {
         let mut used = 0usize;
-        let replaced = printf_spec_re().replace_all(&decoded_fmt, |caps: &Captures| {
-            if caps.get(1).is_some() {
-                return "%".to_string();
-            }
-            if let Some(time_fmt) = caps.get(2).map(|m| m.as_str()) {
-                used += 1;
-                next_idx += 1;
-                if time_fmt.contains('%') {
-                    unsure_flag = true;
-                    if mark {
-                        return UNRESOLVED.to_string();
-                    }
-                    return time_fmt
-                        .replace("%%", "%")
-                        .replace("%n", "\n")
-                        .replace("%t", "\t");
+        let mut pos = 0usize;
+        while pos < fn_len {
+            let ch = fchars[pos];
+            if ch == '\\' {
+                // Decode backslash escapes in the SAME pass as `%` specifiers so `\x25.0s` /
+                // `\045.0s` / `\u0025.0s` emit a literal `%` and NEVER consume arguments.
+                let (emitted, next_pos, _) = decode_one_escape(&fchars, pos, false);
+                if let Some(s) = emitted {
+                    out.push_str(&s);
                 }
-                return time_fmt.to_string();
+                pos = next_pos;
+                continue;
             }
-            let flags = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-            let mut width = caps.get(4).map(|m| m.as_str()).unwrap_or("").to_string();
-            let prec = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+            if ch != '%' {
+                if ch != '\0' {
+                    out.push(ch);
+                }
+                pos += 1;
+                continue;
+            }
+            let slice = &fmt[byte_offsets[pos]..];
+            let Some(caps) = printf_spec_re().captures(slice) else {
+                has_unrecognized_percent = true;
+                need_alt = true;
+                out.push('%');
+                pos += 1;
+                continue;
+            };
+            let match_bytes = caps.get(0).unwrap().end();
+            let target_byte = byte_offsets[pos] + match_bytes;
+            let next_pos = byte_offsets[pos..]
+                .binary_search(&target_byte)
+                .map(|off| pos + off)
+                .unwrap_or(fn_len);
+
+            if caps.get(1).is_some() {
+                out.push('%');
+                pos = next_pos;
+                continue;
+            }
+
+            let flags = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let mut width = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+            let prec = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            let time_fmt_opt = caps.get(5).map(|m| m.as_str());
             let conv = caps
                 .get(6)
                 .and_then(|m| m.as_str().chars().next())
@@ -7253,11 +8000,27 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
             };
 
             if width == "*" {
-                width = printf_star(&take()).unwrap_or(0).to_string();
+                let w_arg = take();
+                width = match printf_star_kind(&w_arg) {
+                    PrintfStarVal::Decimal(v) | PrintfStarVal::Base0(v) => v.to_string(),
+                    PrintfStarVal::Unread => "0".to_string(),
+                };
             }
-            let (cut, unread) = if prec == ".*" {
-                let s = printf_star(&take());
-                (s, s.is_none())
+            let (cut, unread_prec) = if prec == ".*" {
+                match printf_star_kind(&take()) {
+                    PrintfStarVal::Decimal(v) => (Some(v), false),
+                    PrintfStarVal::Base0(v) => {
+                        need_alt = true;
+                        match pass {
+                            PrintfPass::Base0Cut => (Some(v), false),
+                            PrintfPass::AltMark => (None, false),
+                        }
+                    }
+                    PrintfStarVal::Unread => {
+                        need_alt = true;
+                        (None, true)
+                    }
+                }
             } else if !prec.is_empty() {
                 let pbody = if prec.len() > 1 { &prec[1..] } else { "0" };
                 (Some(printf_decimal(pbody)), false)
@@ -7265,39 +8028,67 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
                 (None, false)
             };
 
-            let arg = take();
-            let text = match conv {
-                's' | 'b' | 'c' | 'q' => {
-                    let mut t = if conv == 'b' {
-                        decode_escapes(&arg, true)
-                    } else {
-                        arg
-                    };
-                    if unread {
-                        unsure_flag = true;
-                        return if mark { UNRESOLVED.to_string() } else { t };
+            let rendered_piece = if let Some(time_fmt) = time_fmt_opt {
+                let _ = take();
+                let (mut t, tf_unsure) = render_strftime_fmt(time_fmt);
+                if tf_unsure || unread_prec {
+                    need_alt = true;
+                    if pass == PrintfPass::AltMark {
+                        out.push_str(UNRESOLVED);
+                        pos = next_pos;
+                        continue;
                     }
-                    if conv == 'c' {
-                        t = t.chars().take(1).collect();
-                    } else if let Some(c) = cut {
-                        if c >= 0 {
-                            t = t.chars().take(c as usize).collect();
+                }
+                if let Some(c) = cut {
+                    if c >= 0 {
+                        t = t.chars().take(c as usize).collect();
+                    }
+                }
+                t
+            } else {
+                let arg = take();
+                match conv {
+                    's' | 'b' | 'c' | 'q' => {
+                        let mut t = if conv == 'b' {
+                            decode_escapes(&arg, true)
+                        } else {
+                            arg.replace('\0', "")
+                        };
+                        if unread_prec {
+                            need_alt = true;
+                            if pass == PrintfPass::AltMark {
+                                out.push_str(UNRESOLVED);
+                                pos = next_pos;
+                                continue;
+                            }
+                        }
+                        if conv == 'c' {
+                            t = t.chars().take(1).collect();
+                        } else if let Some(c) = cut {
+                            if c >= 0 {
+                                t = t.chars().take(c as usize).collect();
+                            }
+                        }
+                        t
+                    }
+                    'd' | 'i' | 'u' => printf_number(&arg).to_string(),
+                    'x' | 'X' | 'o' if printf_number(&arg) >= 0 => {
+                        let v = printf_number(&arg);
+                        match conv {
+                            'x' => format!("{v:x}"),
+                            'X' => format!("{v:X}"),
+                            _ => format!("{v:o}"),
                         }
                     }
-                    t
-                }
-                'd' | 'i' | 'u' => printf_number(&arg).to_string(),
-                'x' | 'X' | 'o' if printf_number(&arg) >= 0 => {
-                    let v = printf_number(&arg);
-                    match conv {
-                        'x' => format!("{v:x}"),
-                        'X' => format!("{v:X}"),
-                        _ => format!("{v:o}"),
+                    _ => {
+                        need_alt = true;
+                        if pass == PrintfPass::AltMark {
+                            out.push_str(UNRESOLVED);
+                            pos = next_pos;
+                            continue;
+                        }
+                        arg
                     }
-                }
-                _ => {
-                    unsure_flag = true;
-                    return if mark { UNRESOLVED.to_string() } else { arg };
                 }
             };
 
@@ -7306,34 +8097,53 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
             } else {
                 printf_decimal(&width).unsigned_abs().min(4096) as usize
             };
-            let char_len = text.chars().count();
+            let char_len = rendered_piece.chars().count();
             if char_len >= pad {
-                text
+                out.push_str(&rendered_piece);
             } else {
                 let spaces = " ".repeat(pad - char_len);
                 if flags.contains('-') || width.starts_with('-') {
-                    format!("{text}{spaces}")
+                    out.push_str(&rendered_piece);
+                    out.push_str(&spaces);
                 } else {
-                    format!("{spaces}{text}")
+                    out.push_str(&spaces);
+                    out.push_str(&rendered_piece);
                 }
             }
-        });
-        out.push_str(&replaced);
+            pos = next_pos;
+        }
         if used == 0 || next_idx >= args.len() {
-            if has_unrecognized_percent && mark {
+            if has_unrecognized_percent && pass == PrintfPass::AltMark {
                 return (UNRESOLVED.to_string(), true);
             }
-            return (out, unsure_flag);
+            return (out, need_alt);
         }
     }
 }
 
+fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
+    printf_render_pass(
+        fmt,
+        args,
+        if mark {
+            PrintfPass::AltMark
+        } else {
+            PrintfPass::Base0Cut
+        },
+    )
+}
+
 fn printf_text(fmt: &str, args: &[String]) -> String {
-    let (whole, unsure) = printf_render(fmt, args, false);
-    if !unsure {
-        whole
+    let (primary, need_alt) = printf_render_pass(fmt, args, PrintfPass::Base0Cut);
+    if !need_alt {
+        primary
     } else {
-        format!("{whole}\n{}", printf_render(fmt, args, true).0)
+        let alt = printf_render_pass(fmt, args, PrintfPass::AltMark).0;
+        if alt == primary {
+            primary
+        } else {
+            format!("{primary}\n{alt}")
+        }
     }
 }
 
@@ -7509,6 +8319,10 @@ fn write_targets(seg: &str) -> Result<Vec<(String, String)>, String> {
                 out.push((op.clone(), op));
             }
         }
+    } else if is_awk(&head) {
+        for t in awk_write_targets(&rest) {
+            out.push((t.clone(), t));
+        }
     }
     Ok(out)
 }
@@ -7582,7 +8396,7 @@ fn argv_line(arr: &[Value]) -> Result<(String, bool), String> {
     }
     if !argv.is_empty() && SHELLS.contains(&basename(&argv[0])) {
         let inv = parse_shell_invocation(&argv);
-        if inv.has_c && inv.operand_idx < argv.len() && inv.rcfiles.is_empty() {
+        if inv.has_c && inv.operand_idx + 1 == argv.len() && inv.rcfiles.is_empty() {
             return Ok((
                 argv[inv.operand_idx].clone(),
                 is_posix_shell_head(basename(&argv[0])),
@@ -7846,11 +8660,18 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
         }
     }
 
-    // Evaluate indirect arithmetic/subscript/slice expansions collected from unquoted heredocs
-    // after Pass 1 & Pass 2 have populated `ctx.assigned` and `ctx.int_vars`.
-    if !ctx.heredoc_arith_seeds.is_empty() {
+    // Evaluate indirect arithmetic/subscript/slice expansions and `declare -i` parameter
+    // assignments collected from unquoted heredocs after Pass 1 & Pass 2 have populated
+    // `ctx.assigned` and `ctx.int_vars`.
+    if !ctx.heredoc_arith_seeds.is_empty() || !ctx.heredoc_param_assigns.is_empty() {
         let seeds = ctx.heredoc_arith_seeds.clone();
-        for abody in ctx.resolve_arith_bodies(Vec::new(), seeds)? {
+        let heredoc_exprs: Vec<String> = ctx
+            .heredoc_param_assigns
+            .iter()
+            .filter(|(var, _)| ctx.int_vars.contains(var))
+            .map(|(_, rhs)| rhs.clone())
+            .collect();
+        for abody in ctx.resolve_arith_bodies(heredoc_exprs, seeds)? {
             let pairs = ctx.body_pairs(&abody, Some(&mut body_texts))?;
             for (_, inner) in pairs {
                 let inner_views = ctx.views(&inner, 1, Some(&mut body_texts))?;

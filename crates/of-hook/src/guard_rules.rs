@@ -1889,6 +1889,11 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
         }
     }
 
+    if shlex_util::is_awk(&head) {
+        for target in shell_parse::awk_write_targets(&rest) {
+            out.push((target, false));
+        }
+    }
     for code in shell_parse::inline_code(&head, &rest) {
         out.extend(code_guard_targets(&code, depth, cfg));
     }
