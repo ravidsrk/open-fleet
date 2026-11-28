@@ -4,7 +4,9 @@
 //! and WIP-curve protocol rows (#259, #281, #286, #365, #386, #389, #784).
 
 use crate::base64_codec::decode_strict;
-use crate::dispatch_sign::{canonical_record, verify_bytes, TRANSCRIPT_FIELDS};
+use crate::dispatch_sign::{
+    canonical_record, current_engine_binary_sha256, is_hex64, verify_bytes, TRANSCRIPT_FIELDS,
+};
 use crate::inventory::{
     check_entries, find_signature, inventory_digest, load_report, repo_root, rev_exists,
     verify_signature, InventoryEntry, SIGNATURE_TAG,
@@ -291,8 +293,16 @@ pub fn blob_at(rev: &str, path_text: &str, root: &Path) -> Option<Vec<u8>> {
 }
 
 pub fn tree_of(rev: &str, root: &Path) -> Option<String> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return None;
+    }
     let spec = format!("{rev}^{{tree}}");
-    let out = run_git_repo(root, &["rev-parse", &spec], &[]).ok()?;
+    let out = run_git_repo(
+        root,
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+        &[],
+    )
+    .ok()?;
     let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.code == 0 && !trimmed.is_empty() {
         Some(trimmed)
@@ -433,11 +443,26 @@ pub fn is_python_interpreter(token: &str, root: &Path) -> bool {
     if !python_name_re().is_match(name) {
         return false;
     }
-    if !token.contains('/') {
+    if !token.contains('/') && !token.contains('\\') {
         return true;
     }
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    let is_posix_abs = token.starts_with('/');
+    if (!path.is_absolute() && !is_posix_abs)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return false;
+    }
+    if is_posix_abs {
+        let norm_posix = token.trim_end_matches('/');
+        if norm_posix == "/tmp"
+            || norm_posix.starts_with("/tmp/")
+            || norm_posix == "/var/tmp"
+            || norm_posix.starts_with("/var/tmp/")
+            || norm_posix == "/dev/shm"
+            || norm_posix.starts_with("/dev/shm/")
+        {
+            return false;
+        }
     }
     let Ok(repo) = resolve_path_nonstrict(root) else {
         return false;
@@ -1413,19 +1438,31 @@ pub fn signed_transcript(
         }
     }
 
-    let files = record
-        .get("toolchain")
-        .and_then(|v| v.as_object())
-        .and_then(|tc| tc.get("files"))
-        .and_then(|f| f.as_object());
-    match files {
-        None => {
-            problems.push(format!(
-                "its toolchain names no file set (toolchain.files) — which verifier reached the verdict is unknown; a verify_sha256 alone covers one of the {} files the verifier loads (h409 F-5)",
-                TOOLCHAIN_FILES.len()
-            ));
+    let tc = record.get("toolchain").and_then(|v| v.as_object());
+    let engine = tc.and_then(|t| t.get("engine")).and_then(|v| v.as_str());
+    let files = tc.and_then(|t| t.get("files")).and_then(|f| f.as_object());
+
+    if engine == Some("rust") {
+        let bin_sha = tc
+            .and_then(|t| t.get("engine_binary_sha256"))
+            .and_then(|v| v.as_str())
+            .filter(|s| is_hex64(s));
+        if bin_sha.is_none() {
+            problems.push(
+                "its toolchain.engine is \"rust\" but toolchain.engine_binary_sha256 is missing, null, or not a valid 64-hex SHA-256 — which open-fleet binary reached the verdict is unknown (C-06)"
+                    .to_string(),
+            );
         }
-        Some(files_map) => {
+        let non_null_count = files
+            .map(|fm| {
+                TOOLCHAIN_FILES
+                    .iter()
+                    .filter(|name| fm.get(**name).and_then(|v| v.as_str()).is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        if non_null_count == TOOLCHAIN_FILES.len() {
+            let files_map = files.expect("checked non_null_count");
             for &name in TOOLCHAIN_FILES {
                 let signed_sha = files_map.get(name).and_then(|v| v.as_str());
                 let at_pin = blob_at(rev, &format!("runtime/scripts/{name}"), root);
@@ -1447,8 +1484,74 @@ pub fn signed_transcript(
                             problems.push(format!(
                                 "its toolchain.files pins runtime/scripts/{name} at {}…, not the file at {rev} ({}…) — a different verifier (or a substituted sibling) reached this verdict",
                                 prefix_chars(s, 12),
-                                &actual[..12]
+                                prefix_chars(&actual, 12)
                             ));
+                        }
+                    }
+                }
+            }
+        } else if non_null_count == 0 {
+            if let Some(signed_bin) = bin_sha {
+                match current_engine_binary_sha256() {
+                    None => {
+                        problems.push(
+                            "the running open-fleet binary cannot be hashed, so standalone toolchain.engine_binary_sha256 cannot be verified"
+                                .to_string(),
+                        );
+                    }
+                    Some(here_bin) if signed_bin != here_bin => {
+                        problems.push(format!(
+                            "its standalone toolchain.engine_binary_sha256 pins {}…, not this open-fleet binary ({}…) — a different verifier binary reached this verdict",
+                            prefix_chars(signed_bin, 12),
+                            prefix_chars(&here_bin, 12)
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        } else {
+            let files_map = files.expect("partial files");
+            for &name in TOOLCHAIN_FILES {
+                if files_map.get(name).and_then(|v| v.as_str()).is_none() {
+                    problems.push(format!(
+                        "its toolchain.files does not name runtime/scripts/{name}, a module the verifier loads — a partial set binds no verifier identity"
+                    ));
+                }
+            }
+        }
+    } else {
+        match files {
+            None => {
+                problems.push(format!(
+                    "its toolchain names no file set (toolchain.files) — which verifier reached the verdict is unknown; a verify_sha256 alone covers one of the {} files the verifier loads (h409 F-5)",
+                    TOOLCHAIN_FILES.len()
+                ));
+            }
+            Some(files_map) => {
+                for &name in TOOLCHAIN_FILES {
+                    let signed_sha = files_map.get(name).and_then(|v| v.as_str());
+                    let at_pin = blob_at(rev, &format!("runtime/scripts/{name}"), root);
+                    match (signed_sha, at_pin) {
+                        (None, _) => {
+                            problems.push(format!(
+                                "its toolchain.files does not name runtime/scripts/{name}, a module the verifier loads — a partial set binds no verifier identity"
+                            ));
+                        }
+                        (Some(s), None) => {
+                            problems.push(format!(
+                                "runtime/scripts/{name} cannot be read at {rev}, so the signed toolchain hash {}… binds to no file at the pin",
+                                prefix_chars(s, 12)
+                            ));
+                        }
+                        (Some(s), Some(pin_bytes)) => {
+                            let actual = sha256_hex(&pin_bytes);
+                            if s != actual {
+                                problems.push(format!(
+                                    "its toolchain.files pins runtime/scripts/{name} at {}…, not the file at {rev} ({}…) — a different verifier (or a substituted sibling) reached this verdict",
+                                    prefix_chars(s, 12),
+                                    prefix_chars(&actual, 12)
+                                ));
+                            }
                         }
                     }
                 }
@@ -2409,6 +2512,159 @@ mod tests {
             std::os::unix::fs::symlink(&real, alias.join("linked")).expect("symlink");
             let tok = alias.join("linked/python3");
             assert!(!is_python_interpreter(&tok.to_string_lossy(), &real));
+        }
+    }
+
+    #[test]
+    fn h05_tree_of_rejects_option_shaped_revs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path();
+        git_ok(repo, &["init", "-q", "-b", "main", "."]);
+        git_ok(repo, &["config", "user.email", "t@example.com"]);
+        git_ok(repo, &["config", "user.name", "t"]);
+        git_ok(repo, &["commit", "--allow-empty", "-qm", "init"]);
+        let head = git_ok(repo, &["rev-parse", "HEAD"]);
+        assert!(tree_of("--all", repo).is_none());
+        assert!(tree_of("-q", repo).is_none());
+        assert!(tree_of("", repo).is_none());
+        assert!(tree_of(&head, repo).is_some());
+    }
+
+    #[test]
+    fn c06_signed_transcript_rust_engine_binary_provenance() {
+        use crate::dispatch_sign::{envelope, publickey_bytes};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path();
+        git_ok(repo, &["init", "-q", "-b", "main", "."]);
+        git_ok(repo, &["config", "user.email", "t@example.com"]);
+        git_ok(repo, &["config", "user.name", "t"]);
+
+        let seed = [42u8; 32];
+        let pub_hex = hex::encode(publickey_bytes(&seed));
+        fs::create_dir_all(repo.join(".orca")).expect("mkdir");
+        fs::write(repo.join(".orca/dispatch-pubkey"), format!("{pub_hex}\n")).expect("write");
+        fs::create_dir_all(repo.join("runtime/scripts")).expect("mkdir");
+        let mut checkout_files = Map::new();
+        for &name in TOOLCHAIN_FILES {
+            let body = format!("# {name}\n");
+            fs::write(repo.join("runtime/scripts").join(name), &body).expect("write");
+            checkout_files.insert(name.to_string(), Value::String(sha256_hex(body.as_bytes())));
+        }
+        let run_dir = "docs/runs/2026-11-28-review-it-self-run";
+        fs::create_dir_all(repo.join(run_dir)).expect("mkdir");
+        let manifest_rel = format!("{run_dir}/manifest.json");
+        let manifest_bytes = br#"{"unit":"u1"}"#;
+        fs::write(repo.join(&manifest_rel), manifest_bytes).expect("write");
+        let manifest_sha = sha256_hex(manifest_bytes);
+
+        let mut args_obj = Map::new();
+        for &k in SIGNED_ARGS {
+            if matches!(k, "execute_nc" | "allow_static_nc" | "no_gh") {
+                args_obj.insert(k.to_string(), Value::Bool(k == "no_gh"));
+            } else {
+                args_obj.insert(k.to_string(), Value::Null);
+            }
+        }
+        let body_text =
+            format!("python3 runtime/scripts/verify.py --manifest {manifest_rel} --no-gh\n");
+        let here_bin = current_engine_binary_sha256().expect("current binary sha");
+
+        let make_transcript = |tc: Value| -> String {
+            let mut rec = Map::new();
+            rec.insert("unit".to_string(), json!("u1"));
+            rec.insert("manifest".to_string(), json!(manifest_rel));
+            rec.insert("manifest_sha256".to_string(), json!(manifest_sha));
+            rec.insert("args".to_string(), Value::Object(args_obj.clone()));
+            rec.insert("fatal".to_string(), json!([]));
+            rec.insert("notes".to_string(), json!([]));
+            rec.insert("exit".to_string(), json!(0));
+            rec.insert("toolchain".to_string(), tc);
+            rec.insert("timestamp".to_string(), json!("2026-11-28T00:00:00+00:00"));
+            serde_json::to_string_pretty(&envelope(&seed, &rec, TRANSCRIPT_FIELDS)).expect("json")
+        };
+
+        let mut null_files = Map::new();
+        for &name in TOOLCHAIN_FILES {
+            null_files.insert(name.to_string(), Value::Null);
+        }
+
+        let cases = [
+            (
+                "standalone-ok.json",
+                json!({
+                    "engine": "rust",
+                    "engine_binary_sha256": here_bin,
+                    "files": Value::Object(null_files.clone()),
+                }),
+                true,
+            ),
+            (
+                "standalone-missing-sha.json",
+                json!({
+                    "engine": "rust",
+                    "files": Value::Object(null_files.clone()),
+                }),
+                false,
+            ),
+            (
+                "standalone-null-sha.json",
+                json!({
+                    "engine": "rust",
+                    "engine_binary_sha256": Value::Null,
+                    "files": Value::Object(null_files.clone()),
+                }),
+                false,
+            ),
+            (
+                "standalone-wrong-sha.json",
+                json!({
+                    "engine": "rust",
+                    "engine_binary_sha256": "b".repeat(64),
+                    "files": Value::Object(null_files),
+                }),
+                false,
+            ),
+            (
+                "checkout-ok.json",
+                json!({
+                    "engine": "rust",
+                    "engine_binary_sha256": "c".repeat(64),
+                    "files": Value::Object(checkout_files.clone()),
+                }),
+                true,
+            ),
+            (
+                "checkout-null-sha.json",
+                json!({
+                    "engine": "rust",
+                    "engine_binary_sha256": Value::Null,
+                    "files": Value::Object(checkout_files),
+                }),
+                false,
+            ),
+        ];
+
+        for (fname, tc, _) in &cases {
+            fs::write(repo.join(run_dir).join(fname), make_transcript(tc.clone())).expect("write");
+        }
+        git_ok(repo, &["add", "-A"]);
+        git_ok(repo, &["commit", "-qm", "transcripts"]);
+        let rev = git_ok(repo, &["rev-parse", "HEAD"]);
+
+        for (fname, _, want_ok) in &cases {
+            let mut fields = BTreeMap::new();
+            fields.insert("mission".to_string(), "review-it".to_string());
+            fields.insert("manifest".to_string(), manifest_rel.clone());
+            fields.insert("verifier".to_string(), "GREEN".to_string());
+            fields.insert("transcript".to_string(), format!("{run_dir}/{fname}"));
+            let errs =
+                signed_transcript(&fields, &rev, Some(run_dir), repo, Some(&rev), &body_text);
+            if *want_ok {
+                assert!(errs.is_empty(), "{fname} expected OK, got: {errs:?}");
+            } else {
+                assert!(!errs.is_empty(), "{fname} expected failure, got OK");
+            }
         }
     }
 }

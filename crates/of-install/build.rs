@@ -186,6 +186,45 @@ fn collect_flat_ext(root: &Path, dir: &Path, ext: &str, out: &mut BTreeSet<Strin
     }
 }
 
+fn is_text_rel(rel: &str) -> bool {
+    if rel == "ENGINE_VERSION" {
+        return true;
+    }
+    matches!(
+        Path::new(rel).extension().and_then(|e| e.to_str()),
+        Some(
+            "md" | "json"
+                | "html"
+                | "txt"
+                | "yml"
+                | "yaml"
+                | "toml"
+                | "sh"
+                | "py"
+                | "js"
+                | "ts"
+                | "css"
+                | "svg"
+                | "xml"
+        )
+    )
+}
+
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -244,6 +283,7 @@ fn main() {
         ".claude-plugin/plugin.json",
         "ENGINE_VERSION",
         "open_fleet/ui_assets/index.html",
+        "evals/routing.json",
     ] {
         let p = workspace_root.join(fixed);
         if p.is_file() {
@@ -257,11 +297,18 @@ fn main() {
         println!("cargo:rerun-if-changed={}", full.display());
         let bytes = fs::read(&full)
             .unwrap_or_else(|e| panic!("failed to read embedded catalog file {rel}: {e}"));
+        let normalized;
+        let hashed_bytes: &[u8] = if is_text_rel(rel) && !bytes.contains(&0u8) {
+            normalized = normalize_lf(&bytes);
+            &normalized
+        } else {
+            &bytes
+        };
         hasher.update(rel.as_bytes());
         hasher.update(&[0u8]);
-        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(&(hashed_bytes.len() as u64).to_be_bytes());
         hasher.update(&[0u8]);
-        hasher.update(&bytes);
+        hasher.update(hashed_bytes);
     }
     let catalog_sha256 = hasher.finalize_hex();
 

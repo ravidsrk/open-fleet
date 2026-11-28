@@ -1017,11 +1017,31 @@ fn strip_prefix(s: &str) -> String {
             } else if c.starts_with("--") && c.split_once(' ').is_some_and(|(w, _)| w.contains('='))
             {
                 c = drop_first_space_word(&c);
-            } else if c.len() >= 3
-                && c.as_bytes()[0] == b'-'
-                && b"uUghpUCTRt".contains(&c.as_bytes()[1])
-                && c.as_bytes()[2] == b' '
-                && c[3..].matches(' ').count() >= 2
+            } else if (c.starts_with("--")
+                && c.split_once(' ').is_some_and(|(w, tail)| {
+                    w.len() > 2
+                        && [
+                            "--user",
+                            "--other-user",
+                            "--group",
+                            "--host",
+                            "--prompt",
+                            "--close-from",
+                            "--chdir",
+                            "--command-timeout",
+                            "--chroot",
+                            "--role",
+                            "--type",
+                        ]
+                        .iter()
+                        .any(|f| f.starts_with(w))
+                        && tail.contains(' ')
+                }))
+                || (c.len() >= 3
+                    && c.as_bytes()[0] == b'-'
+                    && b"uUghpCDTRrt".contains(&c.as_bytes()[1])
+                    && c.as_bytes()[2] == b' '
+                    && c[3..].matches(' ').count() >= 2)
             {
                 c = drop_first_space_word(&c);
                 c = drop_first_space_word(&c);
@@ -1039,7 +1059,11 @@ fn strip_prefix(s: &str) -> String {
             .or_else(|| c.strip_prefix("nohup "))
             .or_else(|| c.strip_prefix("nice "))
             .or_else(|| c.strip_prefix("time "))
+            .or_else(|| c.strip_prefix("command -p -- "))
+            .or_else(|| c.strip_prefix("command -- "))
+            .or_else(|| c.strip_prefix("command -p "))
             .or_else(|| c.strip_prefix("command "))
+            .or_else(|| c.strip_prefix("builtin -- "))
             .or_else(|| c.strip_prefix("builtin "))
             .or_else(|| c.strip_prefix(' '))
         {

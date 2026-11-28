@@ -1425,11 +1425,9 @@ impl VerifyCtx {
         #[cfg(not(unix))]
         {
             fs::create_dir_all(gd.join("objects/info")).map_err(|e| e.to_string())?;
-            fs::write(
-                gd.join("objects/info/alternates"),
-                format!("{}\n", src_objects.to_string_lossy()),
-            )
-            .map_err(|e| e.to_string())?;
+            let clean_obj = strip_windows_verbatim_prefix(&src_objects.to_string_lossy());
+            fs::write(gd.join("objects/info/alternates"), format!("{clean_obj}\n"))
+                .map_err(|e| e.to_string())?;
         }
         for name in ["info/exclude", "info/attributes", "shallow"] {
             let src = common_path.join(name);
@@ -1530,8 +1528,11 @@ impl VerifyCtx {
     }
 
     pub fn tree_of(&self, sha: &str) -> Option<String> {
+        if sha.is_empty() || sha.starts_with('-') {
+            return None;
+        }
         let spec = format!("{sha}^{{tree}}");
-        let (code, out) = self.git_str(&["rev-parse", &spec], 10);
+        let (code, out) = self.git_str(&["rev-parse", "--verify", "--end-of-options", &spec], 10);
         if code == 0 && !out.is_empty() {
             Some(out)
         } else {
@@ -1681,7 +1682,7 @@ impl VerifyCtx {
             if !seen.insert(cur.clone()) {
                 return (None, cur, Some("is a cyclic symbolic ref".to_string()));
             }
-            let (sc, sym_raw) = self.git_raw(&["symbolic-ref", "-q", &cur]);
+            let (sc, sym_raw) = self.git_raw(&["symbolic-ref", "--no-recurse", "-q", &cur]);
             if sc == 0 {
                 let target = sym_raw.strip_suffix('\n').unwrap_or(&sym_raw).to_string();
                 if !target.starts_with("refs/remotes/") {
@@ -2249,22 +2250,14 @@ impl VerifyCtx {
             }
         };
 
-        let mut argv = match command {
-            Some(c) if !c.is_empty() => shlex_split(c, false).unwrap_or_default(),
+        let argv = match command {
+            Some(c) if !c.is_empty() => {
+                unwrap_runner_prefix(shlex_split(c, false).unwrap_or_default())
+            }
             _ => Vec::new(),
         };
-        if argv.first().is_some_and(|a| basename_of(a) == "env") {
-            let drop_n = if argv.get(1).is_some_and(|x| x == "--") {
-                2
-            } else {
-                1
-            };
-            if drop_n <= argv.len() {
-                argv = argv[drop_n..].to_vec();
-            }
-        }
         let prog = argv.first().map(|a| basename_of(a)).unwrap_or_default();
-        let (mut runner, mut rest): (Option<&str>, Vec<String>) = if prog == "pytest" {
+        let (mut runner, mut rest): (Option<&str>, Vec<String>) = if is_pytest_prog(&prog) {
             (Some("pytest"), argv[1..].to_vec())
         } else {
             (None, Vec::new())
@@ -4087,6 +4080,157 @@ fn verify_exec_file_and_shebang(
     Ok(out)
 }
 
+pub fn strip_windows_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) fn is_pytest_prog(prog: &str) -> bool {
+    matches!(
+        prog,
+        "pytest" | "py.test" | "pytest-3" | "pytest3" | "py.test-3"
+    ) || prog
+        .strip_prefix("pytest-")
+        .or_else(|| prog.strip_prefix("py.test-"))
+        .is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+}
+
+pub(crate) fn unwrap_runner_prefix(mut argv: Vec<String>) -> Vec<String> {
+    loop {
+        if argv.is_empty() {
+            break;
+        }
+        if is_env_assignment(&argv[0]) {
+            argv.remove(0);
+            continue;
+        }
+        let base = basename_of(&argv[0]);
+        match base.as_str() {
+            "env" => {
+                let mut i = 1usize;
+                while i < argv.len() {
+                    let tok = argv[i].as_str();
+                    if tok == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(
+                        tok,
+                        "-i" | "-0" | "--ignore-environment" | "--null" | "-v" | "--debug"
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        tok,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if tok.starts_with("-u")
+                        || tok.starts_with("--unset=")
+                        || tok.starts_with("-C")
+                        || tok.starts_with("--chdir=")
+                        || tok.starts_with("-S")
+                        || tok.starts_with("--split-string=")
+                        || is_env_assignment(tok)
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                argv = argv.get(i..).unwrap_or(&[]).to_vec();
+            }
+            "timeout" => {
+                let mut i = 1usize;
+                while i < argv.len() {
+                    let tok = argv[i].as_str();
+                    if tok == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(
+                        tok,
+                        "--preserve-status" | "--foreground" | "-v" | "--verbose"
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(tok, "-k" | "--kill-after" | "-s" | "--signal") {
+                        i += 2;
+                        continue;
+                    }
+                    if tok.starts_with("-k")
+                        || tok.starts_with("--kill-after=")
+                        || tok.starts_with("-s")
+                        || tok.starts_with("--signal=")
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    if tok.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                // Consume the required <duration> operand after timeout flags.
+                if i < argv.len() {
+                    i += 1;
+                }
+                argv = argv.get(i..).unwrap_or(&[]).to_vec();
+            }
+            "nohup" => {
+                let drop_n = if argv.get(1).is_some_and(|x| x == "--") {
+                    2
+                } else {
+                    1
+                };
+                argv = argv.get(drop_n..).unwrap_or(&[]).to_vec();
+            }
+            "command" => {
+                let mut i = 1usize;
+                while i < argv.len() {
+                    let tok = argv[i].as_str();
+                    if tok == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if tok == "-p" {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                argv = argv.get(i..).unwrap_or(&[]).to_vec();
+            }
+            _ => break,
+        }
+    }
+    argv
+}
+
 pub fn walk_nodes(path: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -4104,10 +4248,16 @@ fn walk_nodes_rec(
         return Err("empty path".to_string());
     }
     let mut cur = PathBuf::from(comps[0].as_os_str());
+    let mut start_idx = 1usize;
+    if matches!(comps[0], Component::Prefix(_)) && matches!(comps.get(1), Some(Component::RootDir))
+    {
+        cur.push(comps[1].as_os_str());
+        start_idx = 2;
+    }
     let st0 = fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
     out.push((cur.clone(), st0));
-    for (idx, comp) in comps[1..].iter().enumerate() {
-        let i = idx + 1;
+    for (offset, comp) in comps[start_idx..].iter().enumerate() {
+        let i = start_idx + offset;
         match comp {
             Component::CurDir => continue,
             Component::ParentDir => {
@@ -4170,7 +4320,9 @@ fn worker_controls(node: &Path, st: &fs::Metadata) -> bool {
     #[cfg(not(unix))]
     {
         let _ = (node, st);
-        false
+        // Fail closed on non-Unix platforms where POSIX uid/mode/access custody
+        // cannot be verified: assume the node could be worker-controlled.
+        true
     }
 }
 
@@ -4412,4 +4564,170 @@ pub fn unreplayable_tool(tool: &str, raw_art: Option<&[u8]>) -> bool {
 
 pub fn is_valid_hex40(s: &str) -> bool {
     is_hex40(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t.invalid")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t.invalid")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn h05_tree_of_rejects_option_shaped_refs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        run_git(tmp.path(), &["init", "-q", "-b", "main"]);
+        run_git(tmp.path(), &["commit", "--allow-empty", "-qm", "init"]);
+        let head = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+
+        let mut ctx = VerifyCtx::new();
+        ctx.roots_git = Some(tmp.path().to_path_buf());
+        ctx.pin_git();
+
+        assert!(ctx.tree_of("--all").is_none());
+        assert!(ctx.tree_of("-q").is_none());
+        assert!(ctx.tree_of("").is_none());
+        assert!(ctx.tree_of(&head).is_some());
+    }
+
+    #[test]
+    fn h05_anchor_commit_refuses_non_remote_intermediate_symref_hop() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        run_git(tmp.path(), &["init", "-q", "-b", "main"]);
+        run_git(tmp.path(), &["commit", "--allow-empty", "-qm", "init"]);
+        let head = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        run_git(
+            tmp.path(),
+            &["update-ref", "refs/remotes/origin/real", &head],
+        );
+        // Smuggle a local branch hop inside a remote-tracking symref chain:
+        // refs/remotes/origin/hop -> refs/heads/local-hop -> refs/remotes/origin/real
+        run_git(
+            tmp.path(),
+            &[
+                "symbolic-ref",
+                "refs/heads/local-hop",
+                "refs/remotes/origin/real",
+            ],
+        );
+        run_git(
+            tmp.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/hop",
+                "refs/heads/local-hop",
+            ],
+        );
+        run_git(
+            tmp.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/real",
+            ],
+        );
+
+        let mut ctx = VerifyCtx::new();
+        ctx.roots_git = Some(tmp.path().to_path_buf());
+        ctx.pin_git();
+
+        let (bad_oid, _, bad_why) = ctx.anchor_commit("refs/remotes/origin/hop");
+        assert!(
+            bad_oid.is_none(),
+            "symref hopping through refs/heads/ must be rejected"
+        );
+        assert!(
+            bad_why
+                .as_deref()
+                .unwrap_or("")
+                .contains("non-remote-tracking"),
+            "unexpected why: {bad_why:?}"
+        );
+
+        let (ok_oid, _, ok_why) = ctx.anchor_commit("refs/remotes/origin/HEAD");
+        assert_eq!(ok_oid.as_deref(), Some(head.as_str()), "{ok_why:?}");
+    }
+
+    #[test]
+    fn h06_unwrap_runner_prefix_and_pytest_aliases() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            unwrap_runner_prefix(s(&["env", "FOO=1", "BAR=2", "pytest", "tests/test_a.py"])),
+            s(&["pytest", "tests/test_a.py"])
+        );
+        assert_eq!(
+            unwrap_runner_prefix(s(&["timeout", "-k", "5s", "30s", "pytest-3", "tests/"])),
+            s(&["pytest-3", "tests/"])
+        );
+        assert_eq!(
+            unwrap_runner_prefix(s(&["nohup", "command", "--", "py.test", "tests/test_a.py"])),
+            s(&["py.test", "tests/test_a.py"])
+        );
+        assert_eq!(
+            unwrap_runner_prefix(s(&[
+                "A=1",
+                "env",
+                "-u",
+                "B",
+                "C=2",
+                "timeout",
+                "--signal=KILL",
+                "60",
+                "nohup",
+                "command",
+                "-p",
+                "py.test-3",
+                "tests/"
+            ])),
+            s(&["py.test-3", "tests/"])
+        );
+
+        assert!(is_pytest_prog("pytest"));
+        assert!(is_pytest_prog("py.test"));
+        assert!(is_pytest_prog("pytest-3"));
+        assert!(is_pytest_prog("pytest-3.12"));
+        assert!(is_pytest_prog("py.test-3"));
+        assert!(!is_pytest_prog("pytest-decoy"));
+        assert!(!is_pytest_prog("python3"));
+    }
+
+    #[test]
+    fn h07_strip_windows_verbatim_prefix_and_walk_nodes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\repo\.git\objects"),
+            r"C:\repo\.git\objects"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\objects"),
+            r"\\server\share\objects"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/tmp/repo/.git/objects"),
+            "/tmp/repo/.git/objects"
+        );
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let f = tmp.path().join("node.txt");
+        fs::write(&f, b"ok").expect("write");
+        let nodes = walk_nodes(&f).expect("walk_nodes");
+        assert!(!nodes.is_empty());
+    }
 }

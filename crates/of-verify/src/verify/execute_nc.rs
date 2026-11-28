@@ -3,8 +3,8 @@
 
 use crate::verify::authority::{
     devnull, normpath_str, pathlib_posix, python_module_target, run_proc_bytes,
-    staged_script_operands, unreplayable_tool, verify_staged_rel_file, PinnedExecRec, VerifyCtx,
-    ABSENT_GIT,
+    staged_script_operands, strip_windows_verbatim_prefix, unreplayable_tool,
+    verify_staged_rel_file, ControlGitDir, PinnedExecRec, VerifyCtx, ABSENT_GIT,
 };
 use crate::verify::diff::{
     bind_hunks_to_change, diff_target_paths, extract_diff, hunk_lines, is_hex40, nc_paths,
@@ -514,18 +514,21 @@ fn prepare_control(
     nc: &Value,
     tool: &str,
     nc_command: Option<&str>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, ControlGitDir), String> {
+    // Declare custody BEFORE holder and return it so the temporary object store
+    // (used on non-Unix via alternates) stays alive until after all phase runs finish.
+    let custody = ctx
+        .control_git_dir(top, head)
+        .map_err(|e| format!("could not create the control worktree at head_sha: {e}"))?;
     let holder = tempfile::Builder::new()
         .prefix("orca-nc-")
         .tempdir()
         .map_err(|e| format!("could not create the control worktree at head_sha: {e}"))?;
     let wt = holder.path().join("wt");
-    let custody = ctx
-        .control_git_dir(top, head)
-        .map_err(|e| format!("could not create the control worktree at head_sha: {e}"))?;
     fs::create_dir(&wt)
         .map_err(|e| format!("could not create the control worktree at head_sha: {e}"))?;
-    let gitfile = format!("gitdir: {}\n", custody.path.display());
+    let custody_display = strip_windows_verbatim_prefix(&custody.path.to_string_lossy());
+    let gitfile = format!("gitdir: {custody_display}\n");
     fs::write(wt.join(".git"), gitfile.as_bytes())
         .map_err(|e| format!("could not create the control worktree at head_sha: {e}"))?;
 
@@ -543,7 +546,9 @@ fn prepare_control(
         ));
     }
     apply_control(ctx, &wt, m, nc, tool, nc_command)?;
-    seal_control(ctx, &wt, head, m, nc_command)
+    let (clean, mutant) = seal_control(ctx, &wt, head, m, nc_command)?;
+    drop(holder);
+    Ok((clean, mutant, custody))
 }
 
 fn stage_phase_repo(
@@ -553,6 +558,7 @@ fn stage_phase_repo(
     commit: &str,
     repo: &Path,
     phase: &str,
+    extra_objects: Option<&Path>,
 ) -> Result<(), String> {
     let git = ctx
         .git_bin
@@ -598,11 +604,25 @@ fn stage_phase_repo(
     }
     let objects = fs::canonicalize(common_path.join("objects"))
         .unwrap_or_else(|_| common_path.join("objects"));
-    let obj_s = objects.to_string_lossy().into_owned();
+    let obj_s = strip_windows_verbatim_prefix(&objects.to_string_lossy());
     if obj_s.contains('\n') || obj_s.contains('\r') || obj_s.contains('\0') {
         return Err(format!(
             "cannot stage the {phase} repository: object store path contains control/newline bytes"
         ));
+    }
+    let extra_clean = extra_objects.map(|p| {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        (
+            canon.clone(),
+            strip_windows_verbatim_prefix(&canon.to_string_lossy()),
+        )
+    });
+    if let Some((_, ref es)) = extra_clean {
+        if es.contains('\n') || es.contains('\r') || es.contains('\0') {
+            return Err(format!(
+                "cannot stage the {phase} repository: control object store path contains control/newline bytes"
+            ));
+        }
     }
     let alt = repo.join(".git/objects/info/alternates");
     if let Some(p) = alt.parent() {
@@ -613,11 +633,24 @@ fn stage_phase_repo(
         use std::os::unix::ffi::OsStrExt;
         let mut bytes = objects.as_os_str().as_bytes().to_vec();
         bytes.push(b'\n');
+        if let Some((ref ep, _)) = extra_clean {
+            if ep != &objects {
+                bytes.extend_from_slice(ep.as_os_str().as_bytes());
+                bytes.push(b'\n');
+            }
+        }
         fs::write(&alt, bytes).map_err(|e| e.to_string())?;
     }
     #[cfg(not(unix))]
     {
-        fs::write(&alt, format!("{obj_s}\n")).map_err(|e| e.to_string())?;
+        let mut lines = format!("{obj_s}\n");
+        if let Some((_, ref es)) = extra_clean {
+            if es != &obj_s {
+                lines.push_str(es);
+                lines.push('\n');
+            }
+        }
+        fs::write(&alt, lines).map_err(|e| e.to_string())?;
     }
 
     let (scode, sym, _) = run_g(
@@ -776,6 +809,7 @@ struct PhaseRunSpec<'a> {
     pinned_exec: &'a [PinnedExecRec],
     extra_staged_ops: &'a [String],
     absent_mod_paths: &'a [String],
+    extra_objects: Option<&'a Path>,
 }
 
 fn phase_run(ctx: &VerifyCtx, spec: &PhaseRunSpec<'_>) -> Result<(i32, String, String), String> {
@@ -788,6 +822,7 @@ fn phase_run(ctx: &VerifyCtx, spec: &PhaseRunSpec<'_>) -> Result<(i32, String, S
         pinned_exec,
         extra_staged_ops,
         absent_mod_paths,
+        extra_objects,
     } = *spec;
     let holder = tempfile::Builder::new()
         .prefix("orca-nc-")
@@ -814,7 +849,7 @@ fn phase_run(ctx: &VerifyCtx, spec: &PhaseRunSpec<'_>) -> Result<(i32, String, S
     env_vec.push((OsString::from("TMP"), tmp.as_os_str().to_os_string()));
     env_vec.push((OsString::from("TEMP"), tmp.as_os_str().to_os_string()));
 
-    stage_phase_repo(ctx, top, head, commit, &repo, phase)?;
+    stage_phase_repo(ctx, top, head, commit, &repo, phase, extra_objects)?;
 
     let mut staged_ops: Vec<String> = Vec::new();
     let mut seen_ops: HashSet<String> = HashSet::new();
@@ -1073,10 +1108,16 @@ pub fn execute_negative_control(
         }
     }
 
-    let (clean, mutant) = match prepare_control(ctx, &top, &head, m, &nc, tool, nc_command) {
-        Ok(pair) => pair,
+    let (clean, mutant, custody) = match prepare_control(ctx, &top, &head, m, &nc, tool, nc_command)
+    {
+        Ok(triple) => triple,
         Err(e) => return (false, vec![format!("--execute-nc: {e}")]),
     };
+    let custody_objects = custody.path.join("objects");
+    let extra_objects: Option<&Path> = fs::symlink_metadata(&custody_objects)
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .map(|_| custody_objects.as_path());
 
     let mut msgs: Vec<String> = Vec::new();
     for (phase, commit) in [
@@ -1095,6 +1136,7 @@ pub fn execute_negative_control(
                 pinned_exec: &pinned_exec,
                 extra_staged_ops: &extra_staged_ops,
                 absent_mod_paths: &absent_mod_paths,
+                extra_objects,
             },
         ) {
             Ok(r) => r,

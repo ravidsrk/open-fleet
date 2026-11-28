@@ -316,10 +316,10 @@ impl<'a> TouchContext<'a> {
                 return ".".to_string();
             }
             if let Ok(stripped) = ap.strip_prefix(wt) {
-                return posix_normpath(&stripped.to_string_lossy());
+                return posix_normpath(&stripped.to_string_lossy().replace('\\', "/"));
             }
         }
-        posix_normpath(&ap.to_string_lossy())
+        posix_normpath(&ap.to_string_lossy().replace('\\', "/"))
     }
 
     fn read_file(&self, p: &str) -> Option<String> {

@@ -1,6 +1,6 @@
 //! Shared types, environment configuration, and JSON decision formatting for `of-hook`.
 
-use of_install::find_catalog_root;
+use of_install::find_trusted_catalog_root;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::env;
@@ -57,6 +57,7 @@ pub struct HookConfig {
     pub worker_id: String,
     pub run_id: String,
     pub home: String,
+    pub cache_dir: Option<String>,
     pub jcode_tool_name: Option<String>,
 }
 
@@ -93,8 +94,12 @@ impl HookConfig {
             gself.insert(exe.clone());
         }
 
-        let egress_sibling =
-            resolve_egress_sibling(dh_self.as_deref(), &cwd_real, current_exe.as_deref());
+        let egress_sibling = resolve_egress_sibling(
+            dh_self.as_deref(),
+            &cwd_real,
+            current_exe.as_deref(),
+            unit_worktree.as_deref(),
+        );
 
         let jcode_tool_name = non_empty_env("JCODE_HOOK_TOOL_NAME");
         let hook_strict = truthy_env("ORCA_HOOK_STRICT_EXIT")
@@ -136,6 +141,7 @@ impl HookConfig {
             .unwrap_or_else(|| "default".to_string());
 
         let home = env::var("HOME").unwrap_or_default();
+        let cache_dir = non_empty_env("OPEN_FLEET_CACHE_DIR");
 
         Self {
             unit_worktree,
@@ -153,6 +159,7 @@ impl HookConfig {
             worker_id,
             run_id,
             home,
+            cache_dir,
             jcode_tool_name,
         }
     }
@@ -178,7 +185,7 @@ impl HookConfig {
     }
 }
 
-pub fn resolve_canonical_hook_script(cwd: &Path, current_exe: Option<&Path>) -> Option<PathBuf> {
+pub fn resolve_canonical_hook_script(_cwd: &Path, current_exe: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = non_empty_env("DH_SELF") {
         let pb = PathBuf::from(p);
         return Some(fs::canonicalize(&pb).unwrap_or(pb));
@@ -191,7 +198,7 @@ pub fn resolve_canonical_hook_script(cwd: &Path, current_exe: Option<&Path>) -> 
             }
         }
     }
-    if let Some(root) = find_catalog_root(cwd) {
+    if let Ok(Some(root)) = find_trusted_catalog_root() {
         let cand = root.join("runtime/scripts/deny-hook.sh");
         if cand.is_file() {
             return Some(fs::canonicalize(&cand).unwrap_or(cand));
@@ -212,14 +219,26 @@ pub fn resolve_canonical_hook_script(cwd: &Path, current_exe: Option<&Path>) -> 
 
 pub fn resolve_egress_sibling(
     dh_self: Option<&Path>,
-    cwd: &Path,
+    _cwd: &Path,
     current_exe: Option<&Path>,
+    unit_worktree: Option<&str>,
 ) -> Option<PathBuf> {
+    let wt_real =
+        unit_worktree.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| PathBuf::from(wt)));
+    let not_in_wt = |p: &Path| -> bool {
+        let Some(ref wt) = wt_real else {
+            return true;
+        };
+        !(p == wt || p.starts_with(wt))
+    };
     if let Some(self_p) = dh_self {
         if let Some(dir) = self_p.parent() {
             let sib = dir.join("egress.py");
             if sib.is_file() {
-                return Some(fs::canonicalize(&sib).unwrap_or(sib));
+                let real = fs::canonicalize(&sib).unwrap_or(sib);
+                if not_in_wt(&real) {
+                    return Some(real);
+                }
             }
         }
     }
@@ -227,14 +246,20 @@ pub fn resolve_egress_sibling(
         if let Some(root) = non_empty_env(key) {
             let cand = PathBuf::from(root).join("runtime/scripts/egress.py");
             if cand.is_file() {
-                return Some(fs::canonicalize(&cand).unwrap_or(cand));
+                let real = fs::canonicalize(&cand).unwrap_or(cand);
+                if not_in_wt(&real) {
+                    return Some(real);
+                }
             }
         }
     }
-    if let Some(root) = find_catalog_root(cwd) {
+    if let Ok(Some(root)) = find_trusted_catalog_root() {
         let cand = root.join("runtime/scripts/egress.py");
         if cand.is_file() {
-            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+            let real = fs::canonicalize(&cand).unwrap_or(cand);
+            if not_in_wt(&real) {
+                return Some(real);
+            }
         }
     }
     if let Some(exe) = current_exe {
@@ -242,7 +267,10 @@ pub fn resolve_egress_sibling(
         while let Some(dir) = cur {
             let cand = dir.join("runtime/scripts/egress.py");
             if cand.is_file() {
-                return Some(fs::canonicalize(&cand).unwrap_or(cand));
+                let real = fs::canonicalize(&cand).unwrap_or(cand);
+                if not_in_wt(&real) {
+                    return Some(real);
+                }
             }
             cur = dir.parent();
         }

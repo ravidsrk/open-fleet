@@ -67,11 +67,11 @@ Exits `0` when ready, `1` when warnings/missing prerequisites exist.
 ```text
 open-fleet init [--harness claude|cursor|codex|gemini|opencode|antigravity|all]
                 [--scope user|project] [--mode symlink|copy] [--home DIR] [--repo DIR]
-                [--with-hooks] [--dry-run] [--json]
+                [--with-hooks | --no-hooks] [--dry-run] [--json]
 ```
 
-- Installs canonical `skills/` into each selected harness's native skills directory (works standalone zero-clone via the compile-time embedded catalog materialized atomically to `~/.open-fleet/catalog/<version>-<sha12>/`; an enclosing checkout or `OPEN_FLEET_ROOT` always takes precedence).
-- With `--with-hooks` (default on `init`), atomically merges BOTH the native `open-fleet floor --quiet` (`Stop`/`TaskCompleted`) AND `open-fleet hook --mode deny` (`PreToolUse`) guards into Claude Code `settings.json` without clobbering existing user hooks.
+- Installs canonical `skills/` into each selected harness's native skills directory (works standalone zero-clone via the compile-time embedded catalog materialized atomically to `~/.open-fleet/catalog/<version>-<sha12>/`; an explicit `OPEN_FLEET_ROOT` or trusted executable-enclosing checkout always takes precedence; untrusted `--repo` directories are never auto-discovered as a catalog).
+- With `--with-hooks` (default on `init`; disable with `--no-hooks` or `--with-hooks=false`), atomically merges BOTH the native `open-fleet floor --quiet` (`Stop`/`TaskCompleted`) AND `open-fleet hook --mode deny` (`PreToolUse`) guards into Claude Code `settings.json` without clobbering existing user hooks. Passing `--scope project` arms `ORCA_UNIT_WORKTREE` on the `PreToolUse` deny hook to enforce per-worktree write boundaries.
 - Exits `0` on success, `2` on usage or unreadable source/target errors.
 
 ### `open-fleet egress` (native hash-chained receipts)
@@ -111,7 +111,8 @@ open-fleet overview [--repo DIR] [--json]
 open-fleet mcp [--root DIR] [--repo DIR]
 ```
 
-- `open-fleet mcp` serves MCP JSON-RPC 2.0 over stdio (both newline-delimited JSON-RPC and `Content-Length` LSP framing, protocol versions `2025-03-26` and `2024-11-05`) with zero Python startup overhead for all 23 native tools (`fleet_doctor`, `fleet_route_mission`, `fleet_list_missions`, `fleet_get_mission`, `fleet_floor_check`, `fleet_certification`, `fleet_decisions`, `fleet_egress_verify`, `fleet_diff_scope`, `fleet_quarantine_check`, `fleet_proof_status`, `fleet_preflight`, `fleet_chain_check`, `fleet_session_start`, `fleet_session_list`, `fleet_session_packet`, `fleet_session_approve_gate`, `fleet_session_advance`, `fleet_solo_review`, `fleet_readiness`, `fleet_verify_manifest`, `fleet_run_report_check`, `fleet_events_report`), resources, and prompts.
+- `open-fleet mcp` serves MCP JSON-RPC 2.0 over stdio (both newline-delimited JSON-RPC and bounded case-insensitive `Content-Length` LSP framing with a 16 MiB body cap and arbitrary header order, across protocol versions `2025-03-26` and `2024-11-05`) with zero Python startup overhead for all 25 native tools (`fleet_doctor`, `fleet_route_mission`, `fleet_list_missions`, `fleet_get_mission`, `fleet_floor_check`, `fleet_certification`, `fleet_decisions`, `fleet_egress_verify`, `fleet_status`, `fleet_diff_scope`, `fleet_quarantine_check`, `fleet_proof_status`, `fleet_preflight`, `fleet_chain_check`, `fleet_session_start`, `fleet_session_list`, `fleet_session_packet`, `fleet_session_approve_gate`, `fleet_session_advance`, `fleet_solo_review`, `fleet_readiness`, `fleet_verify_manifest`, `fleet_run_report_check`, `fleet_events_report`, `fleet_run_demo`), resources, and prompts.
+- **MCP security boundaries (fail-closed):** all file/directory arguments (`repo`, `sessions_dir`, `log`, `report`, `contract`, `manifest`, `db`, `file`, `doors`, `ledger`) are confined to the server's canonical workspace root (refusing `..` traversal, outside paths, and escaping symlinks), untrusted `root` overrides are refused, arbitrary host `execute_nc` / `nc_command` execution is disabled over MCP unless `OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1` is set, `fleet_session_approve_gate` refuses agent self-approval over MCP by default (directing the human operator to `open-fleet session approve` or Mission Control UI unless `OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1` is explicitly set), and `fleet_egress_verify` fails closed (`isError: true`, exit `4`) on 0 receipts unless `allow_empty: true` is passed.
 
 ### `open-fleet diff-scope | quarantine | dispatch-sign | inventory | proof-status` (Wave 2B-1 native verification suite)
 
@@ -132,11 +133,11 @@ open-fleet proof-status [--json] [--check] [--root DIR]
 ### `open-fleet preflight | chain-check | session | solo-review | ci-check | readiness` (Wave 3B native product & control suite)
 
 ```text
-open-fleet preflight [--provider auto|orca|posix] [--mission NAME] [--base REF] [--mode mutate|readonly] [--offline] [--require-gitleaks] [--strict-native-capabilities] [--json]
+open-fleet preflight [--runtime auto|orca|posix|...] [--mission NAME] [--base REF] [--default BRANCH] [--fork-point SHA] [--mode write|readonly] [--repo DIR] [--offline] [--require-gitleaks] [--strict-native-capabilities] [--json]
 open-fleet chain-check (classify <TERMINAL> | gate --allowed CSV <TERMINAL> | audit [--root DIR])
 open-fleet session (start | list | packet | approve | advance | benchmark) ...
-open-fleet solo-review [--base REF] [--repo DIR] [--contract PATH] [--builder HARNESS] [--lighting auto|dark|lit] [--packet-out PATH] [--json]
-open-fleet ci-check [--base REF] [--repo DIR] [--strict-scope] [--fail-on-risk-lenses] [--workflow-snippet] [--json]
+open-fleet solo-review [--base REF] [--repo DIR] [--contract PATH] [--builder HARNESS] [--lighting auto|lit|dark-eligible] [--packet-out PATH] [--json]
+open-fleet ci-check [--base REF] [--repo DIR] [--skip-floor] [--skip-scope] [--strict-scope] [--fail-on-risk-lenses] [--manifest PATH] [--contract-source S] [--contract-digest D] [--execute-nc] [--nc-command CMD] [--allow-static-nc] [--no-gh] [--provenance MODE] [--github-repo OWNER/NAME] [--unit-class CLASS] [--lighting lit|dark-eligible] [--lane A|B|0] [--workflow-snippet] [--json]
 open-fleet readiness [--repo DIR] [--check-cert] [--probes] [--json]
 ```
 
@@ -181,12 +182,17 @@ open-fleet status [--repo DIR] [--db PATH] [--json]
 open-fleet mcp [--root DIR] [--repo DIR] [--print-config HARNESS] [--runtime auto]
 ```
 
-- `open-fleet ui`: serves the Mission Control HTML cockpit (from the checkout or compile-time embedded `open_fleet/ui_assets/index.html`) plus all `/api/*` JSON & `/api/events/stream` SSE endpoints over stdlib `TcpListener` with zero Python runtime and zero external HTTP crate dependencies.
+- `open-fleet ui`: serves the Mission Control HTML cockpit (from a trusted checkout only, or always the compile-time embedded `open_fleet/ui_assets/index.html` otherwise — never from an untrusted `--repo`) plus all `/api/*` JSON & `/api/events/stream` keepalive SSE (`retry: 10000`) endpoints over stdlib `TcpListener` with zero Python runtime and zero external HTTP crate dependencies. Enforces a loopback `Host` allowlist (defeating DNS rebinding), bounded header/connection limits, and strict `POST` defenses (`Content-Type: application/json`, `Origin`, `Sec-Fetch-Site`, and a per-process 256-bit constant-time verified `X-Open-Fleet-Token` CSRF token).
 - `open-fleet demo`: runs the head-to-head negative-control scope-shrink trap natively in an ephemeral temp repo (`selfscore: GREEN (exit 0)` vs independent `open-fleet verify` `RED (exit 2)` naming dropped `AC-2`), zero Python and zero repo clone required.
 - `open-fleet status`: inspects the catalog overview plus live read-only `.orca/runtime.db` SQLite tables (`runs`, `tasks`, `dispatches`, `gates`, `mq_entries`), events, egress, and `docs/DECISIONS.md` without creating `-wal`/`-shm` files.
 - **Binary-bound transcripts (`v1.0.0`):** `open-fleet verify --transcript-out ...` binds `toolchain.engine = "rust"`, `toolchain.engine_version`, and `toolchain.engine_binary_sha256` into the signed Ed25519 verdict payload and checks mid-run binary drift (W3-11). `open-fleet dispatch-sign sign-transcript` re-hashes the running binary and refuses mismatches fail-closed, enabling standalone zero-clone signed verification outside any git checkout.
 
+### Platform & Custody Notes
+
+- **Linux static builds:** release Linux binaries target static `musl` (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) with zero glibc or Python runtime dependencies.
+- **Non-Unix (Windows) custody posture:** OS-level private-key custody checks (POSIX `0600` mode verification) and Unix `O_NOFOLLOW`/`flock` guarantees fail closed on non-Unix platforms until native Windows ACL custody is implemented.
+
 ### Strangler-Fig Pass-Through Verbs (Deferred / Kept in Python)
 
-The remaining catalog-only developer utilities cleanly locate the repository root and exec the canonical Python implementation:
+The remaining catalog-only developer utilities resolve a trusted catalog checkout (`OPEN_FLEET_ROOT` or an executable-enclosing checkout — never untrusted `cwd`) and launch Python in isolated mode (`python3 -I`, blocking `PYTHONPATH` and CWD `sys.path[0]` poisoning):
 - `open-fleet queue|upstream-probe ...` — passes through to `runtime/scripts/<tool>.py`.
