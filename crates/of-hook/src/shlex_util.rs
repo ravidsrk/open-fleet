@@ -2087,16 +2087,125 @@ pub(crate) fn peel_launcher(
     (ws[start..].to_vec(), false)
 }
 
+pub(crate) fn is_bash_func_name(name: &str) -> bool {
+    if name.is_empty()
+        || matches!(
+            name,
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+                | "while"
+                | "until"
+                | "for"
+                | "select"
+                | "in"
+                | "time"
+                | "{"
+                | "}"
+                | "!"
+                | "[["
+                | "]]"
+        )
+    {
+        return false;
+    }
+    !name.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | ';'
+                | '&'
+                | '|'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '{'
+                | '}'
+                | '$'
+                | '`'
+                | '\''
+                | '"'
+                | '='
+        )
+    })
+}
+
 fn is_func_brace_head(word: &str) -> bool {
-    let Some(prefix) = word.strip_suffix("(){") else {
-        return false;
-    };
-    let mut chars = prefix.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+    word.strip_suffix("(){").is_some_and(is_bash_func_name)
+}
+
+fn strip_glued_subshell_close(ws: &mut Vec<String>) {
+    if let Some(last) = ws.last_mut() {
+        let opens = last.chars().filter(|&c| c == '(').count();
+        let closes = last.chars().filter(|&c| c == ')').count();
+        if closes > opens && last.ends_with(')') {
+            last.pop();
+        }
+    }
+    if ws.last().is_some_and(|w| w.is_empty()) {
+        ws.pop();
+    }
+}
+
+fn peel_glued_func_subshell(ws: &[String]) -> Option<Vec<String>> {
+    let first = ws.first()?.as_str();
+    if let Some((prefix, body_head)) = first.split_once("()(") {
+        if is_bash_func_name(prefix) {
+            let mut out = Vec::with_capacity(ws.len());
+            if !body_head.is_empty() {
+                out.push(body_head.to_string());
+            }
+            out.extend_from_slice(&ws[1..]);
+            strip_glued_subshell_close(&mut out);
+            return Some(out);
+        }
+    }
+    if ws.len() > 1 && is_bash_func_name(first) {
+        if let Some(body_head) = ws[1].strip_prefix("()(") {
+            let mut out = Vec::with_capacity(ws.len());
+            if !body_head.is_empty() {
+                out.push(body_head.to_string());
+            }
+            out.extend_from_slice(&ws[2..]);
+            strip_glued_subshell_close(&mut out);
+            return Some(out);
+        }
+    }
+    if ws.len() > 2 && is_bash_func_name(first) && ws[1] == "(" {
+        if let Some(body_head) = ws[2].strip_prefix(")(") {
+            let mut out = Vec::with_capacity(ws.len());
+            if !body_head.is_empty() {
+                out.push(body_head.to_string());
+            }
+            out.extend_from_slice(&ws[3..]);
+            strip_glued_subshell_close(&mut out);
+            return Some(out);
+        }
+    }
+    if ws.len() > 1 {
+        if let Some(prefix) = first.strip_suffix('(') {
+            if is_bash_func_name(prefix) {
+                if let Some(body_head) = ws[1].strip_prefix(")(") {
+                    let mut out = Vec::with_capacity(ws.len());
+                    if !body_head.is_empty() {
+                        out.push(body_head.to_string());
+                    }
+                    out.extend_from_slice(&ws[2..]);
+                    strip_glued_subshell_close(&mut out);
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn plain_words(
@@ -2171,27 +2280,39 @@ pub(crate) fn plain_words(
                 ws = ws[1..].to_vec();
             }
         } else if extended && head == "function" && ws.len() > 1 {
-            let mut drop = 2usize;
-            if ws
-                .get(2)
-                .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
-            {
-                drop = 3;
-            } else if ws.get(2).map(String::as_str) == Some("(")
-                && ws
-                    .get(3)
-                    .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
-            {
-                drop = 4;
+            if let Some(peeled) = peel_glued_func_subshell(&ws[1..]) {
+                ws = peeled;
+            } else {
+                let mut drop = 2usize;
+                if (ws[1].ends_with('(')
+                    && ws
+                        .get(2)
+                        .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")(")))
+                    || ws
+                        .get(2)
+                        .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
+                {
+                    drop = 3;
+                } else if ws.get(2).map(String::as_str) == Some("(")
+                    && ws
+                        .get(3)
+                        .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
+                {
+                    drop = 4;
+                }
+                ws = ws[drop.min(ws.len())..].to_vec();
             }
-            ws = ws[drop.min(ws.len())..].to_vec();
+        } else if extended && peel_glued_func_subshell(&ws).is_some() {
+            ws = peel_glued_func_subshell(&ws).unwrap_or_default();
         } else if extended
+            && is_bash_func_name(&first)
             && ws
                 .get(1)
                 .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
         {
             ws = ws[2..].to_vec();
         } else if extended
+            && is_bash_func_name(&first)
             && ws.get(1).map(String::as_str) == Some("(")
             && ws
                 .get(2)
@@ -2199,9 +2320,7 @@ pub(crate) fn plain_words(
         {
             ws = ws[3..].to_vec();
         } else if extended
-            && first.len() > 1
-            && first.ends_with('(')
-            && !first.starts_with('(')
+            && first.strip_suffix('(').is_some_and(is_bash_func_name)
             && ws
                 .get(1)
                 .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
