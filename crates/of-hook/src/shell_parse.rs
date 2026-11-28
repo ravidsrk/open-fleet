@@ -1145,13 +1145,16 @@ impl<'a> ParseCtx<'a> {
         chars: &[char],
         body_start: usize,
         allow_semi: bool,
+        is_bare_dparen: bool,
     ) -> Result<bool, String> {
         let n = chars.len();
         let mut j = body_start;
         let mut depth = 0usize;
         let mut in_dq = false;
         let mut saw_lshift = false;
+        let mut saw_lshift_dash = false;
         let mut saw_nl_after_lshift = false;
+        let mut lshift_rhs_starts: Vec<usize> = Vec::new();
 
         while j < n {
             let ch = chars[j];
@@ -1202,6 +1205,7 @@ impl<'a> ParseCtx<'a> {
             if starts_with_chars(chars, j, "<<") && !starts_with_chars(chars, j, "<<<") {
                 let mut k = j + 2;
                 if chars.get(k) == Some(&'-') {
+                    saw_lshift_dash = true;
                     k += 1;
                 }
                 while k < n && is_blank(chars[k]) {
@@ -1211,6 +1215,7 @@ impl<'a> ParseCtx<'a> {
                     return Ok(false);
                 }
                 saw_lshift = true;
+                lshift_rhs_starts.push(k);
                 j += 2;
                 continue;
             }
@@ -1225,7 +1230,54 @@ impl<'a> ParseCtx<'a> {
                 if depth > 0 {
                     depth -= 1;
                 } else {
-                    return Ok(chars.get(j + 1) == Some(&')'));
+                    if chars.get(j + 1) != Some(&')') {
+                        return Ok(false);
+                    }
+                    if is_bare_dparen && saw_lshift {
+                        // Under POSIX `sh`, bare `((cmd <<DELIM))\nbody\nDELIM` executes a nested
+                        // subshell with a heredoc on the lines following `\n`, whereas Bash parses
+                        // `((1 << 2))\n...` as an arithmetic shift. Only allow bare `((...<<...))`
+                        // followed by non-empty lines after `\n` when the body is strictly a
+                        // numeric shift expression with no `<<-` and no later line matching the
+                        // token immediately after `<<`.
+                        let rest = &chars[j + 2..];
+                        if let Some(nl_off) = rest.iter().position(|&c| c == '\n') {
+                            let after_nl = &rest[nl_off + 1..];
+                            if after_nl.iter().any(|c| !c.is_ascii_whitespace()) {
+                                if saw_lshift_dash {
+                                    return Ok(false);
+                                }
+                                let body = &chars[body_start..j];
+                                let numeric_shift_only = body.iter().all(|&c| {
+                                    c.is_ascii_digit()
+                                        || c.is_ascii_whitespace()
+                                        || matches!(c, '<' | '+' | '-' | '*' | '(' | ')')
+                                });
+                                if !numeric_shift_only {
+                                    return Ok(false);
+                                }
+                                let after_nl_str: String = after_nl.iter().collect();
+                                for &rhs_start in &lshift_rhs_starts {
+                                    let mut rhs_end = rhs_start;
+                                    while rhs_end < j
+                                        && !chars[rhs_end].is_ascii_whitespace()
+                                        && chars[rhs_end] != ')'
+                                    {
+                                        rhs_end += 1;
+                                    }
+                                    let delim = slice_chars(chars, rhs_start, rhs_end);
+                                    if !delim.is_empty()
+                                        && after_nl_str
+                                            .lines()
+                                            .any(|line| line.trim_end_matches('\r') == delim)
+                                    {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(true);
                 }
             }
             j += 1;
@@ -1443,7 +1495,13 @@ impl<'a> ParseCtx<'a> {
                                     || (ch == ':'
                                         && end < n
                                         && matches!(chars[end], '-' | '+' | '=' | '?'));
-                                param.mode = Some(if is_default { "default" } else { "pattern" });
+                                param.mode = Some(if is_default {
+                                    "default"
+                                } else if ch == ':' {
+                                    "slice"
+                                } else {
+                                    "pattern"
+                                });
                             }
                             param.name = true;
                         }
@@ -1491,6 +1549,30 @@ impl<'a> ParseCtx<'a> {
             }
 
             let in_arith = contexts.last().is_some_and(|c| c.open == '(');
+            let in_arith_exp = in_arith
+                || contexts.last().is_some_and(|c| {
+                    c.open == '['
+                        || (c.open == '{'
+                            && c.meta
+                                .as_ref()
+                                .is_some_and(|p| p.brackets > 0 || p.mode == Some("slice")))
+                })
+                || (contexts.is_empty() && brackets > 0 && bracket_kind == "array");
+
+            if !in_sq
+                && !in_dq
+                && in_arith_exp
+                && (ch == SQ || (ch == '$' && chars.get(i + 1) == Some(&SQ)))
+            {
+                // Bash expands command substitutions inside single quotes in arithmetic
+                // contexts (`$[...]`, `${a[...]}`, `${var:offset:len}`, `a[...]=...`),
+                // so single-quote tracking cannot agree between literal vs arithmetic
+                // parsing. Fail closed rather than risking a quote/substitution desync.
+                return Err(
+                    "ambiguous single-quoted expression inside shell arithmetic/subscript/slice expansion"
+                        .to_string(),
+                );
+            }
 
             if ch == '$'
                 && chars.get(i + 1) == Some(&SQ)
@@ -1576,7 +1658,7 @@ impl<'a> ParseCtx<'a> {
                 i += 2;
                 continue;
             } else if !in_sq && starts_with_chars(&chars, i, "$((") {
-                if !Self::classify_arith_paren(&chars, i + 3, false)? {
+                if !Self::classify_arith_paren(&chars, i + 3, false, false)? {
                     return Err(
                         "ambiguous '$((' construct; separate nested subshells with a space '$( ('"
                             .to_string(),
@@ -1605,7 +1687,7 @@ impl<'a> ParseCtx<'a> {
                 && contexts.last().is_none_or(|c| c.open == '(')
             {
                 let allow_semi = Self::is_preceded_by_for(&chars, i);
-                if !Self::classify_arith_paren(&chars, i + 2, allow_semi)? {
+                if !Self::classify_arith_paren(&chars, i + 2, allow_semi, !allow_semi)? {
                     return Err(
                         "ambiguous nested '((' construct; separate nested subshells with a space '( ('"
                             .to_string(),
@@ -2248,12 +2330,14 @@ impl<'a> ParseCtx<'a> {
                 let mut fds: HashMap<RedirFd, Vec<(String, bool)>> = HashMap::new();
                 let mut writes: Vec<(String, String)> = Vec::new();
                 let mut unread = false;
+                let mut missing_heredoc = false;
 
                 for (fd, op, target) in seg_redirs {
                     let src = if matches!(op.as_str(), "<<" | "<<-") {
                         let item = if stray.is_empty() && k_doc < docs.len() {
                             vec![(docs[k_doc].2.clone(), true)]
                         } else {
+                            missing_heredoc = true;
                             Vec::new()
                         };
                         k_doc += 1;
@@ -2409,6 +2493,9 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
 
+                if kind == Some("interp") && missing_heredoc {
+                    return Err("unreadable heredoc body fed to interpreter".to_string());
+                }
                 let fed_blind = kind == Some("shell")
                     && (blind
                         || stdin.is_empty()
@@ -2588,62 +2675,98 @@ impl<'a> ParseCtx<'a> {
         Ok((parts, patches))
     }
 
+    fn fallback_unsplit_views(body: &str) -> Vec<(String, Vec<String>)> {
+        let mut res = Vec::new();
+        for raw_line in body.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let segs = split_segments(line);
+            if segs.is_empty() {
+                let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+                if !words.is_empty() {
+                    res.push(("start".to_string(), words));
+                }
+                continue;
+            }
+            for (join, seg) in segs {
+                match try_tokenize_seg(&seg) {
+                    Ok((args, _)) if !args.is_empty() => res.push((join, args)),
+                    _ => {
+                        let words: Vec<String> =
+                            seg.split_whitespace().map(str::to_string).collect();
+                        if !words.is_empty() {
+                            res.push((join, words));
+                        }
+                    }
+                }
+            }
+        }
+        if res.is_empty() {
+            res.push((
+                "start".to_string(),
+                body.split_whitespace().map(str::to_string).collect(),
+            ));
+        }
+        res
+    }
+
     fn body_pairs(
         &mut self,
         body: &str,
         mut texts: Option<&mut Vec<String>>,
     ) -> Result<Vec<(String, Vec<String>)>, String> {
         let mut written = BTreeMap::new();
-        // Security/parser refusals from `expand` (ambiguous `((`, nesting depth, quote desync,
-        // bracketed shifts) must ALWAYS propagate fail-closed — only plain unclosed-quote/escape
-        // tokenization errors from inner `sh -c` strings fall back to `UNSPLIT_SENTINEL`.
+        // Fail closed on unparseable/unclosed quotes or escapes inside `sh -c`/`bash -c` bodies:
+        // bash executes preceding completed lines before failing on a trailing unclosed quote,
+        // so collapsing the whole body into a single fallback view would hide destructive commands
+        // on earlier lines. Only in read-only tier (`hook_readonly`) do we preserve the
+        // `UNSPLIT_SENTINEL` path (with per-line views) so `has_write` still emits the `READONLY`
+        // deny reason while earlier lines stay individually inspectable.
         let (parts, _) = match self.expand(body, 0, 0, &mut written) {
             Ok(v) => v,
             Err(e)
-                if matches!(
-                    e.as_str(),
-                    "No closing quotation" | "No escaped character" | "unclosed ANSI-C quote"
-                ) =>
+                if self.cfg.hook_readonly
+                    && matches!(
+                        e.as_str(),
+                        "No closing quotation" | "No escaped character" | "unclosed ANSI-C quote"
+                    ) =>
             {
                 if let Some(ref mut out_texts) = texts {
                     out_texts.push(format!("{UNSPLIT_SENTINEL}{body}"));
                 }
-                return Ok(vec![(
-                    "start".to_string(),
-                    body.split_whitespace().map(str::to_string).collect(),
-                )]);
+                return Ok(Self::fallback_unsplit_views(body));
             }
             Err(e) => return Err(e),
         };
         let pairs = split_segments(&parts.join("\n"));
-        let mut res = Vec::with_capacity(pairs.len());
         let mut tokenized = Vec::with_capacity(pairs.len());
-        let mut tok_ok = true;
+        let mut tok_err: Option<String> = None;
         for (join, seg) in &pairs {
             match try_tokenize_seg(seg) {
                 Ok((args, _)) => tokenized.push((join.clone(), args)),
-                Err(_) => {
-                    tok_ok = false;
+                Err(e) => {
+                    tok_err = Some(e);
                     break;
                 }
             }
         }
-        if tok_ok {
+        let res = if tok_err.is_none() {
             if let Some(ref mut out_texts) = texts {
                 for (_, seg) in &pairs {
                     out_texts.push(seg.clone());
                 }
             }
-            res = tokenized;
-        } else {
+            tokenized
+        } else if self.cfg.hook_readonly {
             if let Some(ref mut out_texts) = texts {
                 out_texts.push(format!("{UNSPLIT_SENTINEL}{body}"));
             }
-            res.push((
-                "start".to_string(),
-                body.split_whitespace().map(str::to_string).collect(),
-            ));
-        }
+            Self::fallback_unsplit_views(body)
+        } else {
+            return Err(tok_err.unwrap_or_else(|| "unparseable inner shell body".to_string()));
+        };
         Ok(res)
     }
 
