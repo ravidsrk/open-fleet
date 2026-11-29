@@ -1724,6 +1724,8 @@ pub(crate) struct ShellInvocation {
     pub from_stdin: bool,
     pub operand_idx: usize,
     pub rcfiles: Vec<String>,
+    pub errexit: bool,
+    pub nounset: bool,
 }
 
 pub(crate) fn is_shell_short_opts(word: &str) -> bool {
@@ -1739,6 +1741,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut has_c = false;
     let mut from_stdin = false;
     let mut rcfiles = Vec::new();
+    let mut errexit = false;
+    let mut nounset = false;
     let mut i = 1usize;
     while i < ws.len() {
         let word = ws[i].as_str();
@@ -1775,20 +1779,48 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             continue;
         }
         if matches!(word, "-o" | "+o" | "-O" | "+O") {
+            let enable = word.starts_with('-');
+            if word.ends_with('o') {
+                if let Some(opt_name) = ws.get(i + 1).map(String::as_str) {
+                    if opt_name == "errexit" {
+                        errexit = enable;
+                    } else if opt_name == "nounset" {
+                        nounset = enable;
+                    }
+                }
+            }
             i += 2;
             continue;
         }
         if is_shell_short_opts(word) {
+            let enable = word.starts_with('-');
             if word[1..].contains('c') {
                 has_c = true;
             }
             if word[1..].contains('s') {
                 from_stdin = true;
             }
-            let o_count = word[1..]
-                .bytes()
-                .filter(|&b| b == b'o' || b == b'O')
-                .count();
+            if word[1..].contains('e') {
+                errexit = enable;
+            }
+            if word[1..].contains('u') {
+                nounset = enable;
+            }
+            let mut o_count = 0usize;
+            for b in word[1..].bytes() {
+                if b == b'o' || b == b'O' {
+                    o_count += 1;
+                    if b == b'o' {
+                        if let Some(opt_name) = ws.get(i + o_count).map(String::as_str) {
+                            if opt_name == "errexit" {
+                                errexit = enable;
+                            } else if opt_name == "nounset" {
+                                nounset = enable;
+                            }
+                        }
+                    }
+                }
+            }
             i = (i + 1 + o_count).min(ws.len());
             continue;
         }
@@ -1803,6 +1835,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
         from_stdin,
         operand_idx: i,
         rcfiles,
+        errexit,
+        nounset,
     }
 }
 
