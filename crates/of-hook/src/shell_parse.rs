@@ -8,9 +8,10 @@ use crate::shlex_util::{
     is_write_redirect_op, launcher_spec, long_opt_prefix, operands, parse_shell_invocation,
     patch_targets, peel_busybox, peel_launcher, peel_shell, peel_sudo, peel_wrapper,
     peel_wrapper_word, plain_words, policy_word, posix_normpath, sed_script_files, sed_scripts,
-    sed_write_targets, sh_home_path, shlex_join, shlex_split, split_env_string, split_segments,
-    try_command_words_with_assigns, try_is_send_words, try_shell_tokens, try_tokenize_seg,
-    wrapper_operands, PeelMode, RedirFd, ShellInvocation, ShellToken, AWKS, SHELLS,
+    sed_w_targets, sed_write_targets, sh_home_path, shlex_join, shlex_split, split_env_string,
+    split_segments, try_command_words_with_assigns, try_is_send_words, try_shell_tokens,
+    try_tokenize_seg, wrapper_operands, PeelMode, RedirFd, ShellInvocation, ShellToken, AWKS,
+    SHELLS,
 };
 use crate::types::{
     CommandView, HookConfig, ParsedPayload, RoWriteKind, QCR, QNL, UNSPLIT_SENTINEL,
@@ -85,7 +86,8 @@ const REFUSED_HEADS: &[&str] = &["gh", "git", "rm", "orca"];
 const DECLARERS: &[&str] = &["export", "declare", "typeset", "local", "readonly"];
 const BODY_LAUNCHERS: &[&str] = &[
     "su", "runuser", "flock", "script", "watch", "parallel", "ssh", "find", "fd", "fdfind", "entr",
-    "repeat", "split", "gsplit", "tar", "gtar", "compgen", "make", "gmake", "bmake",
+    "repeat", "split", "gsplit", "tar", "gtar", "compgen", "make", "gmake", "bmake", "zip", "rg",
+    "ripgrep",
 ];
 const PARALLEL_LONG: &[&str] = &[
     "--jobs",
@@ -1176,12 +1178,19 @@ fn realpath_readlink_outputs(ws: &[String], cwd: &Path) -> Option<(Vec<(String, 
 }
 
 /// True when a command head word is an unassigned Bash auto-shell variable (`$BASH`, `$SHELL`,
-/// `$0` and any braced/parameter-expansion form like `${BASH}`, `${BASH:-sh}`, `${BASH/a/a}`,
-/// `${BASH#}`) that expands to a shell executable at runtime.
+/// `$0`, `$BASH_ARGV0` and any braced/parameter-expansion form like `${BASH}`, `${BASH:-sh}`,
+/// `${BASH/a/a}`, `${BASH#}`) that expands to a shell executable at runtime.
 fn is_auto_shell_head_word(w: &str) -> bool {
     if matches!(
         w,
-        "$BASH" | "${BASH}" | "$SHELL" | "${SHELL}" | "$0" | "${0}"
+        "$BASH"
+            | "${BASH}"
+            | "$SHELL"
+            | "${SHELL}"
+            | "$0"
+            | "${0}"
+            | "$BASH_ARGV0"
+            | "${BASH_ARGV0}"
     ) {
         return true;
     }
@@ -1191,7 +1200,7 @@ fn is_auto_shell_head_word(w: &str) -> bool {
     if !rest.ends_with('}') {
         return false;
     }
-    for name in ["BASH", "SHELL", "0"] {
+    for name in ["BASH_ARGV0", "BASH", "SHELL", "0"] {
         if let Some(after) = rest.strip_prefix(name) {
             if let Some(op) = after.as_bytes().first() {
                 if matches!(
@@ -1216,10 +1225,13 @@ fn is_auto_shell_head_word(w: &str) -> bool {
     false
 }
 
-/// Extract the underlying variable name (`BASH`, `SHELL`, or `0`) from an auto-shell head word.
+/// Extract the underlying variable name (`BASH_ARGV0`, `BASH`, `SHELL`, or `0`) from an
+/// auto-shell head word.
 fn auto_shell_var_name(w: &str) -> &str {
     let s = w.trim_start_matches('$').trim_start_matches('{');
-    if s.starts_with("BASH") {
+    if s.starts_with("BASH_ARGV0") {
+        "BASH_ARGV0"
+    } else if s.starts_with("BASH") {
         "BASH"
     } else if s.starts_with("SHELL") {
         "SHELL"
@@ -1228,6 +1240,66 @@ fn auto_shell_var_name(w: &str) -> &str {
     } else {
         ""
     }
+}
+
+/// True when `w` is a Linux `/proc/<self|pid>/exe` path (`/proc/self/exe`, `/proc/thread-self/exe`,
+/// `/proc/$$/exe`, `/proc/$BASHPID/exe`, `/proc/<digits>/exe`) that re-execs the running shell.
+fn is_proc_self_exe(w: &str) -> bool {
+    if !w.starts_with('/') {
+        return false;
+    }
+    let norm = posix_normpath(w);
+    let Some(rest) = norm.strip_prefix("/proc/") else {
+        return false;
+    };
+    let Some(pid_part) = rest.strip_suffix("/exe") else {
+        return false;
+    };
+    if pid_part.contains('/') || pid_part.is_empty() {
+        return false;
+    }
+    matches!(
+        pid_part,
+        "self" | "thread-self" | "$$" | "${$}" | "$BASHPID" | "${BASHPID}"
+    ) || pid_part.bytes().all(|b| b.is_ascii_digit())
+        || pid_part.contains('$')
+}
+
+/// True when an expanded command head (after array/variable/read expansion) contains a pathname
+/// glob or extglob metacharacter (e.g. `a=(/bin/ba?h); "${a[0]}" -c ...` or
+/// `echo /bin/ba?h | { read s; "$s" -c ...; }`).
+fn expanded_cmd_head_has_glob(ws: &[String], in_case: bool) -> bool {
+    let mut eff_ws: &[String] = ws;
+    if in_case {
+        if let Some(pat_end) = eff_ws.iter().position(|w| w.ends_with(')')) {
+            eff_ws = &eff_ws[pat_end + 1..];
+        }
+    }
+    let peeled = plain_words(eff_ws, true, PeelMode::Extended, None).unwrap_or_default();
+    let mut heads: Vec<&str> = Vec::new();
+    if let Some(w) = eff_ws.first() {
+        heads.push(w.as_str());
+    }
+    if let Some(w) = peeled.first() {
+        if !heads.contains(&w.as_str()) {
+            heads.push(w.as_str());
+        }
+    }
+    heads.into_iter().any(|first| {
+        !matches!(first, "[" | "[[" | "]" | "]]" | "test" | "esac")
+            && !first.starts_with("((")
+            && !(first.starts_with('[') && (first.contains("]=") || first.contains("]+=")))
+            && !first.contains('$')
+            && !first.contains('`')
+            && !first.contains(SUB_MARK)
+            && !first.contains(UNRESOLVED)
+            && (first.contains('*')
+                || first.contains('?')
+                || (first.contains('[') && first.contains(']'))
+                || first.contains("@(")
+                || first.contains("+(")
+                || first.contains("!("))
+    })
 }
 
 /// True when the raw command-position word in `seg` contains an unquoted pathname glob
@@ -1457,19 +1529,150 @@ fn resolve_dir_change(
     Some(PathBuf::from(posix_normpath(&expanded)))
 }
 
-/// Update tracked working directory (`cur_cwd`, `oldpwd`, `dir_stack`) on `cd`, `pushd`, `popd`.
+/// Rewrite `abs_path` through any symlink recorded by an earlier `ln -s <target> <link>` in the
+/// same command (e.g., `ln -s /tmp link && echo x > link/out` -> `/tmp/out`).
+fn resolve_through_symlinks(
+    abs_path: &str,
+    symlinks: &BTreeMap<String, PathBuf>,
+) -> Option<String> {
+    if symlinks.is_empty() {
+        return None;
+    }
+    let norm = posix_normpath(abs_path);
+    for (link_abs, target_abs) in symlinks {
+        if norm == *link_abs {
+            return Some(target_abs.to_string_lossy().into_owned());
+        }
+        if let Some(rest) = norm.strip_prefix(link_abs.as_str()) {
+            if rest.starts_with('/') {
+                return Some(posix_normpath(&format!(
+                    "{}{rest}",
+                    target_abs.to_string_lossy()
+                )));
+            }
+        }
+    }
+    None
+}
+
+/// Extract `(link_abs_path, target_abs_path)` from `ln -s <target> <link>` / `ln --symbolic`.
+fn extract_ln_symlink(ws: &[String], cur_cwd: &Path, home: &str) -> Option<(String, PathBuf)> {
+    let peeled = plain_words(ws, true, PeelMode::Extended, None).unwrap_or_default();
+    let head = peeled.first().map(|w| basename(w))?;
+    if head != "ln" {
+        return None;
+    }
+    let mut symbolic = false;
+    let mut target_dir: Option<String> = None;
+    let mut ops: Vec<String> = Vec::new();
+    let mut after_dd = false;
+    let mut i = 1usize;
+    while i < peeled.len() {
+        let w = peeled[i].as_str();
+        if !after_dd && w == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && w.starts_with("--") {
+            if w == "--symbolic" {
+                symbolic = true;
+            } else if let Some(v) = w.strip_prefix("--target-directory=") {
+                target_dir = Some(v.to_string());
+            } else if w == "--target-directory" && i + 1 < peeled.len() {
+                i += 1;
+                target_dir = Some(peeled[i].clone());
+            } else if matches!(w, "--suffix" | "--backup") && i + 1 < peeled.len() {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if !after_dd && w.starts_with('-') && w.len() > 1 {
+            let cl = &w[1..];
+            if cl.contains('s') {
+                symbolic = true;
+            }
+            if cl.ends_with('t') && i + 1 < peeled.len() {
+                i += 1;
+                target_dir = Some(peeled[i].clone());
+            } else if cl.ends_with('S') && i + 1 < peeled.len() {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        ops.push(w.to_string());
+        i += 1;
+    }
+    if !symbolic || ops.is_empty() {
+        return None;
+    }
+    let (raw_target, raw_link) = if let Some(td) = target_dir {
+        let tgt = ops.first()?.clone();
+        let link = format!("{td}/{}", basename(&tgt));
+        (tgt, link)
+    } else if ops.len() >= 2 {
+        (ops[0].clone(), ops[1].clone())
+    } else {
+        let tgt = ops[0].clone();
+        let bn = basename(&tgt).to_string();
+        (tgt, bn)
+    };
+    let link_abs = resolve_dir_change(&raw_link, cur_cwd, None, home)?;
+    let link_parent = link_abs.parent().unwrap_or(cur_cwd);
+    let target_abs = resolve_dir_change(&raw_target, link_parent, None, home)?;
+    Some((link_abs.to_string_lossy().into_owned(), target_abs))
+}
+
+/// Track `shopt -s lastpipe` / `shopt -u lastpipe`.
+fn apply_shopt_lastpipe(ws: &[String], lastpipe: &mut bool, is_cond: bool) {
+    let peeled = peel_kw_and_builtin(ws);
+    if peeled.first().map(|w| basename(w)) != Some("shopt") {
+        return;
+    }
+    let mut set_flag = false;
+    let mut unset_flag = false;
+    let mut mentions = false;
+    for w in peeled.get(1..).unwrap_or(&[]) {
+        if w == "-s" {
+            set_flag = true;
+        } else if w == "-u" {
+            unset_flag = true;
+        } else if w == "lastpipe" {
+            mentions = true;
+        }
+    }
+    if mentions {
+        if set_flag {
+            *lastpipe = true;
+        } else if unset_flag && !is_cond {
+            *lastpipe = false;
+        }
+    }
+}
+
+/// Update tracked working directory (`cur_cwd`, `oldpwd`, `dir_stack`) on `cd`, `pushd`, `popd`,
+/// honoring `CDPATH`, `pushd -n`, `pushd +N`/`-N`, and tracked symlinks.
 fn apply_dir_change(
     ws: &[String],
     cur_cwd: &mut PathBuf,
     oldpwd: &mut Option<PathBuf>,
     dir_stack: &mut Vec<PathBuf>,
     home: &str,
+    cdpath: Option<&str>,
+    symlinks: &BTreeMap<String, PathBuf>,
 ) -> bool {
-    let peeled = peel_leading_kw(ws);
+    let peeled = peel_kw_and_builtin(ws);
     let Some(first) = peeled.first() else {
         return false;
     };
     let head = basename(first);
+    let deref_sym = |p: PathBuf| -> PathBuf {
+        resolve_through_symlinks(&p.to_string_lossy(), symlinks)
+            .map(PathBuf::from)
+            .unwrap_or(p)
+    };
     if head == "cd" {
         let mut target: Option<&str> = None;
         let mut after_dd = false;
@@ -1486,15 +1689,42 @@ fn apply_dir_change(
         }
         let next = match target {
             None => Some(PathBuf::from(home)),
-            Some(d) => resolve_dir_change(d, cur_cwd, oldpwd.as_deref(), home),
+            Some(d) => {
+                // Honor `CDPATH` when `d` is a plain relative name (not `/`, `.`, `..`, `-`, `~`).
+                let cdpath_resolved =
+                    if !d.is_empty() && !d.starts_with(['/', '.', '~']) && d != "-" {
+                        cdpath.and_then(|cp| {
+                            for entry in cp.split(':') {
+                                let base = if entry.is_empty() {
+                                    cur_cwd.clone()
+                                } else {
+                                    PathBuf::from(posix_normpath(entry))
+                                };
+                                let cand = PathBuf::from(posix_normpath(&format!(
+                                    "{}/{d}",
+                                    base.to_string_lossy()
+                                )));
+                                if cand.is_dir() || entry == "/" || entry.starts_with('/') {
+                                    return Some(cand);
+                                }
+                            }
+                            None
+                        })
+                    } else {
+                        None
+                    };
+                cdpath_resolved.or_else(|| resolve_dir_change(d, cur_cwd, oldpwd.as_deref(), home))
+            }
         };
         if let Some(new_cwd) = next {
             *oldpwd = Some(cur_cwd.clone());
-            *cur_cwd = new_cwd;
+            *cur_cwd = deref_sym(new_cwd);
             return true;
         }
     } else if head == "pushd" {
+        let mut no_cd = false;
         let mut target: Option<&str> = None;
+        let mut rotate_arg: Option<&str> = None;
         let mut after_dd = false;
         for w in &peeled[1..] {
             if !after_dd && w == "--" {
@@ -1502,9 +1732,18 @@ fn apply_dir_change(
                 continue;
             }
             if !after_dd && w == "-n" {
-                return false;
+                no_cd = true;
+                continue;
             }
-            if !after_dd && (w.starts_with('-') || w.starts_with('+')) && w != "-" {
+            if !after_dd
+                && (w.starts_with('+') || w.starts_with('-'))
+                && w.len() > 1
+                && w[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                rotate_arg = Some(w.as_str());
+                continue;
+            }
+            if !after_dd && w.starts_with('-') && w != "-" {
                 continue;
             }
             target = Some(w.as_str());
@@ -1512,9 +1751,49 @@ fn apply_dir_change(
         }
         if let Some(d) = target {
             if let Some(new_cwd) = resolve_dir_change(d, cur_cwd, oldpwd.as_deref(), home) {
+                let resolved = deref_sym(new_cwd);
+                if no_cd {
+                    // `pushd -n DIR` pushes DIR as index 1 (top of `dir_stack`) without changing cwd.
+                    dir_stack.push(resolved);
+                    return false;
+                }
                 dir_stack.push(cur_cwd.clone());
                 *oldpwd = Some(cur_cwd.clone());
-                *cur_cwd = new_cwd;
+                *cur_cwd = resolved;
+                return true;
+            }
+        } else if let Some(rot) = rotate_arg {
+            // Bash dir stack order: `[cur_cwd, dir_stack.last(), ..., dir_stack[0]]`.
+            let mut full: Vec<PathBuf> = Vec::with_capacity(1 + dir_stack.len());
+            full.push(cur_cwd.clone());
+            full.extend(dir_stack.iter().rev().cloned());
+            let total = full.len();
+            if total > 1 {
+                if let Ok(n) = rot[1..].parse::<usize>() {
+                    let idx = if rot.starts_with('+') {
+                        n % total
+                    } else {
+                        total.saturating_sub(1).saturating_sub(n % total)
+                    };
+                    if idx < total {
+                        full.rotate_left(idx);
+                        let new_top = full.remove(0);
+                        dir_stack.clear();
+                        dir_stack.extend(full.into_iter().rev());
+                        if !no_cd {
+                            *oldpwd = Some(cur_cwd.clone());
+                            *cur_cwd = new_top;
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else if !dir_stack.is_empty() && !no_cd {
+            // Bare `pushd` swaps top two stack directories.
+            if let Some(top) = dir_stack.pop() {
+                dir_stack.push(cur_cwd.clone());
+                *oldpwd = Some(cur_cwd.clone());
+                *cur_cwd = top;
                 return true;
             }
         }
@@ -1526,6 +1805,173 @@ fn apply_dir_change(
         }
     }
     false
+}
+
+/// True when a trap action text mentions `$BASH_COMMAND` / `${BASH_COMMAND...}` in an execution
+/// position (command head or passed to `eval` / a shell) rather than benign logging.
+fn trap_executes_bash_command(action: &str) -> bool {
+    if !action.contains("BASH_COMMAND") {
+        return false;
+    }
+    for (_, seg) in split_segments(action) {
+        if !seg.contains("BASH_COMMAND") {
+            continue;
+        }
+        let Ok((a, _)) = try_tokenize_seg(&seg) else {
+            return true;
+        };
+        let Ok((_, w)) = try_command_words_with_assigns(&a) else {
+            return true;
+        };
+        let peeled = plain_words(&w, true, PeelMode::Extended, None).unwrap_or_else(|_| w.clone());
+        let head = peeled.first().map(|x| basename(x)).unwrap_or("");
+        if peeled.first().is_some_and(|x| x.contains("BASH_COMMAND"))
+            || matches!(head, "eval" | "source" | ".")
+            || SHELLS.contains(&head)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract `-C <callback>` from `mapfile` / `readarray`.
+fn extract_mapfile_callback(ws: &[String]) -> Option<String> {
+    let peeled = peel_kw_and_builtin(ws);
+    let head = peeled.first().map(|w| basename(w))?;
+    if !matches!(head, "mapfile" | "readarray") {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < peeled.len() {
+        let w = peeled[i].as_str();
+        if w == "--" {
+            break;
+        }
+        if w == "-C" && i + 1 < peeled.len() {
+            return Some(peeled[i + 1].replace(QNL, "\n"));
+        }
+        if let Some(cb) = w.strip_prefix("-C") {
+            if !cb.is_empty() && !w.starts_with("--") {
+                return Some(cb.replace(QNL, "\n"));
+            }
+        }
+        if matches!(w, "-d" | "-n" | "-O" | "-s" | "-u" | "-c") && i + 1 < peeled.len() {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Inspect `fc` builtin invocations: returns `Some(editor_cmd_opt)` when `fc` is NOT a read-only
+/// `-l` listing (meaning it executes history commands or invokes `-e` / `$FCEDIT`).
+fn inspect_fc_exec(ws: &[String]) -> Option<Option<String>> {
+    let peeled = peel_kw_and_builtin(ws);
+    let head = peeled.first().map(|w| basename(w))?;
+    if head != "fc" {
+        return None;
+    }
+    let mut is_list = false;
+    let mut editor: Option<String> = None;
+    let mut i = 1usize;
+    while i < peeled.len() {
+        let w = peeled[i].as_str();
+        if w == "--" {
+            break;
+        }
+        if w.starts_with('-') && w.len() > 1 && !w[1..].bytes().all(|b| b.is_ascii_digit()) {
+            let cl = &w[1..];
+            for (bi, ch) in cl.char_indices() {
+                let tail = &cl[bi + ch.len_utf8()..];
+                if ch == 'l' {
+                    is_list = true;
+                }
+                if ch == 'e' {
+                    if !tail.is_empty() {
+                        editor = Some(tail.replace(QNL, "\n"));
+                    } else if i + 1 < peeled.len() {
+                        i += 1;
+                        editor = Some(peeled[i].replace(QNL, "\n"));
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if is_list {
+        None
+    } else {
+        Some(editor)
+    }
+}
+
+/// Extract `(!shell_cmds, write_paths)` from `ed` / `red` / `ex` command lines (stdin or `-c`/`+`).
+fn parse_ed_stdin_cmds(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut execs = Vec::new();
+    let mut writes = Vec::new();
+    let mut in_insert = false;
+    for raw_line in text.replace(QNL, "\n").replace(QCR, "\r").lines() {
+        let line = raw_line.trim();
+        if in_insert {
+            if line == "." {
+                in_insert = false;
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let body = line.trim_start_matches(|c: char| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    ',' | '.' | '$' | '%' | '+' | '-' | ';' | ' ' | '\t' | ':'
+                )
+        });
+        if matches!(body, "a" | "i" | "c") {
+            in_insert = true;
+            continue;
+        }
+        if let Some(cmd) = body.strip_prefix('!') {
+            let c = cmd.trim();
+            if !c.is_empty() {
+                execs.push(c.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = body
+            .strip_prefix("wq!")
+            .or_else(|| body.strip_prefix("wq"))
+            .or_else(|| body.strip_prefix("write!"))
+            .or_else(|| body.strip_prefix("write"))
+            .or_else(|| body.strip_prefix("w!"))
+            .or_else(|| body.strip_prefix("w"))
+            .or_else(|| body.strip_prefix("W"))
+        {
+            let trimmed = rest.trim();
+            if let Some(cmd) = trimmed.strip_prefix('!') {
+                let c = cmd.trim();
+                if !c.is_empty() {
+                    execs.push(c.to_string());
+                }
+            } else if !trimmed.is_empty() && (rest.starts_with(' ') || rest.starts_with('\t')) {
+                writes.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("r!").or_else(|| body.strip_prefix("r !")) {
+            let c = rest.trim();
+            if !c.is_empty() {
+                execs.push(c.to_string());
+            }
+        }
+    }
+    (execs, writes)
 }
 
 /// True when `trap ACTION SIG...` registers an `ERR` trap (which `set -E`/`errtrace` inherits
@@ -3795,6 +4241,7 @@ struct ParseCtx<'a> {
     cur_cwd: PathBuf,
     cwd_writes: Vec<String>,
     cwd_resolved_rel_writes: BTreeSet<(String, String)>,
+    cwd_ro_writes: bool,
     shell_errtrace: bool,
 }
 
@@ -3858,6 +4305,7 @@ impl<'a> ParseCtx<'a> {
             cur_cwd,
             cwd_writes: Vec::new(),
             cwd_resolved_rel_writes: BTreeSet::new(),
+            cwd_ro_writes: false,
             shell_errtrace: false,
         }
     }
@@ -7093,7 +7541,8 @@ impl<'a> ParseCtx<'a> {
                     };
                     let mut nr_vals: Option<Vec<String>> = None;
                     let mut lookup = raw_lookup.clone();
-                    if self.nameref_targets.contains_key(&raw_lookup) {
+                    let was_nameref = self.nameref_targets.contains_key(&raw_lookup);
+                    if was_nameref {
                         match resolve_nameref_chain(&raw_lookup, &self.nameref_targets) {
                             Ok((rbase, Some(rsub))) => {
                                 let mut found = Vec::new();
@@ -7148,6 +7597,20 @@ impl<'a> ParseCtx<'a> {
                         self.assigned
                             .get(&lookup)
                             .map(|vs| vs.iter().cloned().collect::<Vec<_>>())
+                            .or_else(|| {
+                                if was_nameref
+                                    && matches!(
+                                        lookup.as_str(),
+                                        "BASH" | "SHELL" | "0" | "BASH_ARGV0"
+                                    )
+                                {
+                                    Some(vec!["/bin/bash".to_string()])
+                                } else if lookup == "PWD" {
+                                    Some(vec![self.cur_cwd.to_string_lossy().into_owned()])
+                                } else {
+                                    None
+                                }
+                            })
                     };
                     if let Some(vals) = resolved_vals {
                         let m = caps.get(0).unwrap();
@@ -7703,11 +8166,13 @@ impl<'a> ParseCtx<'a> {
                     c_for_depth,
                     cond_braces: cond_brace_stack.clone(),
                     cwd: PathBuf::new(),
-                    cwd_fallback: None,
-                    cwd_pending_fallback: None,
+                    cwd_fallbacks: Vec::new(),
+                    cwd_pending_fallbacks: Vec::new(),
                     oldpwd: None,
                     dir_stack: Vec::new(),
                     traps: Vec::new(),
+                    lastpipe: false,
+                    symlinks: BTreeMap::new(),
                 });
             }
             cond_depth += shape.cond_opens.saturating_sub(shape.cond_opens_before_sub);
@@ -9805,7 +10270,8 @@ impl<'a> ParseCtx<'a> {
                     // before looking up `array_elems` or `assigned`.
                     let mut effective_name = name.clone();
                     let mut effective_array_sub = array_sub.clone();
-                    if self.nameref_targets.contains_key(&effective_name) {
+                    let was_nameref = self.nameref_targets.contains_key(&effective_name);
+                    if was_nameref {
                         match resolve_nameref_chain(&effective_name, &self.nameref_targets) {
                             Ok((resolved_base, resolved_sub)) => {
                                 if effective_array_sub.is_some() && resolved_sub.is_some() {
@@ -10046,6 +10512,12 @@ impl<'a> ParseCtx<'a> {
                             }
                             cands.push(v.clone());
                         }
+                    } else if (is_indirect || was_nameref)
+                        && matches!(lookup, "BASH" | "SHELL" | "0" | "BASH_ARGV0")
+                    {
+                        cands.push("/bin/bash".to_string());
+                    } else if lookup == "PWD" {
+                        cands.push(self.cur_cwd.to_string_lossy().into_owned());
                     }
                     let is_exact_pos = (pos_all.is_some()
                         && is_all_ascii_digits(lookup)
@@ -11646,11 +12118,15 @@ impl<'a> ParseCtx<'a> {
             let mut flow_posix_mode = init_posix_mode;
             let mut flow_errtrace = init_errtrace;
             let mut flow_cwd = init_cwd.clone();
-            let mut flow_cwd_fallback: Option<PathBuf> = None;
-            let mut flow_cwd_pending_fallback: Option<PathBuf> = None;
+            let mut flow_cwd_fallbacks: Vec<PathBuf> = Vec::new();
+            let mut flow_cwd_pending_fallbacks: Vec<PathBuf> = Vec::new();
             let mut flow_oldpwd: Option<PathBuf> = None;
             let mut flow_dir_stack: Vec<PathBuf> = Vec::new();
             let mut flow_traps: Vec<(String, bool)> = Vec::new();
+            let mut flow_lastpipe = false;
+            let mut flow_symlinks: BTreeMap<String, PathBuf> = BTreeMap::new();
+            let mut flow_coproc_shells: BTreeMap<String, FeedKind> = BTreeMap::new();
+            let mut flow_last_bash_command: Option<String> = None;
             let mut pipe_has_downloader = false;
             let mut flow_nocasematch = init_nocase;
             let mut flow_xpg_echo = init_xpg_echo;
@@ -11683,10 +12159,10 @@ impl<'a> ParseCtx<'a> {
                     pipe_started_cond = matches!(join.as_str(), "&&" | "||" | "seq");
                     pipe_has_downloader = false;
                 }
-                if join != "&&" {
-                    if let Some(pending) = flow_cwd_pending_fallback.take() {
-                        if flow_cwd_fallback.is_none() {
-                            flow_cwd_fallback = Some(pending);
+                if join != "&&" && !flow_cwd_pending_fallbacks.is_empty() {
+                    for fb in flow_cwd_pending_fallbacks.drain(..) {
+                        if flow_cwd_fallbacks.len() < 8 && !flow_cwd_fallbacks.contains(&fb) {
+                            flow_cwd_fallbacks.push(fb);
                         }
                     }
                 }
@@ -11948,11 +12424,13 @@ impl<'a> ParseCtx<'a> {
                         c_for_depth: flow_c_for_depth,
                         cond_braces: flow_cond_braces.clone(),
                         cwd: flow_cwd.clone(),
-                        cwd_fallback: flow_cwd_fallback.clone(),
-                        cwd_pending_fallback: flow_cwd_pending_fallback.clone(),
+                        cwd_fallbacks: flow_cwd_fallbacks.clone(),
+                        cwd_pending_fallbacks: flow_cwd_pending_fallbacks.clone(),
                         oldpwd: flow_oldpwd.clone(),
                         dir_stack: flow_dir_stack.clone(),
                         traps: flow_traps.clone(),
+                        lastpipe: flow_lastpipe,
+                        symlinks: flow_symlinks.clone(),
                     });
                 }
                 flow_cond_depth += flow_shape
@@ -12647,6 +13125,8 @@ impl<'a> ParseCtx<'a> {
                     && is_harmless_diag_head(head);
                 let seg_has_scalar_mod = seg_has_braced
                     || seg_has_cmd_sub
+                    || seg.contains("$PWD")
+                    || seg.contains("${PWD")
                     || ((!flow_assigned.is_empty()
                         || !flow_array_elems.is_empty()
                         || !flow_nameref_targets.is_empty())
@@ -12829,6 +13309,7 @@ impl<'a> ParseCtx<'a> {
                         std::mem::replace(&mut self.exported_funcs, flow_exported_funcs.clone());
                     let saved_self_aliases =
                         std::mem::replace(&mut self.aliases, flow_aliases.clone());
+                    let saved_self_cwd = std::mem::replace(&mut self.cur_cwd, flow_cwd.clone());
                     let saved_flow_out = if saved_self_assigned != self.assigned
                         || saved_self_funcs != self.func_outs
                         || saved_self_exp_funcs != self.exported_funcs
@@ -12842,6 +13323,7 @@ impl<'a> ParseCtx<'a> {
                     if let Some(prev_fo) = saved_flow_out {
                         self.flow_out = prev_fo;
                     }
+                    self.cur_cwd = saved_self_cwd;
                     self.assigned = saved_self_assigned;
                     self.maybe_unset = saved_self_maybe_unset;
                     self.array_elems = saved_self_arrays;
@@ -12956,25 +13438,38 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
-                // Treat unassigned Bash auto-shell variables (`$BASH`, `$SHELL`, `$0`) in command
-                // position (directly or after wrappers like `env`/`exec`/`command`/`timeout`) as
-                // concrete `bash` invocations, and also resolve `hash -p` command-table targets
-                // through quotes, `command`/`exec`, and variable-expanded variants.
+                // Treat unassigned Bash auto-shell variables (`$BASH`, `$SHELL`, `$0`) and Linux
+                // `/proc/<self|pid>/exe` self-re-exec paths in command position (directly or after
+                // wrappers like `env`/`exec`/`command`/`timeout`) as concrete `bash` invocations,
+                // and also resolve `hash -p` command-table targets through quotes, `command`/`exec`,
+                // and variable-expanded variants.
                 let mut auto_shell_ws: Option<Vec<String>> = None;
-                let auto_cand: Option<Vec<String>> =
-                    if ws.first().is_some_and(|w| is_auto_shell_head_word(w)) {
-                        Some(ws.clone())
+                let auto_cand: Option<(Vec<String>, bool)> =
+                    if ws.first().is_some_and(|w| is_proc_self_exe(w)) {
+                        Some((ws.clone(), true))
+                    } else if peeled_head_words
+                        .first()
+                        .is_some_and(|w| is_proc_self_exe(w))
+                    {
+                        Some((peeled_head_words.clone(), true))
+                    } else if ws.first().is_some_and(|w| is_auto_shell_head_word(w)) {
+                        Some((ws.clone(), false))
                     } else if peeled_head_words
                         .first()
                         .is_some_and(|w| is_auto_shell_head_word(w))
                     {
-                        Some(peeled_head_words.clone())
+                        Some((peeled_head_words.clone(), false))
                     } else {
                         None
                     };
-                if let Some(mut repl_ws) = auto_cand {
-                    let var_key = auto_shell_var_name(&repl_ws[0]);
-                    if !var_key.is_empty() && !flow_assigned.contains_key(var_key) {
+                if let Some((mut repl_ws, is_proc_exe)) = auto_cand {
+                    let var_key = if is_proc_exe {
+                        ""
+                    } else {
+                        auto_shell_var_name(&repl_ws[0])
+                    };
+                    if is_proc_exe || (!var_key.is_empty() && !flow_assigned.contains_key(var_key))
+                    {
                         repl_ws[0] = "bash".to_string();
                         let repl_line = shlex_join(&repl_ws);
                         if !pos_state_variants.contains(&repl_line) {
@@ -12984,6 +13479,61 @@ impl<'a> ParseCtx<'a> {
                             feeds.push(StageFeed::new(FeedKind::shell(), repl_line, false));
                         }
                         auto_shell_ws = Some(repl_ws);
+                    }
+                }
+                // Fail closed when array-literal, variable, or `read`-piped pathname globs
+                // (`a=(/bin/ba?h); "${a[0]}" ...`, `echo /bin/ba?h | { read s; "$s" ...; }`)
+                // expand into command position.
+                for sv in &pos_state_variants {
+                    if let Ok((sv_args, _)) = try_tokenize_seg(sv) {
+                        if let Ok((_, sv_ws)) = try_command_words_with_assigns(&sv_args) {
+                            if expanded_cmd_head_has_glob(&sv_ws, flow_case_depth > 0) {
+                                return Err(
+                                    "pathname glob expanded into command position cannot be statically verified"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                // Catch `fc` history execution / `-e` editor execution (read-only `fc -l` stays allowed).
+                if let Some(fc_ed) = inspect_fc_exec(&ws) {
+                    if let Some(ed_cmd) = fc_ed {
+                        feeds.push(StageFeed::new(FeedKind::shell(), ed_cmd, false));
+                    }
+                    return Err("fc history execution or editor invocation is refused".to_string());
+                }
+                // Track `shopt -s lastpipe` / `-u lastpipe`.
+                apply_shopt_lastpipe(&ws, &mut flow_lastpipe, flow_is_cond);
+                // Track `coproc` shell/interpreter launches so later writes to `>&${COPROC[1]}`
+                // are inspected as shell/interpreter code in RW mode too.
+                if let Some(ref cname) = coproc_name_opt {
+                    let coproc_body_ws: &[String] = if args.get(1).map(String::as_str)
+                        == Some(cname.as_str())
+                        && args.len() >= 3
+                    {
+                        &args[2..]
+                    } else if args.len() >= 2 {
+                        &args[1..]
+                    } else {
+                        &[]
+                    };
+                    let cp_peeled = plain_words(coproc_body_ws, true, PeelMode::Extended, None)
+                        .unwrap_or_else(|_| coproc_body_ws.to_vec());
+                    let cp_head = cp_peeled.first().map(|w| basename(w)).unwrap_or("");
+                    if SHELLS.contains(&cp_head)
+                        || is_proc_self_exe(cp_peeled.first().map(String::as_str).unwrap_or(""))
+                    {
+                        let fk = if is_posix_shell_head(cp_head) {
+                            FeedKind::posix_shell()
+                        } else {
+                            FeedKind::shell()
+                        };
+                        flow_coproc_shells.insert(cname.clone(), fk);
+                    } else if inline_flag_letters(canon_interp(cp_head)).is_some()
+                        || matches!(cp_head, "ed" | "red" | "ex")
+                    {
+                        flow_coproc_shells.insert(cname.clone(), FeedKind::Interp);
                     }
                 }
                 if !flow_aliases.is_empty() && !matches!(head, "alias" | "unalias" | "hash") {
@@ -13291,6 +13841,12 @@ impl<'a> ParseCtx<'a> {
                 }
                 if out.is_empty() && head == "trap" && self.scan_depth < 8 {
                     if let Some(action) = extract_trap_action(&ws) {
+                        if trap_executes_bash_command(&action) {
+                            return Err(
+                                "trap executes dynamic BASH_COMMAND and cannot be statically verified"
+                                    .to_string(),
+                            );
+                        }
                         let is_err_trap = trap_includes_err(&ws);
                         if flow_traps.len() < 16
                             && !flow_traps
@@ -14471,10 +15027,17 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
                 // Catch `curl/wget ... | $s` / `curl ... | $(echo sh)` / `curl ... | $BASH` /
-                // `alias x=sh; curl ... | x` where the piped interpreter is synthesized.
-                if matches!(join.as_str(), "|" | "|&") && pipe_has_downloader {
+                // `curl ... | source /dev/stdin` / `curl ... | . /dev/stdin` /
+                // `curl ... | /proc/self/exe` / `curl ... | /lib/ld-linux-... /bin/bash` /
+                // `alias x=sh; curl ... | x` where the piped interpreter is synthesized or non-literal.
+                if matches!(join.as_str(), "|" | "|&")
+                    && pipe_has_downloader
+                    && !SHELLS.contains(&head)
+                {
                     let mut synth_pipe_shell: Option<String> = None;
-                    if let Some((_, _, ref aw)) = alias_reader_ws {
+                    if reader_kind(&ws).is_some() || reader_kind(&peeled_head_words).is_some() {
+                        synth_pipe_shell = Some("bash".to_string());
+                    } else if let Some((_, _, ref aw)) = alias_reader_ws {
                         if reader_kind(aw).is_some() {
                             synth_pipe_shell = aw.first().cloned();
                         }
@@ -14555,7 +15118,9 @@ impl<'a> ParseCtx<'a> {
                                 kind = Some(rc_kind_str);
                             }
                         } else {
-                            for (t, a) in self.file_texts_with_io(&rc, &local, &stdin, &fds) {
+                            let rc_texts = self.file_texts_with_io(&rc, &local, &stdin, &fds);
+                            let mut any_rc_resolved = !rc_texts.is_empty();
+                            for (t, a) in rc_texts {
                                 feeds.push(StageFeed::with_env(
                                     rc_feed_kind,
                                     t,
@@ -14565,6 +15130,9 @@ impl<'a> ParseCtx<'a> {
                             }
                             if let Some(fd_key) = fd_path_redir(&rc) {
                                 if let Some(fd_entries) = fds.get(&fd_key) {
+                                    if !fd_entries.is_empty() {
+                                        any_rc_resolved = true;
+                                    }
                                     for (t, a) in fd_entries {
                                         feeds.push(StageFeed::with_env(
                                             rc_feed_kind,
@@ -14574,6 +15142,12 @@ impl<'a> ParseCtx<'a> {
                                         ));
                                     }
                                 }
+                            }
+                            if !any_rc_resolved && !rc.is_empty() && rc != "/dev/null" {
+                                return Err(
+                                    "BASH_ENV/ENV startup script cannot be statically verified"
+                                        .to_string(),
+                                );
                             }
                         }
                     }
@@ -15063,12 +15637,15 @@ impl<'a> ParseCtx<'a> {
                     // `MAKEFLAGS=` / `GNUMAKEFLAGS=` execute recipe lines and `$(shell ...)`.
                     if matches!(phead, "make" | "gmake" | "bmake") {
                         let mut mk_files = make_file_operands(&sh_ws[1..]);
+                        let mut env_mk_files: Vec<String> = Vec::new();
                         let mut mk_flag_vals: Vec<String> = Vec::new();
-                        for a in &seg_assigns {
+                        let mk_prefix_len = ws.len().saturating_sub(sh_ws.len());
+                        for a in seg_assigns.iter().chain(ws[..mk_prefix_len].iter()) {
                             if let Some((k, v)) = a.split_once('=') {
                                 if k == "MAKEFILES" {
                                     for item in v.split_whitespace() {
                                         mk_files.push(item.to_string());
+                                        env_mk_files.push(item.to_string());
                                     }
                                 } else if matches!(k, "MAKEFLAGS" | "GNUMAKEFLAGS") {
                                     mk_flag_vals.push(v.replace(QNL, "\n"));
@@ -15083,6 +15660,9 @@ impl<'a> ParseCtx<'a> {
                                             for item in v.split_whitespace() {
                                                 if !mk_files.contains(&item.to_string()) {
                                                     mk_files.push(item.to_string());
+                                                }
+                                                if !env_mk_files.contains(&item.to_string()) {
+                                                    env_mk_files.push(item.to_string());
                                                 }
                                             }
                                         } else if !mk_flag_vals.contains(v) {
@@ -15112,6 +15692,7 @@ impl<'a> ParseCtx<'a> {
                             }
                         }
                         for mf in mk_files {
+                            let from_makefiles_env = env_mk_files.contains(&mf);
                             let m_texts: Vec<(String, bool)> = if mf == "-" || is_stdin_path(&mf) {
                                 if blind || stdin.is_empty() {
                                     self.fed_blind.push(seg.clone());
@@ -15122,6 +15703,12 @@ impl<'a> ParseCtx<'a> {
                             } else {
                                 self.file_texts_with_io(&mf, &local, &stdin, &fds)
                             };
+                            if from_makefiles_env && m_texts.is_empty() {
+                                return Err(
+                                    "MAKEFILES external makefile injection cannot be statically verified"
+                                        .to_string(),
+                                );
+                            }
                             for (mt, arm) in m_texts {
                                 for rcmd in extract_makefile_cmds(&mt) {
                                     feeds.push(StageFeed::new(FeedKind::posix_shell(), rcmd, arm));
@@ -15130,10 +15717,11 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                     // `TAR_OPTIONS` environment variable injects arbitrary GNU `tar` flags
-                    // (`--checkpoint-action=exec=...`, `--to-command=...`, `-I ...`).
-                    if matches!(phead, "tar" | "gtar") {
+                    // (`--checkpoint-action=exec=...`, `--to-command=...`, `-I ...`, `--file=...`).
+                    if matches!(phead, "tar" | "gtar" | "bsdtar") {
                         let mut tar_opt_vals: Vec<String> = Vec::new();
-                        for a in &seg_assigns {
+                        let tar_prefix_len = ws.len().saturating_sub(sh_ws.len());
+                        for a in seg_assigns.iter().chain(ws[..tar_prefix_len].iter()) {
                             if let Some(v) = a.strip_prefix("TAR_OPTIONS=") {
                                 tar_opt_vals.push(v.replace(QNL, "\n"));
                             }
@@ -15148,20 +15736,175 @@ impl<'a> ParseCtx<'a> {
                             }
                         }
                         for topts in tar_opt_vals {
-                            if let Ok(t_ws) = shlex_split(&topts) {
-                                for body in launcher_bodies("tar", &t_ws) {
-                                    feeds.push(StageFeed::new(
-                                        FeedKind::posix_shell(),
-                                        body,
-                                        false,
-                                    ));
+                            if topts.trim().is_empty() {
+                                continue;
+                            }
+                            let Ok(t_ws) = shlex_split(&topts) else {
+                                return Err("unparseable TAR_OPTIONS injection".to_string());
+                            };
+                            let tbodies = launcher_bodies("tar", &t_ws);
+                            if !tbodies.is_empty() {
+                                return Err(
+                                    "TAR_OPTIONS injects command execution into tar".to_string()
+                                );
+                            }
+                            let mut combined_tar: Vec<String> = t_ws.clone();
+                            combined_tar.extend(sh_ws[1..].iter().cloned());
+                            for tw in cli_extra_write_targets("tar", &combined_tar) {
+                                if !tw.is_empty() && tw != "-" && !is_ro_safe_sink(&tw) {
+                                    self.cwd_ro_writes = true;
+                                    let abs = if tw.starts_with('/') {
+                                        posix_normpath(&tw)
+                                    } else {
+                                        posix_normpath(&format!(
+                                            "{}/{tw}",
+                                            flow_cwd.to_string_lossy()
+                                        ))
+                                    };
+                                    if !self.cwd_writes.contains(&abs) {
+                                        self.cwd_writes.push(abs);
+                                    }
                                 }
                             }
                         }
                     }
+                    // `ed` / `red` / `ex` / `vi` / `vim` / `nvim` stdin or `-c`/`+` command
+                    // execution (`!cmd`) and file writes (`w /path`).
+                    if matches!(phead, "ed" | "red" | "ex" | "vi" | "vim" | "nvim") {
+                        let mut ed_texts: Vec<(String, bool)> =
+                            if matches!(phead, "ed" | "red" | "ex")
+                                || sh_ws
+                                    .iter()
+                                    .any(|w| matches!(w.as_str(), "-e" | "-es" | "-E" | "-Es"))
+                            {
+                                stdin.clone()
+                            } else {
+                                Vec::new()
+                            };
+                        let mut ei = 1usize;
+                        while ei < sh_ws.len() {
+                            if matches!(sh_ws[ei].as_str(), "-c" | "--cmd") && ei + 1 < sh_ws.len()
+                            {
+                                ed_texts.push((sh_ws[ei + 1].clone(), false));
+                                ei += 2;
+                                continue;
+                            }
+                            if let Some(plus_cmd) = sh_ws[ei].strip_prefix('+') {
+                                if !plus_cmd.is_empty() {
+                                    ed_texts.push((plus_cmd.to_string(), false));
+                                }
+                            }
+                            ei += 1;
+                        }
+                        if blind && matches!(phead, "ed" | "red" | "ex") {
+                            return Err(
+                                "ed/ex with opaque stdin cannot be statically verified".to_string()
+                            );
+                        }
+                        for (etxt, arm) in ed_texts {
+                            let (ecmds, ewrites) = parse_ed_stdin_cmds(&etxt);
+                            for ec in ecmds {
+                                feeds.push(StageFeed::new(FeedKind::posix_shell(), ec, arm));
+                            }
+                            for ew in ewrites {
+                                if !ew.is_empty() && !is_ro_safe_sink(&ew) {
+                                    self.cwd_ro_writes = true;
+                                    let abs = if ew.starts_with('/') {
+                                        posix_normpath(&ew)
+                                    } else {
+                                        posix_normpath(&format!(
+                                            "{}/{ew}",
+                                            flow_cwd.to_string_lossy()
+                                        ))
+                                    };
+                                    if !self.cwd_writes.contains(&abs) {
+                                        self.cwd_writes.push(abs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Refuse arbitrary code-injection env overrides (`LD_PRELOAD`, `LD_AUDIT`,
+                    // `PERL5OPT`, `RUBYOPT`, `PYTHONSTARTUP`, `RSYNC_RSH`, `NODE_OPTIONS` with
+                    // `--require`/`-r`/`--import`).
+                    {
+                        let env_prefix_len = ws.len().saturating_sub(sh_ws.len());
+                        let check_env = |k: &str, v: &str| -> Result<(), String> {
+                            if v.is_empty() {
+                                return Ok(());
+                            }
+                            if matches!(k, "LD_PRELOAD" | "LD_AUDIT") {
+                                return Err(format!("{k} dynamic loader injection is refused"));
+                            }
+                            if k == "RSYNC_RSH" && phead == "rsync" {
+                                return Err("RSYNC_RSH command override is refused".to_string());
+                            }
+                            if k == "PERL5OPT" && canon_interp(phead) == "perl" {
+                                return Err("PERL5OPT injection into perl is refused".to_string());
+                            }
+                            if k == "RUBYOPT" && canon_interp(phead) == "ruby" {
+                                return Err("RUBYOPT injection into ruby is refused".to_string());
+                            }
+                            if k == "PYTHONSTARTUP" && canon_interp(phead) == "python" {
+                                return Err(
+                                    "PYTHONSTARTUP injection into python is refused".to_string()
+                                );
+                            }
+                            if k == "NODE_OPTIONS"
+                                && matches!(phead, "node" | "nodejs")
+                                && (v.contains("--require")
+                                    || v.contains("--import")
+                                    || v.split_whitespace()
+                                        .any(|t| t == "-r" || t.starts_with("-r")))
+                            {
+                                return Err(
+                                    "NODE_OPTIONS module preload injection is refused".to_string()
+                                );
+                            }
+                            Ok(())
+                        };
+                        for a in seg_assigns.iter().chain(ws[..env_prefix_len].iter()) {
+                            if let Some((k, v)) = a.split_once('=') {
+                                check_env(k, v)?;
+                            }
+                        }
+                        for key in [
+                            "LD_PRELOAD",
+                            "LD_AUDIT",
+                            "RSYNC_RSH",
+                            "PERL5OPT",
+                            "RUBYOPT",
+                            "PYTHONSTARTUP",
+                            "NODE_OPTIONS",
+                        ] {
+                            for src_map in [&flow_assigned, &self.assigned] {
+                                if let Some(vals) = src_map.get(key) {
+                                    for v in vals {
+                                        check_env(key, v)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // `rg --pre=<cmd>` executes `<cmd> <file>` on every matched file (e.g.
+                    // `rg --pre=sh BYPASS f1` runs `sh f1`). Refuse shell/interpreter preprocessors.
+                    if matches!(phead, "rg" | "ripgrep") {
+                        for pre_cmd in launcher_bodies("rg", &sh_ws[1..]) {
+                            let pb = basename(pre_cmd.split_whitespace().next().unwrap_or(""));
+                            if SHELLS.contains(&pb)
+                                || inline_flag_letters(canon_interp(pb)).is_some()
+                                || is_proc_self_exe(&pre_cmd)
+                            {
+                                return Err(
+                                    "rg --pre invoking a shell or interpreter cannot be statically verified"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
                     // GNU `sed`: inspect `-f` / `--file` script files from stdin/FD/procsub/written
-                    // files (`sed -f <(echo '1e ...')`, `sed -f -`, `sed -f /dev/fd/3`) AND bare `e`
-                    // file operands (`sed 'e' <(echo ...)`).
+                    // files (`sed -f <(echo '1e ...')`, `sed -f <(echo 'w /tmp/out')`, `sed -f -`,
+                    // `sed -f /dev/fd/3`) AND bare `e` file operands (`sed 'e' <(echo ...)`).
                     let (bb_head, bb_rest) = peel_busybox(phead, &sh_ws[1..]);
                     if matches!(bb_head.as_str(), "sed" | "gsed") {
                         let mut has_bare_e = sed_has_bare_e(&bb_rest);
@@ -15193,6 +15936,22 @@ impl<'a> ParseCtx<'a> {
                                 for se in sed_s_execs(&norm) {
                                     has_bare_e = true;
                                     feeds.push(StageFeed::new(FeedKind::posix_shell(), se, arm));
+                                }
+                                for sw in sed_w_targets(&norm) {
+                                    if !sw.is_empty() && !is_ro_safe_sink(&sw) {
+                                        self.cwd_ro_writes = true;
+                                        let abs = if sw.starts_with('/') {
+                                            posix_normpath(&sw)
+                                        } else {
+                                            posix_normpath(&format!(
+                                                "{}/{sw}",
+                                                flow_cwd.to_string_lossy()
+                                            ))
+                                        };
+                                        if !self.cwd_writes.contains(&abs) {
+                                            self.cwd_writes.push(abs);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -15319,7 +16078,85 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
-                for line in xargs_lines(args, &ws, &stdin) {
+                // `mapfile` / `readarray -C <callback>` executes `<callback> <idx> <line>` per quantum.
+                if let Some(cb) = extract_mapfile_callback(&ws) {
+                    feeds.push(StageFeed::new(FeedKind::shell(), cb.clone(), false));
+                    if cb.contains("eval")
+                        || cb.contains("$2")
+                        || cb.contains("${2")
+                        || cb.contains("$@")
+                        || cb.contains("$*")
+                        || blind
+                    {
+                        return Err("mapfile/readarray -C callback executes dynamic stdin lines"
+                            .to_string());
+                    }
+                    for (txt, _) in &stdin {
+                        for ln in txt.lines().take(16) {
+                            feeds.push(StageFeed::new(
+                                FeedKind::shell(),
+                                format!("{cb} 0 {}", shlex_join(&[ln.to_string()])),
+                                false,
+                            ));
+                        }
+                    }
+                }
+                // Feed stdout redirected into a tracked `coproc` shell/interpreter (`>&${COPROC[1]}`).
+                if !flow_coproc_shells.is_empty() {
+                    let mut matched_coproc: Option<FeedKind> = None;
+                    for (_, op, tgt) in seg_redirs {
+                        if matches!(op.as_str(), ">&" | ">" | ">>" | ">|" | "&>" | "&>>") {
+                            for (cname, ckind) in &flow_coproc_shells {
+                                let pat_arr = format!("${{{cname}[1]}}");
+                                if tgt == &pat_arr
+                                    || tgt.contains(&pat_arr)
+                                    || tgt == &format!("/dev/fd/{pat_arr}")
+                                {
+                                    matched_coproc = Some(*ckind);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ckind) = matched_coproc {
+                        if out_blind || out.is_empty() {
+                            return Err(
+                                "dynamic write to coproc shell/interpreter cannot be statically verified"
+                                    .to_string(),
+                            );
+                        }
+                        for (txt, arm) in &out {
+                            feeds.push(StageFeed::new(ckind, txt.clone(), *arm));
+                        }
+                    }
+                }
+                // Resolve `xargs -a <file>` / `--arg-file=<file>` (including `<(...)` and `/dev/fd/N`).
+                let xargs_eff_stdin: Vec<(String, bool)> = if let Some(af) =
+                    xargs_arg_file(args, &ws)
+                {
+                    let resolved = if af == "-" || is_stdin_path(&af) {
+                        stdin.clone()
+                    } else if let Some(fd_key) = fd_path_redir(&af) {
+                        fds.get(&fd_key).cloned().unwrap_or_default()
+                    } else {
+                        self.file_texts_with_io(&af, &local, &stdin, &fds)
+                    };
+                    if resolved.is_empty() && !af.is_empty() {
+                        let t_head = ws.first().map(|w| basename(w)).unwrap_or("");
+                        if SHELLS.contains(&t_head)
+                            || matches!(t_head, "env" | "git" | "rm" | "tee" | "xargs")
+                        {
+                            return Err(
+                                    "xargs -a with external unreadable arg-file cannot be statically verified"
+                                        .to_string(),
+                                );
+                        }
+                    }
+                    resolved
+                } else {
+                    stdin.clone()
+                };
+                for line in xargs_lines(args, &ws, &xargs_eff_stdin) {
                     feeds.push(StageFeed::new(FeedKind::shell(), line, false));
                 }
 
@@ -16719,23 +17556,59 @@ impl<'a> ParseCtx<'a> {
                         flow_assigned.remove("_");
                     }
                 }
-                // Track `cd` / `pushd` / `popd` working directory changes and resolve relative
-                // write targets (plus `~+` / `~-` tilde paths and `env -C` writes) against the
-                // active directory so worktree-boundary escapes via `cd /tmp && echo x > out` or
-                // `env -C /tmp sh -c 'echo x > out'` are recorded as absolute `w_records`.
+                // Track `cd` / `pushd` / `popd` working directory changes, `OLDPWD` / `CDPATH` /
+                // `ln -s` symlinks, and `history -w` (`HISTFILE`), resolving relative write targets
+                // (plus `~+` / `~-` tilde paths and `env -C` writes) against every reachable active
+                // directory so worktree-boundary escapes are recorded as absolute `w_records`.
                 {
+                    if let Some(op_vals) = seg_assigns
+                        .iter()
+                        .find_map(|a| a.strip_prefix("OLDPWD=").map(|v| vec![v.to_string()]))
+                        .or_else(|| {
+                            flow_assigned
+                                .get("OLDPWD")
+                                .map(|s| s.iter().cloned().collect::<Vec<_>>())
+                        })
+                    {
+                        if let Some(op_s) = op_vals.last() {
+                            if !op_s.is_empty() && !op_s.contains(UNRESOLVED) {
+                                flow_oldpwd = Some(PathBuf::from(posix_normpath(op_s)));
+                            }
+                        }
+                    }
+                    let active_cdpath: Option<String> = seg_assigns
+                        .iter()
+                        .find_map(|a| a.strip_prefix("CDPATH=").map(str::to_string))
+                        .or_else(|| {
+                            flow_assigned
+                                .get("CDPATH")
+                                .and_then(|s| s.iter().next().cloned())
+                        })
+                        .or_else(|| {
+                            self.assigned
+                                .get("CDPATH")
+                                .and_then(|s| s.iter().next().cloned())
+                        });
                     let seg_chdir = extract_env_chdir(args).and_then(|d| {
                         resolve_dir_change(&d, &flow_cwd, flow_oldpwd.as_deref(), &self.cfg.home)
                     });
                     let eff_cwd = seg_chdir.as_ref().unwrap_or(&flow_cwd);
                     let mut eff_cwds: Vec<PathBuf> = vec![eff_cwd.clone()];
+                    if let Some(sym_cwd) =
+                        resolve_through_symlinks(&eff_cwd.to_string_lossy(), &flow_symlinks)
+                    {
+                        let p = PathBuf::from(sym_cwd);
+                        if !eff_cwds.contains(&p) {
+                            eff_cwds.push(p);
+                        }
+                    }
                     if let Ok(canon) = std::fs::canonicalize(eff_cwd) {
                         if !eff_cwds.contains(&canon) {
                             eff_cwds.push(canon);
                         }
                     }
                     if seg_chdir.is_none() {
-                        if let Some(ref fb) = flow_cwd_fallback {
+                        for fb in &flow_cwd_fallbacks {
                             if !eff_cwds.contains(fb) {
                                 eff_cwds.push(fb.clone());
                             }
@@ -16747,6 +17620,62 @@ impl<'a> ParseCtx<'a> {
                         .as_deref()
                         .map(Path::new)
                         .unwrap_or(&self.cfg.cwd);
+                    // Record `ln -s <target> <link>` symlinks created earlier in the command so
+                    // later writes or `cd` through `<link>` resolve to `<target>`.
+                    if let Some((link_abs, tgt_abs)) =
+                        extract_ln_symlink(&ws, eff_cwd, &self.cfg.home)
+                    {
+                        flow_symlinks.insert(link_abs, tgt_abs);
+                    }
+                    // Track `history -w` / `history -a` with implicit `$HISTFILE`.
+                    let hist_peeled = peel_kw_and_builtin(&ws);
+                    if hist_peeled.first().map(|w| basename(w)) == Some("history") {
+                        let writes_hist = hist_peeled.get(1..).unwrap_or(&[]).iter().any(|w| {
+                            w.starts_with('-')
+                                && !w.starts_with("--")
+                                && (w[1..].contains('w') || w[1..].contains('a'))
+                        });
+                        if writes_hist {
+                            self.cwd_ro_writes = true;
+                            let has_explicit_file = hist_peeled
+                                .get(1..)
+                                .unwrap_or(&[])
+                                .iter()
+                                .any(|w| !w.starts_with('-'));
+                            if !has_explicit_file {
+                                for hf in seg_assigns
+                                    .iter()
+                                    .filter_map(|a| a.strip_prefix("HISTFILE=").map(str::to_string))
+                                    .chain(
+                                        flow_assigned
+                                            .get("HISTFILE")
+                                            .into_iter()
+                                            .flat_map(|s| s.iter().cloned()),
+                                    )
+                                    .chain(
+                                        self.assigned
+                                            .get("HISTFILE")
+                                            .into_iter()
+                                            .flat_map(|s| s.iter().cloned()),
+                                    )
+                                {
+                                    if !hf.is_empty() && !hf.contains(UNRESOLVED) {
+                                        let abs = if hf.starts_with('/') {
+                                            posix_normpath(&hf)
+                                        } else {
+                                            posix_normpath(&format!(
+                                                "{}/{hf}",
+                                                eff_cwd.to_string_lossy()
+                                            ))
+                                        };
+                                        if !self.cwd_writes.contains(&abs) {
+                                            self.cwd_writes.push(abs);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Ok(seg_wtargets) = write_targets(seg) {
                         for (wu, wraw) in seg_wtargets {
                             if wu.is_empty()
@@ -16776,15 +17705,19 @@ impl<'a> ParseCtx<'a> {
                                     })
                                 } else if !wu.starts_with('/')
                                     && !wu.starts_with('~')
-                                    && (ec != wt_root || has_dotdot)
+                                    && (ec != wt_root || has_dotdot || !flow_symlinks.is_empty())
                                 {
                                     Some(posix_normpath(&format!("{}/{wu}", ec.to_string_lossy())))
+                                } else if wu.starts_with('/') && !flow_symlinks.is_empty() {
+                                    resolve_through_symlinks(&wu, &flow_symlinks)
                                 } else {
                                     None
                                 };
                                 if let Some(abs_path) = resolved_opt {
-                                    if !self.cwd_writes.contains(&abs_path) {
-                                        self.cwd_writes.push(abs_path);
+                                    let deref = resolve_through_symlinks(&abs_path, &flow_symlinks)
+                                        .unwrap_or(abs_path);
+                                    if !self.cwd_writes.contains(&deref) {
+                                        self.cwd_writes.push(deref);
                                     }
                                 }
                             }
@@ -16801,6 +17734,8 @@ impl<'a> ParseCtx<'a> {
                         &mut flow_oldpwd,
                         &mut flow_dir_stack,
                         &self.cfg.home,
+                        active_cdpath.as_deref(),
+                        &flow_symlinks,
                     );
                     if !dir_changed_here {
                         for sv in &pos_state_variants {
@@ -16812,6 +17747,8 @@ impl<'a> ParseCtx<'a> {
                                         &mut flow_oldpwd,
                                         &mut flow_dir_stack,
                                         &self.cfg.home,
+                                        active_cdpath.as_deref(),
+                                        &flow_symlinks,
                                     ) {
                                         dir_changed_here = true;
                                         break;
@@ -16822,14 +17759,22 @@ impl<'a> ParseCtx<'a> {
                     }
                     if dir_changed_here {
                         if next_join == Some("&&") {
-                            flow_cwd_fallback = None;
-                            flow_cwd_pending_fallback = Some(prev_cwd_for_cd);
-                        } else if next_join == Some("||") || !flow_cwd.is_dir() {
-                            flow_cwd_fallback = Some(prev_cwd_for_cd);
-                            flow_cwd_pending_fallback = None;
-                        } else {
-                            flow_cwd_fallback = None;
-                            flow_cwd_pending_fallback = None;
+                            if flow_cwd_pending_fallbacks.len() < 8
+                                && !flow_cwd_pending_fallbacks.contains(&prev_cwd_for_cd)
+                            {
+                                flow_cwd_pending_fallbacks.push(prev_cwd_for_cd);
+                            }
+                            for old_fb in flow_cwd_fallbacks.drain(..) {
+                                if flow_cwd_pending_fallbacks.len() < 8
+                                    && !flow_cwd_pending_fallbacks.contains(&old_fb)
+                                {
+                                    flow_cwd_pending_fallbacks.push(old_fb);
+                                }
+                            }
+                        } else if flow_cwd_fallbacks.len() < 8
+                            && !flow_cwd_fallbacks.contains(&prev_cwd_for_cd)
+                        {
+                            flow_cwd_fallbacks.push(prev_cwd_for_cd);
                         }
                         let pwd_str = flow_cwd.to_string_lossy().into_owned();
                         let mut pwd_set = BTreeSet::new();
@@ -16849,6 +17794,9 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
+                if !is_bare_closer && !seg.trim().is_empty() {
+                    flow_last_bash_command = Some(seg.clone());
+                }
                 flow_cond_depth = flow_cond_depth.saturating_sub(flow_shape.cond_closes);
                 flow_loop_depth = flow_loop_depth.saturating_sub(flow_shape.loop_closes);
                 flow_case_depth = flow_case_depth.saturating_sub(flow_shape.case_closes);
@@ -16856,8 +17804,21 @@ impl<'a> ParseCtx<'a> {
                 for _ in 0..flow_shape.close_braces {
                     flow_cond_braces.pop();
                 }
-                for _ in 0..(flow_shape.close_subshells + flow_brace_sub_closes[idx]) {
+                for close_k in 0..(flow_shape.close_subshells + flow_brace_sub_closes[idx]) {
+                    let is_brace_sub_close = close_k >= flow_shape.close_subshells;
                     if let Some(snap) = flow_subshells.pop() {
+                        if flow_lastpipe
+                            && is_brace_sub_close
+                            && !matches!(next_join, Some("|" | "|&"))
+                        {
+                            if flow_cwd != snap.cwd
+                                && flow_cwd_fallbacks.len() < 8
+                                && !flow_cwd_fallbacks.contains(&snap.cwd)
+                            {
+                                flow_cwd_fallbacks.push(snap.cwd);
+                            }
+                            continue;
+                        }
                         self.pos_states = snap.pos_states;
                         flow_assigned = snap.assigned;
                         flow_maybe_unset = snap.maybe_unset;
@@ -16888,11 +17849,13 @@ impl<'a> ParseCtx<'a> {
                         flow_c_for_depth = snap.c_for_depth;
                         flow_cond_braces = snap.cond_braces;
                         flow_cwd = snap.cwd;
-                        flow_cwd_fallback = snap.cwd_fallback;
-                        flow_cwd_pending_fallback = snap.cwd_pending_fallback;
+                        flow_cwd_fallbacks = snap.cwd_fallbacks;
+                        flow_cwd_pending_fallbacks = snap.cwd_pending_fallbacks;
                         flow_oldpwd = snap.oldpwd;
                         flow_dir_stack = snap.dir_stack;
                         flow_traps = snap.traps;
+                        flow_lastpipe = snap.lastpipe;
+                        flow_symlinks = snap.symlinks;
                     }
                 }
                 for (fn_name, fn_out) in defined_func_outs {
@@ -17143,8 +18106,13 @@ impl<'a> ParseCtx<'a> {
                 }
             }
             if !flow_traps.is_empty() && self.scan_depth < 8 {
-                let saved_et_assigned =
-                    std::mem::replace(&mut self.assigned, flow_assigned.clone());
+                let mut trap_assigned = flow_assigned.clone();
+                if let Some(ref last_cmd) = flow_last_bash_command {
+                    let mut bc_set = BTreeSet::new();
+                    bc_set.insert(last_cmd.clone());
+                    trap_assigned.insert("BASH_COMMAND".to_string(), bc_set);
+                }
+                let saved_et_assigned = std::mem::replace(&mut self.assigned, trap_assigned);
                 let saved_et_mu =
                     std::mem::replace(&mut self.maybe_unset, flow_maybe_unset.clone());
                 let saved_et_arr =
@@ -18719,6 +19687,17 @@ impl<'a> ParseCtx<'a> {
                 continue;
             }
             let (head, rest) = peel_busybox(basename(&ws[0]), &ws[1..]);
+            let pre_len = words.len().saturating_sub(ws.len());
+            for pi in 0..pre_len {
+                let wh = basename(&words[pi]);
+                if matches!(wh, "strace" | "ltrace" | "time")
+                    && cli_extra_write_targets(wh, &words[pi + 1..])
+                        .iter()
+                        .any(|t| !t.is_empty() && !is_ro_safe_sink(t))
+                {
+                    return true;
+                }
+            }
             if head == "tee" && !operands(&rest, &[]).is_empty() {
                 return true;
             }
@@ -18730,11 +19709,45 @@ impl<'a> ParseCtx<'a> {
             if is_awk(&head) && !awk_write_targets(&rest).is_empty() {
                 return true;
             }
+            if matches!(head.as_str(), "ed" | "red" | "ex")
+                && !rest
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "-h" | "--help" | "-V" | "--version"))
+            {
+                return true;
+            }
+            if head == "history"
+                && rest.iter().any(|w| {
+                    w.starts_with('-')
+                        && !w.starts_with("--")
+                        && (w[1..].contains('w') || w[1..].contains('a'))
+                })
+            {
+                return true;
+            }
             if cli_extra_write_targets(&head, &rest)
                 .iter()
                 .any(|t| !t.is_empty() && !is_ro_safe_sink(t))
             {
                 return true;
+            }
+            if let Ok(pws) = plain_words(&ws, true, PeelMode::Extended, None) {
+                if let Some(pf) = pws.first() {
+                    let (ph, pr) = peel_busybox(basename(pf), &pws[1..]);
+                    if matches!(ph.as_str(), "ed" | "red" | "ex")
+                        && !pr
+                            .iter()
+                            .any(|w| matches!(w.as_str(), "-h" | "--help" | "-V" | "--version"))
+                    {
+                        return true;
+                    }
+                    if cli_extra_write_targets(&ph, &pr)
+                        .iter()
+                        .any(|t| !t.is_empty() && !is_ro_safe_sink(t))
+                    {
+                        return true;
+                    }
+                }
             }
             if let Some(body) = self.inner_body_with_assigns(&words, &seg_assigns, &ws) {
                 if depth >= 8 || body.contains(UNRESOLVED) {
@@ -20576,7 +21589,7 @@ fn awk_code_write_targets(code: &str, seed_vars: &BTreeMap<String, Vec<String>>)
 /// Extract file-write destinations from common shell-adjacent CLI utilities (`find -fprintf`/`-fls`,
 /// `sort -o`, `iconv -o`, `perl`/`ruby -i`, `split`, `csplit`, `tar -cf`, `ed`/`ex`) so both the
 /// RW worktree boundary and the RO write floor enforce them consistently.
-fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String> {
+pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     match head {
         "find" => {
@@ -20824,9 +21837,340 @@ fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String> {
             }
         }
         "ed" | "red" | "ex" => {
-            for op in operands(rest, &["-p"]) {
+            for op in operands(rest, &["-p", "-c"]) {
                 if !op.is_empty() && op != "-" {
                     out.push(op);
+                }
+            }
+        }
+        "history" => {
+            let mut writes = false;
+            let mut ops = Vec::new();
+            let mut after_dd = false;
+            for w in rest {
+                if !after_dd && w == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && w.starts_with('-') && w.len() > 1 {
+                    if !w.starts_with("--") && (w[1..].contains('w') || w[1..].contains('a')) {
+                        writes = true;
+                    }
+                    continue;
+                }
+                ops.push(w.clone());
+            }
+            if writes {
+                for op in ops {
+                    if !op.is_empty() && op != "-" {
+                        out.push(op);
+                    }
+                }
+            }
+        }
+        "uniq" => {
+            let mut pos = Vec::new();
+            let mut after_dd = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if !after_dd && w == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && w.starts_with("--") {
+                    if !w.contains('=')
+                        && (long_opt_prefix(w, "skip-fields", 6).0
+                            || long_opt_prefix(w, "skip-chars", 6).0
+                            || long_opt_prefix(w, "check-chars", 2).0)
+                        && i + 1 < rest.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && w.starts_with('-') && w != "-" {
+                    let cl = &w[1..];
+                    let takes = cl
+                        .chars()
+                        .last()
+                        .is_some_and(|c| matches!(c, 'f' | 's' | 'w'));
+                    i += if takes && i + 1 < rest.len() { 2 } else { 1 };
+                    continue;
+                }
+                pos.push(w.to_string());
+                i += 1;
+            }
+            if let Some(dst) = pos.get(1) {
+                if !dst.is_empty() && dst != "-" {
+                    out.push(dst.clone());
+                }
+            }
+        }
+        "openssl" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if matches!(w, "-out" | "-keyout" | "-writerand") && i + 1 < rest.len() {
+                    let dst = &rest[i + 1];
+                    if !dst.is_empty() && dst != "-" {
+                        out.push(dst.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if w == "-passout" && i + 1 < rest.len() {
+                    if let Some(fp) = rest[i + 1].strip_prefix("file:") {
+                        if !fp.is_empty() {
+                            out.push(fp.to_string());
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        "git" => {
+            let mut sub_idx = 0usize;
+            while sub_idx < rest.len() {
+                let w = rest[sub_idx].as_str();
+                if matches!(
+                    w,
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                ) && sub_idx + 1 < rest.len()
+                {
+                    sub_idx += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    sub_idx += 1;
+                    continue;
+                }
+                break;
+            }
+            let sub = rest.get(sub_idx).map(String::as_str).unwrap_or("");
+            let sub_rest = rest.get(sub_idx + 1..).unwrap_or(&[]);
+            if sub == "config" {
+                let mut cfg_file: Option<String> = None;
+                let mut is_read = false;
+                let mut i = 0usize;
+                while i < sub_rest.len() {
+                    let w = sub_rest[i].as_str();
+                    if w == "--" {
+                        break;
+                    }
+                    if matches!(w, "-f" | "--file") && i + 1 < sub_rest.len() {
+                        cfg_file = Some(sub_rest[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(v) = w.strip_prefix("--file=") {
+                        cfg_file = Some(v.to_string());
+                    } else if matches!(w, "-l" | "--list")
+                        || w.starts_with("--get")
+                        || w.starts_with("--show")
+                    {
+                        is_read = true;
+                    }
+                    i += 1;
+                }
+                if !is_read {
+                    if let Some(f) = cfg_file {
+                        if !f.is_empty() && f != "-" {
+                            out.push(f);
+                        }
+                    }
+                }
+            } else if matches!(sub, "diff" | "log" | "show" | "archive" | "format-patch") {
+                let mut i = 0usize;
+                while i < sub_rest.len() {
+                    let w = sub_rest[i].as_str();
+                    if w == "--" {
+                        break;
+                    }
+                    if let Some(v) = w
+                        .strip_prefix("--output=")
+                        .or_else(|| w.strip_prefix("--output-directory="))
+                    {
+                        if !v.is_empty() && v != "-" {
+                            out.push(v.to_string());
+                        }
+                    } else if (matches!(w, "--output" | "--output-directory")
+                        || (matches!(sub, "archive" | "format-patch") && w == "-o"))
+                        && i + 1 < sub_rest.len()
+                    {
+                        let v = &sub_rest[i + 1];
+                        if !v.is_empty() && v != "-" {
+                            out.push(v.clone());
+                        }
+                        i += 2;
+                        continue;
+                    } else if matches!(sub, "archive" | "format-patch") {
+                        if let Some(v) = w.strip_prefix("-o") {
+                            if !v.is_empty() && !w.starts_with("--") && v != "-" {
+                                out.push(v.to_string());
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        "sqlite3" => {
+            for w in rest {
+                for raw_ln in w.replace(QNL, "\n").lines() {
+                    let ln = raw_ln.trim();
+                    for kw in [".output ", ".once ", ".save ", ".log "] {
+                        if let Some(arg) = ln.strip_prefix(kw) {
+                            let target = arg.trim().trim_matches(['\'', '"']);
+                            if !target.is_empty() && target != "stdout" && !target.starts_with('|')
+                            {
+                                out.push(target.to_string());
+                            }
+                        }
+                    }
+                    if let Some(arg) = ln.strip_prefix(".backup ") {
+                        if let Some(target) = arg.split_whitespace().last() {
+                            let clean = target.trim_matches(['\'', '"']);
+                            if !clean.is_empty() {
+                                out.push(clean.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "script" => {
+            let mut pos = Vec::new();
+            let mut after_dd = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if !after_dd && w == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && w.starts_with("--") {
+                    if let Some(v) = w
+                        .strip_prefix("--log-out=")
+                        .or_else(|| w.strip_prefix("--log-io="))
+                        .or_else(|| w.strip_prefix("--log-timing="))
+                    {
+                        if !v.is_empty() {
+                            out.push(v.to_string());
+                        }
+                    } else if matches!(w, "--log-out" | "--log-io" | "--log-timing")
+                        && i + 1 < rest.len()
+                    {
+                        out.push(rest[i + 1].clone());
+                        i += 2;
+                        continue;
+                    } else if matches!(w, "--command" | "--echo" | "--output-limit")
+                        && i + 1 < rest.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && w.starts_with('-') && w != "-" {
+                    let cl = &w[1..];
+                    if matches!(cl, "O" | "B" | "T" | "t") && i + 1 < rest.len() {
+                        out.push(rest[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                    if cl.ends_with(['c', 'I', 'E', 'm', 'o']) && i + 1 < rest.len() {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                pos.push(w.to_string());
+                i += 1;
+            }
+            if let Some(ts_file) = pos.first() {
+                if !ts_file.is_empty() && ts_file != "-" && !is_ro_safe_sink(ts_file) {
+                    out.push(ts_file.clone());
+                }
+            } else if out.is_empty() {
+                out.push("typescript".to_string());
+            }
+        }
+        "strace" | "ltrace" | "time" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if w == "--" {
+                    break;
+                }
+                if w == "-o" && i + 1 < rest.len() {
+                    let dst = &rest[i + 1];
+                    if !dst.is_empty() && dst != "-" {
+                        out.push(dst.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(v) = w.strip_prefix("-o") {
+                    if !v.is_empty() && !w.starts_with("--") && v != "-" {
+                        out.push(v.to_string());
+                        i += 1;
+                        continue;
+                    }
+                }
+                if let Some(v) = w.strip_prefix("--output=") {
+                    if !v.is_empty() && v != "-" {
+                        out.push(v.to_string());
+                    }
+                } else if w == "--output" && i + 1 < rest.len() {
+                    let dst = &rest[i + 1];
+                    if !dst.is_empty() && dst != "-" {
+                        out.push(dst.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if !w.starts_with('-') {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        "zip" => {
+            let mut ops = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if w == "--" {
+                    ops.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
+                if matches!(
+                    w,
+                    "-TT" | "--unzip-command" | "-b" | "-n" | "-t" | "-x" | "-i"
+                ) && i + 1 < rest.len()
+                {
+                    i += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                ops.push(w.to_string());
+                i += 1;
+            }
+            if let Some(zf) = ops.first() {
+                if !zf.is_empty() && zf != "-" {
+                    out.push(zf.clone());
                 }
             }
         }
@@ -21217,7 +22561,93 @@ pub(crate) fn extract_delimited_literals(code: &str, only_exec: bool) -> Vec<Str
     out
 }
 
+/// Collapse adjacent single- or double-quoted string literals joined by `+`, `.`, or whitespace
+/// (e.g. `"g"+"it push --force"` in Python/JS/Ruby, `"g"."it push --force"` in Perl/PHP,
+/// `".claude/" + "settings.json"`) into a single literal so obfuscated inline code is inspected.
+pub(crate) fn fold_code_string_concats(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let mut acc = String::new();
+            let mut cur = i;
+            let mut count = 0usize;
+            while cur < n && (chars[cur] == '"' || chars[cur] == '\'') {
+                let q = chars[cur];
+                let mut j = cur + 1;
+                let mut piece = String::new();
+                while j < n && chars[j] != q {
+                    if chars[j] == '\\' && j + 1 < n {
+                        piece.push(chars[j]);
+                        piece.push(chars[j + 1]);
+                        j += 2;
+                        continue;
+                    }
+                    piece.push(chars[j]);
+                    j += 1;
+                }
+                if j >= n {
+                    break;
+                }
+                acc.push_str(&piece);
+                count += 1;
+                j += 1;
+                let mut k = j;
+                while k < n && chars[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let mut saw_op = false;
+                if k < n && matches!(chars[k], '+' | '.') {
+                    saw_op = true;
+                    k += 1;
+                    while k < n && chars[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                }
+                if k < n && (chars[k] == '"' || chars[k] == '\'') && (saw_op || k > j) {
+                    cur = k;
+                } else {
+                    cur = j;
+                    break;
+                }
+            }
+            if count > 1 {
+                out.push('"');
+                for c in acc.chars() {
+                    if c == '"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out.push('"');
+                i = cur;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 fn code_commands(code: &str) -> Vec<String> {
+    let mut out = code_commands_single(code);
+    let folded = fold_code_string_concats(code);
+    if folded != code {
+        for c in code_commands_single(&folded) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn code_commands_single(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let code_bytes = code.as_bytes();
     for m in exec_call_re().find_iter(code) {
@@ -22418,6 +23848,56 @@ fn launcher_bodies(head: &str, rest: &[String]) -> Vec<String> {
         }
         return out;
     }
+    if head == "zip" {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            let w = rest[i].as_str();
+            if w == "--" {
+                break;
+            }
+            if matches!(w, "-TT" | "--unzip-command") && i + 1 < rest.len() {
+                let cmd = rest[i + 1].replace(QNL, "\n");
+                if !cmd.is_empty() {
+                    out.push(cmd);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(cmd) = w.strip_prefix("--unzip-command=") {
+                if !cmd.is_empty() {
+                    out.push(cmd.replace(QNL, "\n"));
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+    if matches!(head, "rg" | "ripgrep") {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            let w = rest[i].as_str();
+            if w == "--" {
+                break;
+            }
+            if w == "--pre" && i + 1 < rest.len() {
+                let cmd = rest[i + 1].replace(QNL, "\n");
+                if !cmd.is_empty() {
+                    out.push(cmd);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(cmd) = w.strip_prefix("--pre=") {
+                if !cmd.is_empty() {
+                    out.push(cmd.replace(QNL, "\n"));
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
     Vec::new()
 }
 
@@ -23319,7 +24799,7 @@ fn stdin_kind(ws: &[String]) -> Option<&'static str> {
     }
     let ws = peel_shell(ws);
     let head = basename(&ws[0]);
-    if SHELLS.contains(&head) {
+    if SHELLS.contains(&head) || is_proc_self_exe(&ws[0]) {
         let inv = parse_shell_invocation(&ws);
         if inv.from_stdin || (!inv.has_c && inv.operand_idx >= ws.len()) {
             return Some(if is_posix_shell_head(head) {
@@ -24653,11 +26133,13 @@ struct SubshellSnapshot {
     c_for_depth: usize,
     cond_braces: Vec<bool>,
     cwd: PathBuf,
-    cwd_fallback: Option<PathBuf>,
-    cwd_pending_fallback: Option<PathBuf>,
+    cwd_fallbacks: Vec<PathBuf>,
+    cwd_pending_fallbacks: Vec<PathBuf>,
     oldpwd: Option<PathBuf>,
     dir_stack: Vec<PathBuf>,
     traps: Vec<(String, bool)>,
+    lastpipe: bool,
+    symlinks: BTreeMap<String, PathBuf>,
 }
 
 struct GroupChunk {
@@ -32726,6 +34208,56 @@ fn write_file(
     chunks.extend(texts.iter().cloned());
 }
 
+/// Extract the `-a` / `--arg-file` path from an `xargs` invocation, if present.
+fn xargs_arg_file(args: &[String], ws: &[String]) -> Option<String> {
+    let pre_len = args.len().saturating_sub(ws.len());
+    let pre = &args[..pre_len];
+    let last_xargs = pre.iter().rposition(|w| basename(w) == "xargs")?;
+    let after_xargs = &args[last_xargs + 1..];
+    let (peeled_after_xargs, stopped) = peel_launcher(
+        &{
+            let mut tmp = Vec::with_capacity(1 + after_xargs.len());
+            tmp.push("xargs".to_string());
+            tmp.extend(after_xargs.iter().cloned());
+            tmp
+        },
+        "adEILnPsJRS",
+        &[
+            "--arg-file",
+            "--delimiter",
+            "--eof",
+            "--max-args",
+            "--max-lines",
+            "--max-procs",
+            "--max-chars",
+            "--process-slot-var",
+        ],
+        0,
+    );
+    if stopped {
+        return None;
+    }
+    let eff_len = if !ws.is_empty() {
+        ws.len()
+    } else {
+        peeled_after_xargs.len()
+    };
+    let opts_len = after_xargs.len().saturating_sub(eff_len);
+    let opts = &after_xargs[..opts_len.min(after_xargs.len())];
+    for (i, w) in opts.iter().enumerate() {
+        if w == "-a" || w == "--arg-file" {
+            if let Some(p) = opts.get(i + 1) {
+                return Some(p.clone());
+            }
+        } else if let Some(p) = w.strip_prefix("--arg-file=") {
+            return Some(p.to_string());
+        } else if w.len() > 2 && !w.starts_with("--") && w.starts_with("-a") {
+            return Some(w[2..].to_string());
+        }
+    }
+    None
+}
+
 fn xargs_lines(args: &[String], ws: &[String], stdin: &[(String, bool)]) -> Vec<String> {
     let pre_len = args.len().saturating_sub(ws.len());
     let pre = &args[..pre_len];
@@ -32747,7 +34279,9 @@ fn xargs_lines(args: &[String], ws: &[String], stdin: &[(String, bool)]) -> Vec<
         &[
             "--arg-file",
             "--delimiter",
+            "--eof",
             "--max-args",
+            "--max-lines",
             "--max-procs",
             "--max-chars",
             "--process-slot-var",
@@ -32771,10 +34305,21 @@ fn xargs_lines(args: &[String], ws: &[String], stdin: &[(String, bool)]) -> Vec<
     let opts = &after_xargs[..opts_len.min(after_xargs.len())];
     let mut repl: Option<String> = None;
     let mut nul_sep = false;
-    for (i, w) in opts.iter().enumerate() {
-        if matches!(w.as_str(), "-I" | "-J") && i + 1 < opts.len() {
+    let mut delim_ch: Option<char> = None;
+    let mut max_lines_mode = false;
+    let parse_delim = |raw: &str| -> Option<char> {
+        let norm = raw.replace(QNL, "\n").replace(QCR, "\r");
+        let info = decode_escapes_info(&norm, EscapeMode::PrintfFmt, true, true);
+        info.text.chars().next()
+    };
+    let mut i = 0usize;
+    while i < opts.len() {
+        let w = opts[i].as_str();
+        if matches!(w, "-I" | "-J") && i + 1 < opts.len() {
             repl = Some(opts[i + 1].clone());
-        } else if matches!(w.as_str(), "-i" | "--replace") {
+            i += 2;
+            continue;
+        } else if matches!(w, "-i" | "--replace") {
             repl = Some("{}".to_string());
         } else if let Some(val) = w.strip_prefix("--replace=") {
             repl = Some(val.to_string());
@@ -32785,15 +34330,57 @@ fn xargs_lines(args: &[String], ws: &[String], stdin: &[(String, bool)]) -> Vec<
             repl = Some(w[2..].to_string());
         } else if w == "-0" || w == "--null" || is_short_cluster_with(w, '0') {
             nul_sep = true;
+        } else if matches!(w, "-d" | "--delimiter") && i + 1 < opts.len() {
+            delim_ch = parse_delim(&opts[i + 1]);
+            i += 2;
+            continue;
+        } else if let Some(val) = w.strip_prefix("--delimiter=") {
+            delim_ch = parse_delim(val);
+        } else if w.len() > 2 && !w.starts_with("--") && w.starts_with("-d") {
+            delim_ch = parse_delim(&w[2..]);
+        } else if matches!(w, "-L" | "--max-lines") {
+            max_lines_mode = true;
+            if i + 1 < opts.len() {
+                i += 2;
+                continue;
+            }
+        } else if w.starts_with("--max-lines=")
+            || (w.starts_with("-L") && !w.starts_with("--") && w.len() > 2)
+            || (w.starts_with("-l") && !w.starts_with("--"))
+        {
+            max_lines_mode = true;
+        } else if matches!(
+            w,
+            "-a" | "--arg-file"
+                | "-E"
+                | "--eof"
+                | "-n"
+                | "--max-args"
+                | "-P"
+                | "--max-procs"
+                | "-s"
+                | "--max-chars"
+                | "--process-slot-var"
+        ) && i + 1 < opts.len()
+        {
+            i += 2;
+            continue;
         }
+        i += 1;
     }
     let mut out = Vec::new();
+    let mut push_line = |line: String| {
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    };
+    let tpl_is_dash_c = eff_tpl.last().map(String::as_str) == Some("-c");
     for (text, _) in stdin {
+        let sep_char = if nul_sep { Some('\0') } else { delim_ch };
         if let Some(ref placeholder) = repl {
-            let items: Vec<&str> = if nul_sep {
-                text.split('\0').collect()
-            } else {
-                text.split('\n').collect()
+            let items: Vec<&str> = match sep_char {
+                Some(sc) => text.split(sc).collect(),
+                None => text.split('\n').collect(),
             };
             for line in items {
                 if !line.trim().is_empty() {
@@ -32801,26 +34388,54 @@ fn xargs_lines(args: &[String], ws: &[String], stdin: &[(String, bool)]) -> Vec<
                         .iter()
                         .map(|w| w.replace(placeholder.as_str(), line))
                         .collect();
-                    out.push(shlex_join(&mapped));
+                    push_line(shlex_join(&mapped));
                 }
             }
             continue;
         }
-        let words: Vec<String> = if nul_sep {
-            text.split('\0')
+        if let Some(sc) = sep_char {
+            let words: Vec<String> = text
+                .split(sc)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .collect()
-        } else {
-            shlex_split(text)
-                .unwrap_or_else(|_| text.split_whitespace().map(str::to_string).collect())
-        };
+                .collect();
+            if words.is_empty() {
+                continue;
+            }
+            let mut combined = eff_tpl.clone();
+            combined.extend(words);
+            push_line(shlex_join(&combined));
+            continue;
+        }
+        if max_lines_mode {
+            for line in text.split('\n') {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let words: Vec<String> = shlex_split(trimmed)
+                    .unwrap_or_else(|_| trimmed.split_whitespace().map(str::to_string).collect());
+                if !words.is_empty() {
+                    let mut combined = eff_tpl.clone();
+                    combined.extend(words);
+                    push_line(shlex_join(&combined));
+                }
+                if tpl_is_dash_c {
+                    let mut combined_raw = eff_tpl.clone();
+                    combined_raw.push(trimmed.to_string());
+                    push_line(shlex_join(&combined_raw));
+                }
+            }
+            continue;
+        }
+        let words: Vec<String> = shlex_split(text)
+            .unwrap_or_else(|_| text.split_whitespace().map(str::to_string).collect());
         if words.is_empty() {
             continue;
         }
         let mut combined = eff_tpl.clone();
         combined.extend(words);
-        out.push(shlex_join(&combined));
+        push_line(shlex_join(&combined));
     }
     out.into_iter().take(16).collect()
 }
@@ -32879,6 +34494,29 @@ fn write_targets(seg: &str) -> Result<Vec<(String, String)>, String> {
     } else {
         for t in cli_extra_write_targets(&head, &rest) {
             out.push((t.clone(), t));
+        }
+    }
+    let pre_len = tok_vals.len().saturating_sub(ws.len());
+    for pi in 0..pre_len {
+        let wh = basename(&tok_vals[pi]);
+        if matches!(wh, "strace" | "ltrace" | "time") {
+            for t in cli_extra_write_targets(wh, &tok_vals[pi + 1..]) {
+                if !out.iter().any(|(u, _)| u == &t) {
+                    out.push((t.clone(), t));
+                }
+            }
+        }
+    }
+    if let Ok(pws) = plain_words(&ws, true, PeelMode::Extended, None) {
+        if let Some(pf) = pws.first() {
+            let (ph, pr) = peel_busybox(basename(pf), &pws[1..]);
+            if ph != head {
+                for t in cli_extra_write_targets(&ph, &pr) {
+                    if !out.iter().any(|(u, _)| u == &t) {
+                        out.push((t.clone(), t));
+                    }
+                }
+            }
         }
     }
     Ok(out)
@@ -33451,6 +35089,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     // egress-only audit walk does not overwrite child-scope working-directory resolution.
     let saved_cwd_writes = ctx.cwd_writes.clone();
     let saved_cwd_resolved_rel = ctx.cwd_resolved_rel_writes.clone();
+    let saved_cwd_ro_writes = ctx.cwd_ro_writes;
     let unreceipted_egress = ctx.unreceipted_scope_inner(
         &raw_command,
         ScopeOpts {
@@ -33465,6 +35104,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     )?;
     ctx.cwd_writes = saved_cwd_writes;
     ctx.cwd_resolved_rel_writes = saved_cwd_resolved_rel;
+    ctx.cwd_ro_writes = saved_cwd_ro_writes;
 
     // W records: top segments + deduplicated body segments (quote-aware home expansion).
     let mut w_records = Vec::new();
@@ -33515,19 +35155,21 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     ctx.assigned = saved_assigned_after_p2;
     ctx.maybe_unset = saved_maybe_unset_after_p2;
     ctx.array_elems = saved_arrays_after_p2;
-    let has_write_any = parts.iter().any(|part| {
-        if let Some(ref sc) = part.child_scope {
-            ctx.with_isolated_child_scope(sc, |inner| inner.has_write(&part.text, 0))
-        } else {
-            ctx.has_write(&part.text, 0)
-        }
-    }) || unique_body_texts.iter().any(|bseg| {
-        if let Some(rest) = bseg.strip_prefix(UNSPLIT_SENTINEL) {
-            !coarse_writes_raw(rest).is_empty()
-        } else {
-            ctx.has_write(bseg, 1)
-        }
-    });
+    let has_write_any = ctx.cwd_ro_writes
+        || parts.iter().any(|part| {
+            if let Some(ref sc) = part.child_scope {
+                ctx.with_isolated_child_scope(sc, |inner| inner.has_write(&part.text, 0))
+            } else {
+                ctx.has_write(&part.text, 0)
+            }
+        })
+        || unique_body_texts.iter().any(|bseg| {
+            if let Some(rest) = bseg.strip_prefix(UNSPLIT_SENTINEL) {
+                !coarse_writes_raw(rest).is_empty()
+            } else {
+                ctx.has_write(bseg, 1)
+            }
+        });
     let fed_blind = !ctx.fed_blind.is_empty();
     let ro_write_kind = if has_write_any {
         Some(RoWriteKind::Write)

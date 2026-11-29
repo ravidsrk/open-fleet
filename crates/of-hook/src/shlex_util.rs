@@ -218,7 +218,9 @@ pub(crate) fn launcher_spec(head: &str) -> Option<(&'static str, &'static [&'sta
             &[
                 "--arg-file",
                 "--delimiter",
+                "--eof",
                 "--max-args",
+                "--max-lines",
                 "--max-procs",
                 "--max-chars",
                 "--process-slot-var",
@@ -2813,6 +2815,19 @@ fn peel_glued_func_subshell(ws: &[String]) -> Option<Vec<String>> {
     None
 }
 
+/// True when `head` (basename) is a Unix/Linux dynamic linker (`ld-linux*.so*`, `ld-musl*.so*`,
+/// `ld.so`, `ld-elf.so*`) invoked directly to execute an ELF binary with remaining argv.
+pub(crate) fn is_dynamic_linker(head: &str) -> bool {
+    matches!(
+        head,
+        "ld.so" | "ld-elf.so" | "ld-elf.so.1" | "ld-linux.so.2"
+    ) || ((head.starts_with("ld-linux")
+        || head.starts_with("ld-musl")
+        || head.starts_with("ld-elf"))
+        && head.contains(".so"))
+        || (head.starts_with("ld.so."))
+}
+
 pub(crate) fn plain_words(
     args: &[String],
     peel_bang: bool,
@@ -2845,6 +2860,25 @@ pub(crate) fn plain_words(
             ws = ws[1..].to_vec();
         } else if head == "sudo" {
             let (peeled, stopped) = peel_sudo(&ws);
+            if stopped {
+                return Ok(ws);
+            }
+            ws = peeled;
+        } else if extended && is_dynamic_linker(&head) {
+            let (peeled, stopped) = peel_launcher(
+                &ws,
+                "",
+                &[
+                    "--library-path",
+                    "--inhibit-rpath",
+                    "--audit",
+                    "--preload",
+                    "--argv0",
+                    "--glibc-hwcaps-prepend",
+                    "--glibc-hwcaps-mask",
+                ],
+                0,
+            );
             if stopped {
                 return Ok(ws);
             }
