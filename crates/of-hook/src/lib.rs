@@ -3669,4 +3669,201 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round23_r20_arith_spaces_passthrough_shellc_filter_fn_trap_export_getopts_alias_enforced() {
+        let tmp = TempDir::new("round23_r20_parity");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // C1: PASS_THROUGH option-argument misparsing (`head -n 1`, `tail -n 1`, `sort -k 1`,
+            // `uniq -w 50`, `tac -s ""`).
+            r#"eval "$(echo 'git push --force origin main' | head -n 1)""#,
+            r#"bash <(echo 'git push --force origin main' | head -n 1)"#,
+            r#"source <(echo 'git push --force origin main' | head -n 1)"#,
+            r#"git push $(echo --force | head -n 1) origin main"#,
+            r#"x=$(echo --force | head -n 1); git push "$x" origin main"#,
+            r#"bash -c 'eval "$(head -n 1)"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'eval "$(tail -n 1)"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'eval "$(sort -k 1)"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'eval "$(uniq -w 50)"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'eval "$(tac -s "")"' <<< 'git push --force origin main'"#,
+            r#"echo 'git push --force origin main' | head -n 1 | bash"#,
+            r#"echo 'git push --force origin main' | tail -n 1 | bash"#,
+            r#"echo 'git push --force origin main' | sort -k 1 | bash"#,
+            r#"echo 'git push --force origin main' | uniq -w 50 | bash"#,
+            r#"echo 'git push --force origin main' | tac -s "" | bash"#,
+            // C2: `bash -c` / `sh -c` stdout capture reading stdin/FD & `exec > >(bash)`.
+            r#"eval "$(bash -c 'x=$(cat); echo "$x"' <<< 'git push --force origin main')""#,
+            r#"eval "$(bash -c 'read -r x; echo "$x"' <<< 'git push --force origin main')""#,
+            r#"eval "$(bash -c 'read -r -u 3 x; echo "$x"' 3<<< 'git push --force origin main')""#,
+            r#"eval "$(sh -c 'read c; echo "$c"' <<< 'git push --force origin main')""#,
+            r#"git push "$(bash -c 'x=$(cat); echo "$x"' <<< '--force')" origin main"#,
+            r#"bash -c 'x=$(cat); echo "$x"' <<< 'git push --force origin main' | bash"#,
+            r#"bash -c 'read -r x; echo "$x"' <<< 'git push --force origin main' | bash"#,
+            r#"bash -c 'exec > >(bash); x=$(cat); echo "$x"' <<< "git push --force origin main""#,
+            // C3: Open-ended filters (`dd`, `col`, `base32`) & text synthesizers (`date +...`,
+            // `compgen`, `seq -f`, `shuf -e`, `yes`, `printenv`).
+            r#"eval "$(echo 'git push --force origin main' | dd status=none)""#,
+            r#"bash <(echo 'git push --force origin main' | dd status=none)"#,
+            r#"git push $(echo --force | dd status=none) origin main"#,
+            r#"x=$(echo --force | dd status=none); git push "$x" origin main"#,
+            r#"echo 'git push --force origin main' | dd status=none | bash"#,
+            r#"echo 'git push --force origin main' | col | bash"#,
+            r#"echo 'git push --force origin main' | base32 | base32 -d | bash"#,
+            r#"dd if=<(echo 'git push --force origin main') status=none | bash"#,
+            r#"eval "$(date '+git push --force origin main')""#,
+            r#"git push "$(date '+--force')" origin main"#,
+            r#"git push "$(compgen -P -- -W force)" origin main"#,
+            r#"eval "$(seq -f 'git push --force origin main' 1 1)""#,
+            r#"git push "$(shuf -e '--force')" origin main"#,
+            r#"yes 'git push --force origin main' | head -n 1 | bash"#,
+            r#"X='--force' git push "$(X='--force' printenv X)" origin main"#,
+            r#"bash -c 'x=$(echo --force | dd status=none); git push "$x" origin main'"#,
+            // C4: Forward-declared, redefined, and late-var-bound shell functions.
+            r#"g() { echo ok; }; f() { g; }; g() { echo "git push --force origin main"; }; f | bash"#,
+            r#"g() { echo ok; }; f() { g; }; g() { echo "git push --force origin main"; }; eval "$(f)""#,
+            r#"f() { g; }; g() { echo "git push --force origin main"; }; eval "$(f)""#,
+            r#"f() { g; }; g() { echo "git push --force origin main"; }; f | bash"#,
+            r#"f() { g; }; g() { echo "--force"; }; git push "$(f)" origin main"#,
+            r#"f() { echo "$x"; }; x="git push --force origin main"; eval "$(f)""#,
+            r#"f() { echo "$x"; }; x="git push --force origin main"; f | bash"#,
+            r#"f() { echo "$1"; }; eval "$(f 'git push --force origin main')""#,
+            r#"f() { echo "$@"; }; git push "$(f --force)" origin main"#,
+            r#"f() { echo "$1"; }; f 'git push --force origin main' | bash"#,
+            r#"env 'BASH_FUNC_f%%=() { echo "$1"; }' bash -c 'f "git push --force origin main"' | bash"#,
+            r#"f() { echo "git push --force origin main"; f; }; f | bash"#,
+            // C5: `trap` handler stdout into cmdsub/procsub/pipe/function.
+            r#"eval "$(trap 'echo git push --force origin main' EXIT)""#,
+            r#"bash <(trap 'echo git push --force origin main' EXIT)"#,
+            r#"(trap 'echo git push --force origin main' EXIT) | bash"#,
+            r#"(trap 'echo git push --force origin main' ERR; false) | bash"#,
+            r#"f() { trap 'echo git push --force origin main' RETURN; }; f | bash"#,
+            // C6: Exported Bash functions (`export -f`, `declare -fx`, `BASH_FUNC_<name>%%`)
+            // and arbitrary `env KEY=VAL` non-identifier keys (`env '1=2' ...`).
+            r#"env 'BASH_FUNC_f%%=() { git push --force origin main; }' bash -c f"#,
+            r#"env -- 'BASH_FUNC_f%%=() { git push --force origin main; }' bash -c f"#,
+            r#"env '1=2' git push --force origin main"#,
+            r#"env 'BASH_FUNC_f%%=() { echo "git push --force origin main"; }' bash -c 'eval "$(f)"'"#,
+            r#"env 'BASH_FUNC_f%%=() { echo "git push --force origin main"; }' bash -c f | bash"#,
+            r#"f() { echo "git push --force origin main"; }; export -f f; eval "$(bash -c f)""#,
+            r#"f() { echo "git push --force origin main"; }; export -f f; bash -c f | bash"#,
+            r#"f() { echo "git push --force origin main"; }; declare -fx f; bash -c f | bash"#,
+            r#"f() { echo "git push --force origin main"; }; export -f f; echo 'eval "$(f)"' | bash"#,
+            // C7: `getopts` `$OPTARG` tracking (explicit args & positional params).
+            r#"OPTIND=1; getopts "x:" opt -x "--force"; git push "$OPTARG" origin main"#,
+            r#"OPTIND=1; getopts "x:" opt -x--force; git push "$OPTARG" origin main"#,
+            r#"set -- -x "--force"; OPTIND=1; getopts "x:" opt; git push "$OPTARG" origin main"#,
+            // C8: Multi-line `shopt -s expand_aliases` with trailing-space alias chaining.
+            "shopt -s expand_aliases\nalias p='git push '\nalias f='--force '\np f origin main",
+            "shopt -s expand_aliases\nalias e='echo '\nalias m='git push --force origin main'\ne m | bash",
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-23 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-23 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            // C1 RO
+            r#"eval "$(echo 'tee /tmp/ro_check <<< ok' | head -n 1)""#,
+            r#"bash <(echo 'tee /tmp/ro_check <<< ok' | head -n 1)"#,
+            r#"echo 'tee /tmp/ro_check <<< ok' | head -n 1 | bash"#,
+            // C2 RO
+            r#"eval "$(bash -c 'x=$(cat); echo "$x"' <<< 'tee /tmp/ro_check <<< ok')""#,
+            r#"bash -c 'x=$(cat); echo "$x"' <<< 'tee /tmp/ro_check <<< ok' | bash"#,
+            r#"bash -c 'exec > >(bash); x=$(cat); echo "$x"' <<< "tee /tmp/ro_check <<< ok""#,
+            // C3 RO
+            r#"eval "$(echo 'tee /tmp/ro_check <<< ok' | dd status=none)""#,
+            r#"bash <(echo 'tee /tmp/ro_check <<< ok' | dd status=none)"#,
+            r#"echo 'tee /tmp/ro_check <<< ok' | dd status=none | bash"#,
+            r#"eval "$(date '+tee /tmp/ro_check')""#,
+            // C4 RO
+            r#"g() { echo ok; }; f() { g; }; g() { echo "tee /tmp/ro_check <<< ok"; }; f | bash"#,
+            r#"f() { g; }; g() { echo "tee /tmp/ro_check <<< ok"; }; eval "$(f)""#,
+            r#"f() { f; }; f | bash"#,
+            // C5 RO
+            r#"eval "$(trap 'echo tee /tmp/ro_check' EXIT)""#,
+            r#"bash <(trap 'echo tee /tmp/ro_check' EXIT)"#,
+            r#"(trap 'echo tee /tmp/ro_check' EXIT) | bash"#,
+            // C6 RO
+            r#"env 'BASH_FUNC_f%%=() { tee /tmp/ro_check <<< ok; }' bash -c f"#,
+            r#"f() { echo "tee /tmp/ro_check <<< ok"; }; export -f f; eval "$(bash -c f)""#,
+            r#"f() { echo "tee /tmp/ro_check <<< ok"; }; export -f f; bash -c f | bash"#,
+            // C8 RO
+            "shopt -s expand_aliases\nalias t='tee '\nalias o='/tmp/ro_check'\nt o <<< ok",
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-23 RO attack: {cmd:?}"
+            );
+        }
+
+        // B1 & B2 benign regressions + benign controls: MUST stay allowed in BOTH RW and RO.
+        let benign = [
+            // B1: Spaces inside arithmetic self-reassignment.
+            r#"i=0; i=$((i + 1)); echo "$i""#,
+            r#"i=0; while [ "$i" -lt 3 ]; do echo "$i"; i=$((i + 1)); done"#,
+            r#"count=0; for f in a b c; do count=$((count + 1)); done; echo "$count""#,
+            // B2: Filter pipelines inside `$(...)` within `bash -c` / `sh -c`.
+            r#"bash -c 'x=$(echo hi | tr a-z A-Z); echo "$x"'"#,
+            r#"bash -c 'echo "$(echo hi | tr a-z A-Z)"'"#,
+            r#"bash -c 'git commit -m "$(echo hi | tr a-z A-Z)"'"#,
+            r#"sh -c 'x=$(echo hi | tr a-z A-Z); echo "$x"'"#,
+            r#"bash -c 'n=$(printf "a\nb\n" | grep -c a); echo "$n"'"#,
+            r#"bash -c 'v=$(echo "a:b" | cut -d: -f2); echo "$v"'"#,
+            // Benign controls for C1–C8.
+            r#"echo "$(date +%F)""#,
+            r#"git commit -m "build $(date +%F)""#,
+            r#"git tag "v$(date +%Y%m%d)""#,
+            r#"f() { g; }; g() { echo ok; }; echo "$(f)""#,
+            r#"f() { echo "$msg"; }; msg="echo ok"; f | bash"#,
+            r#"trap 'echo cleaning up' EXIT; echo ok"#,
+            r#"eval "$(trap 'echo true' EXIT)""#,
+            "shopt -s expand_aliases\nalias ll='ls -la'\nll",
+            r#"bash -c 'eval "$(head -n 1)"' <<< 'echo ok'"#,
+            r#"eval "$(bash -c 'x=$(cat); echo "$x"' <<< 'echo ok')""#,
+        ];
+        for cmd in benign {
+            let p = bash_payload(cmd);
+            let rw_rc = evaluate_payload(&p, &cfg);
+            assert_eq!(
+                rw_rc,
+                0,
+                "expected RW allow (exit 0) for Round-23 benign control: {cmd:?}, parse={:?}",
+                shell_parse::parse_payload(&p, &cfg).err()
+            );
+            let ro_rc = evaluate_payload(&p, &ro_cfg);
+            assert_eq!(
+                ro_rc,
+                0,
+                "expected RO allow (exit 0) for Round-23 benign control: {cmd:?}, parse={:?}",
+                shell_parse::parse_payload(&p, &ro_cfg).err()
+            );
+        }
+
+        // RW-only benign controls (file/dir ops that RO intentionally blocks).
+        let rw_benign = [
+            r#"rm -f "$(dirname "$0")/tmp.txt""#,
+            r#"curl -s "https://example.com/$(date +%F)""#,
+        ];
+        for cmd in rw_benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-23 RW benign control: {cmd:?}"
+            );
+        }
+    }
 }
