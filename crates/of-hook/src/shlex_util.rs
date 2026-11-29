@@ -97,7 +97,7 @@ pub(crate) enum PeelMode {
     Receipt,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum RedirFd {
     Num(String),
     Amp,

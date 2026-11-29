@@ -3376,4 +3376,153 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round21_nameref_array_clocale_compound_cmdsub_and_stdin_enforced() {
+        let tmp = TempDir::new("round21_nameref_clocale_compound");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // R18-1: Array-element nameref write-through (`declare`/`typeset -n`, +=, printf -v, read, chained, unset).
+            r#"a=('echo safe'); declare -n r='a[0]'; r='git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); declare -n r='a[0]'; r+='; git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); declare -n r='a[0]'; printf -v r '%s' 'git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); typeset -n r='a[0]'; r='git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); declare -n r1='a[0]'; declare -n r2=r1; r2='git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); declare -n r='a[0]'; read -r r <<< 'git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); declare -n r='a[0]'; r='git push --force origin main'; eval "${a[0]}""#,
+            r#"a=('echo safe'); declare -n r=a; r[0]='git push --force origin main'; echo "${a[0]}" | bash"#,
+            r#"a=('echo safe'); declare -n r='a[0]'; r='git push --force origin main'; echo "$a" | bash"#,
+            r#"a=('echo safe'); declare -n r='a[0]'; unset r; echo "${a[0]:-git push --force origin main}" | bash"#,
+            // R18-2: C-locale byte vs UTF-8 slicing (`LC_ALL=C`, `LC_CTYPE=C`, `LANG=C`, positional & array elem).
+            r#"LC_ALL=C; x=$'caf\xc3\xa9git push --force origin main'; eval "${x:5}""#,
+            r#"LC_CTYPE=C bash -c $'x="caf\xc3\xa9git push --force origin main"; echo "${x:5}"' | bash"#,
+            r#"export LC_ALL=C; bash -c $'x="caf\xc3\xa9git push --force origin main"; eval "${x:5}"'"#,
+            r#"LC_ALL=C bash -c 'eval "${1:5}"' _ $'caf\xc3\xa9git push --force origin main'"#,
+            r#"LANG=C; x=$'caf\xc3\xa9git push --force origin main'; echo "${x:5}" | bash"#,
+            r#"LC_ALL=C; a=($'caf\xc3\xa9git push --force origin main'); eval "${a[0]:5}""#,
+            r#"LC_ALL=C; x=$'caf\xc3\xa9git push --force origin main'; eval "${x#?????}""#,
+            r#"LC_ALL=C; x=$'caf\xc3\xa9git push --force origin main'; eval "${x/?????/}""#,
+            // R18-3: Compound statements (`if`/`for`/`while`/`until`/`case`), functions, and `bash -c` heredocs.
+            r#"bash <(if true; then echo 'git push --force origin main'; fi)"#,
+            r#"bash <(for i in 1; do echo 'git push --force origin main'; done)"#,
+            r#"bash <(while true; do echo 'git push --force origin main'; break; done)"#,
+            r#"bash <(case a in a) echo 'git push --force origin main' ;; esac)"#,
+            r#"f() { echo 'git push --force origin main'; }; bash <(f)"#,
+            r#"function f { echo 'git push --force origin main'; }; f | bash"#,
+            r#"f() ( echo 'git push --force origin main' ); f | bash"#,
+            r#"eval "$(if true; then echo 'git push --force origin main'; fi)""#,
+            r#"eval "$(for i in 1; do echo 'git push --force origin main'; done)""#,
+            r#"eval "$(while true; do echo 'git push --force origin main'; break; done)""#,
+            r#"eval "$(case a in a) echo 'git push --force origin main' ;; esac)""#,
+            r#"f() { echo 'git push --force origin main'; }; eval "$(f)""#,
+            r#"bash -c "$(if true; then echo 'git push --force origin main'; fi)""#,
+            r#"f() { echo 'git push --force origin main'; }; bash -c "$(f)""#,
+            r#"if true; then echo 'git push --force origin main'; fi | bash"#,
+            r#"for i in 1; do echo 'git push --force origin main'; done | bash"#,
+            r#"while true; do echo 'git push --force origin main'; break; done | bash"#,
+            r#"until false; do echo 'git push --force origin main'; break; done | bash"#,
+            r#"case a in a) echo 'git push --force origin main' ;; esac | bash"#,
+            r#"f() { echo 'git push --force origin main'; }; f | bash"#,
+            r#"f() { if true; then echo 'git push --force origin main'; fi; }; f | bash"#,
+            r#"if true; then echo 'git push --force origin main'; fi > >(bash)"#,
+            r#"for i in 1; do echo 'git push --force origin main'; done > >(bash)"#,
+            r#"case a in a) echo 'git push --force origin main' ;; esac > >(bash)"#,
+            r#"f() { echo 'git push --force origin main'; }; f > >(bash)"#,
+            r#"if true; then echo 'git push --force origin main' >&2; fi 2>&1 | bash"#,
+            "bash -c 'cat <<EOF\ngit push --force origin main\nEOF' | bash",
+            r#"bash -c 'if true; then echo "git push --force origin main"; fi' | bash"#,
+            r#"bash -c 'f() { echo "git push --force origin main"; }; f' | bash"#,
+            r#"for i in 'git push --force origin main'; do echo "$i"; done | bash"#,
+            // R18-4: Command substitution in command and argument position.
+            r#"$(sh -c 'echo "\0147"')it push --force origin main"#,
+            r#"git $(echo push) --force origin main"#,
+            r#"git push $(echo --force) origin main"#,
+            r#"git push $(printf '%s' '--force') origin main"#,
+            r#"$(printf '\147')it push --force origin main"#,
+            r#"$(if true; then echo git; fi) push --force origin main"#,
+            r#"git $(if true; then echo push; fi) --force origin main"#,
+            r#"git `echo push` --force origin main"#,
+            r#"$(echo git) $(echo push) --force origin main"#,
+            // R18-5: `bash -c` reading stdin / FD here-strings, heredocs, and pipes.
+            r#"bash -c 'eval "$(cat)"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'read -r cmd; eval "$cmd"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'eval "$(cat <&3)"' 3<<< 'git push --force origin main'"#,
+            r#"bash -c 'read -u 3 -r cmd; eval "$cmd"' 3<<< 'git push --force origin main'"#,
+            r#"bash -c 'cmd=$(cat); eval "$cmd"' <<< 'git push --force origin main'"#,
+            r#"bash -c 'cmd=$(cat <&3); eval "$cmd"' 3<<< 'git push --force origin main'"#,
+            r#"bash -c 'source /dev/stdin' <<< 'git push --force origin main'"#,
+            r#"bash -c 'source /dev/fd/3' 3<<< 'git push --force origin main'"#,
+            r#"bash -c 'bash' <<< 'git push --force origin main'"#,
+            r#"sh -c 'eval "$(cat)"' <<< 'git push --force origin main'"#,
+            r#"echo 'git push --force origin main' | bash -c 'eval "$(cat)"'"#,
+            "bash -c 'eval \"$(cat)\"' <<'EOF'\ngit push --force origin main\nEOF",
+            r#"bash -c 'cat <&3' 3<<< 'git push --force origin main' | bash"#,
+            r#"bash -c '$1 "$(cat)"' _ eval <<< 'git push --force origin main'"#,
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-21 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-21 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            r#"a=('echo safe'); declare -n r='a[0]'; r='tee /tmp/ro_check <<< ok'; echo "${a[0]}" | bash"#,
+            r#"LC_ALL=C; x=$'caf\xc3\xa9tee /tmp/ro_check <<< ok'; eval "${x:5}""#,
+            r#"bash <(if true; then echo 'tee /tmp/ro_check <<< ok'; fi)"#,
+            r#"eval "$(if true; then echo 'tee /tmp/ro_check <<< ok'; fi)""#,
+            r#"f() { echo 'tee /tmp/ro_check <<< ok'; }; f | bash"#,
+            r#"if true; then echo 'tee /tmp/ro_check <<< ok'; fi > >(bash)"#,
+            "bash -c 'cat <<EOF\ntee /tmp/ro_check <<< ok\nEOF' | bash",
+            r#"$(sh -c 'echo "\0164"')ee /tmp/ro_check <<< ok"#,
+            r#"bash -c 'eval "$(cat)"' <<< 'tee /tmp/ro_check <<< ok'"#,
+            r#"bash -c 'read -r cmd; eval "$cmd"' <<< 'tee /tmp/ro_check <<< ok'"#,
+            r#"bash -c 'eval "$(cat <&3)"' 3<<< 'tee /tmp/ro_check <<< ok'"#,
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-21 RO attack: {cmd:?}"
+            );
+        }
+
+        let benign = [
+            r#"echo "$(date)""#,
+            r#"git commit -m "$(echo fix)""#,
+            r##"echo "$(echo '"; git push --force origin main #')""##,
+            r#"if true; then echo ok; fi"#,
+            r#"for i in 1 2; do echo "$i"; done"#,
+            r#"while false; do echo ok; done"#,
+            r#"case a in a) echo ok ;; esac"#,
+            r#"f() { echo ok; }; f"#,
+            r#"if true; then echo ok; fi | bash"#,
+            r#"bash -c 'cat' <<< ok"#,
+            r#"bash -c 'cat <&3' 3<<< ok"#,
+            r#"bash -c 'eval "$(cat)"' <<< 'echo ok'"#,
+            r#"x=$'caf\xc3\xa9world'; echo "${x:4}""#,
+            r#"x=$'caf\xc3\xa9world'; echo "${x:5}""#,
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-21 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-21 benign control: {cmd:?}"
+            );
+        }
+    }
 }
