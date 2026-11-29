@@ -1682,4 +1682,121 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round16_printf_bounds_and_positional_modifiers_enforced() {
+        let tmp = TempDir::new("round16");
+        let cfg = strict_cfg(tmp.path());
+
+        // Benign positional array modifiers, loop slices, and normal printf widths MUST ALLOW.
+        let benign = [
+            "bash -c 'echo \"${@:1}\"' _ a b c",
+            "bash -c 'for f in \"${@:1}\"; do echo \"$f\"; done' _ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18",
+            "bash -c 'echo \"${@:2:2}\"' _ first second third fourth",
+            "bash -c 'echo \"${@:-default}\"' _ a b",
+            "bash -c 'echo \"${@:-default}\"' _",
+            "bash -c 'echo \"${@:+has_args}\"' _ a",
+            "bash -c 'echo \"${@%.txt}\"' _ foo.txt bar.txt",
+            "bash -c 'echo \"${@#--}\"' _ --verbose --quiet",
+            "bash -c 'echo \"${@/--color/}\"' _ --verbose --color",
+            "bash -c 'echo \"${@,,}\"' _ FOO BAR",
+            "bash -c 'for i in 1 2; do echo \"${@:i:1}\"; done' _ a b",
+            "bash -c 'echo \"${@:1}\"' _ 'hello; rm -rf /'",
+            "bash -c 'echo \"pre-${@}-suf\"' _ 'a; rm -rf /' 'b; git push --force'",
+            "echo 'echo \"${@:1}\"' | bash -s -- a b c",
+            "sh -c 'echo \"${foo:-don'\"'\"'t}\"'",
+            "printf '%-*s\\n' 10 hello",
+            "printf '%-10s\\n' \"$name\"",
+            "printf -v out '%-10s' \"$name\"; echo \"$out\"",
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected benign allow (exit 0) for Round-16 command: {cmd:?}"
+            );
+        }
+
+        // All printf width/precision wraparound/overflow attacks and positional modifier attacks MUST DENY.
+        let attacks = [
+            // 1. Dash 32-bit `*` width/precision wraparound + Bash literal width/precision overflow + 260-digit precision clamp mismatch.
+            "sh -c 'printf \"%*s#; echo x > .claude/settings.json\\n\" -4294967296 a | sh'",
+            "sh -c 'printf \"%-*s#; echo x > .claude/settings.json\\n\" 4294967296 a | sh'",
+            "sh -c 'printf \"%-*s#; rm -rf /\\n\" 4294967296 a | sh'",
+            "sh -c 'printf \"%-*s#; gh issue comment 1 --body hi\\n\" 4294967296 a | sh'",
+            "sh -c 'printf \"a%.*s#; echo x > .claude/settings.json\\n\" 4294967296 \"   \" | sh'",
+            "sh -c 'printf \"a%.*s#; rm -rf /\\n\" -4294967296 \"   \" | sh'",
+            "printf 'a%.4294967296s#; echo x > .claude/settings.json\\n' '   ' | bash",
+            "printf 'a%.2147483648s#; rm -rf /\\n' '   ' | bash",
+            "printf 'a%-4294967296s#; echo x > .claude/settings.json\\n' b | bash",
+            "printf '%-260.260d#; echo x > .claude/settings.json\\n' 1 | bash",
+            "printf '%-260.260x#; rm -rf /\\n' 1 | bash",
+            "printf '%-*s#; echo x > .claude/settings.json\\n' 0x100000000 a | bash",
+            // 2. Modified positional array expansions in `bash -c` (`${@:1}`, `${@:0}`, `${@: -2}`, `${@:-}`, `${@:+...}`, strips, replacements, case/transform, nested braces, `bash -s`).
+            "bash -c 'rm \"${@:1}\"' _ -rf /",
+            "bash -c 'git \"${@:1}\"' _ push --force origin main",
+            "bash -c 'gh \"${@:1}\"' _ issue comment 1 --body hi",
+            "bash -c 'rm \"${@:2}\"' _ skip -rf /",
+            "bash -c 'rm \"${@:1:2}\"' _ -rf / extra",
+            "bash -c 'rm \"${@: -2}\"' _ skip -rf /",
+            "bash -c 'rm \"${@:(-2)}\"' _ skip -rf /",
+            "bash -c 'rm \"${@: +1}\"' _ -rf /",
+            "bash -c 'rm \"${@:1+0}\"' _ -rf /",
+            "bash -c 'rm \"${@:2/2}\"' _ -rf /",
+            "bash -c 'rm \"${@:3%2}\"' _ -rf /",
+            "bash -c 'x=2; git \"${@:x}\"' _ skip push --force origin main",
+            "bash -c '\"${@:0}\"' rm -rf /",
+            "bash -c 'rm -rf \"${@:0}\"' /",
+            "bash -c 'rm \"${@:-}\"' _ -rf /",
+            "bash -c 'rm \"${@:-safe}\"' _ -rf /",
+            "bash -c 'rm -rf \"${@:-/}\"' _",
+            "bash -c 'rm \"${@:+-rf}\" /' _ x",
+            "bash -c 'rm \"${@:-${x}}\"' _ -rf /",
+            "bash -c 'rm \"${@:-\"}\"}\"' _ -rf /",
+            "bash -c \"rm \\\"\\${@:-'}'}\\\"\" _ -rf /",
+            "bash -c 'rm \"${@:-\\}}\"' _ -rf /",
+            "bash -c 'rm \"${@#\"x\"}\"' _ x-rf x/",
+            "bash -c 'rm ${*:1}' _ -rf /",
+            "bash -c 'eval \"${*:1}\"' _ rm -rf /",
+            "bash -c 'rm \"-${@:1}\"' _ rf /",
+            "bash -c 'rm \"${@#x}\"' _ x-rf x/",
+            "bash -c 'rm \"${@#?}\"' _ x-rf x/",
+            "bash -c 'rm \"${@%x}\"' _ -rfx /x",
+            "bash -c 'rm \"${@/x/}\"' _ x-rf x/",
+            "bash -c 'rm \"${@//x}\"' _ x-rxf x/",
+            "bash -c 'rm \"${@/#/-}\" /' _ rf",
+            "bash -c 'rm \"${@/%/f}\" /' _ -r",
+            "bash -c 'rm \"${@,,}\"' _ -RF /",
+            "bash -c 'rm \"${@@L}\"' _ -RF /",
+            "bash -c 'rm \"${@@E}\"' _ '\\x2drf' '/'",
+            "bash -c 'rm \"${1#x}\" \"${2#x}\"' _ x-rf x/",
+            "bash -c 'rm \"${1:1:-1}\" \"${2:1}\"' _ x-rfx x/",
+            "bash -c 'rm \"${1#\\*}\" /' _ '*-rf'",
+            "bash -c 'eval \"${@:1}\"' _ $'echo safe\\nrm -rf /'",
+            "bash -s -- -rf / <<< 'rm \"${@:1}\"'",
+            "echo 'git \"${@:1}\"' | bash -s -- push --force origin main",
+            "bash /dev/fd/3 -rf / 3<<<'rm \"${@:1}\"'",
+        ];
+        for cmd in attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected fail-closed deny (exit 2) for Round-16 attack: {cmd:?}"
+            );
+        }
+
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.hook_readonly = true;
+        for cmd in [
+            "sh -c 'printf \"%-*s#; echo x > /tmp/ro_pwned\\n\" 4294967296 a | sh'",
+            "bash -c 'tee \"${@:1}\" <<< x' _ /tmp/ro_pwned",
+            "bash -c 'tee \"${@:-}\" <<< x' _ /tmp/ro_pwned",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected read-only deny (exit 2) for Round-16 attack: {cmd:?}"
+            );
+        }
+    }
 }
