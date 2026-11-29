@@ -1801,6 +1801,18 @@ mod tests {
             r#"export GIT_SHA=$(git rev-parse --short HEAD); echo "${GIT_SHA:0:7}""#,
             r#"mapfile -t lines < <(git status --short); echo "${lines[0]}""#,
             r#"read -ra parts <<< "a b c"; echo "${parts[0]}""#,
+            // Round-13 benign negative controls (must stay ALLOWED in both RW and RO).
+            r#"enable -p printf; printf -v x echo; eval "${x} hello""#,
+            r#"enable -n printf; enable -a printf; printf -v x echo; echo "$x""#,
+            r#"f=-r; declare "$f" x=hello; echo "$x""#,
+            r#"declare -n r; r=x; echo "$r""#,
+            r#"declare -n r=x; echo "$r""#,
+            r#"declare -n r; r=x; echo "${x:-ok}""#,
+            r#"POSIXLY_CORRECT=1; echo ok"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; echo ok >&/dev/fd/3; } | cat"#,
+            r#"export MSG="hello"; echo 'echo "$MSG"' | bash"#,
+            r#"$RUNNER pytest tests/"#,
+            r#"${PYTHON} -m unittest tests.test_smoke"#,
         ];
         for cmd in benign {
             assert_eq!(
@@ -2491,6 +2503,79 @@ mod tests {
             r#"arr=(echo git push --force origin main); slice=("${arr[@]:1:5}"); "${slice[@]}""#,
             r#"y="0; $(git push --force origin main)"; x=abcdef; echo "${x:y:2}""#,
             r#"declare -A m=([k]="git push --force origin main"); for k in "${!m[@]}"; do eval "${m[$k]}"; done"#,
+            // Round-13 #1: child-shell assigned/export isolation on `| bash`, `bash -s`, `bash /dev/fd/3`, `env -i`/`-u`, and nested `bash -c ... | bash`.
+            r##"x="# "; echo 'eval "${x}git push --force origin main"' | bash"##,
+            r##"x="# "; bash -s <<< 'eval "${x}git push --force origin main"'"##,
+            r##"x="# "; bash /dev/fd/3 3<<< 'eval "${x}git push --force origin main"'"##,
+            r##"export x="# "; echo 'eval "${x}git push --force origin main"' | env -i bash"##,
+            r##"export x="# "; echo 'eval "${x}git push --force origin main"' | env -u x bash"##,
+            r##"export x="# "; env -u x bash -s <<< 'eval "${x}git push --force origin main"'"##,
+            r##"export x="# "; env -i bash /dev/fd/3 3<<< 'eval "${x}git push --force origin main"'"##,
+            r##"bash -c 'x="# "; echo "eval \"\${x}git push --force origin main\"" | bash'"##,
+            r#"x=echo; echo 'eval "${x:+echo} git push --force origin main"' | bash"#,
+            // Round-13 #2: Bash `>&/dev/fd/...`, `>&/dev/stdout`, `1>&/dev/fd/...`, `>&"$f"`, `>"$f"`, and `tee "$f"` device redirections.
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >&/dev/fd/3; } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" 1>&/dev/fd/3; } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; fd=3; echo "git push --force origin main" >&/dev/fd/$fd; } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; fd=3; echo "git push --force origin main" >&/dev/fd/$((fd)); } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >&/proc/self/fd/3; } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >&/dev/fd/$fd; } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; exec >&/dev/fd/3; echo "git push --force origin main"; } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; exec >&/dev/fd/3; echo "git push --force origin main" >&2; } | bash"#,
+            r#"{ echo "git push --force origin main" >&/dev/stdout; } | bash"#,
+            r#"f=/dev/fd/3; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >&"$f"; } | bash"#,
+            r#"f=/dev/fd/3; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >"$f"; } | bash"#,
+            r#"f=/dev/fd/3; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" | tee "$f" >/dev/null; } | bash"#,
+            // Round-13 #3: current-shell `POSIXLY_CORRECT` assignments (`=1`, `=`, `export`, `declare`, `printf -v`, `read`, `eval`, `source`, prefix `: >&9`).
+            r##"POSIXLY_CORRECT=1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"POSIXLY_CORRECT=; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"export POSIXLY_CORRECT=1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"declare POSIXLY_CORRECT=1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"printf -v POSIXLY_CORRECT 1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"read POSIXLY_CORRECT <<< 1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"eval "POSIXLY_CORRECT=1"; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"source <(echo "POSIXLY_CORRECT=1"); { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"{ (POSIXLY_CORRECT=1 : >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"v=POSIXLY_CORRECT; read "$v" <<< 1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"k=POSIXLY_CORRECT; printf -v "$k" 1; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            // Round-13 #4: split `declare -n r; r=...` nameref tracking for group aborts and write-through/unset-through mutations.
+            r##"declare -n r; r="a[1/0]"; { (: "$r"; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"readonly x=1; declare -n r; r=x; { (r=2; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"declare -i x; declare -n r; r=x; { (r=1/0; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"r="a[1/0]"; declare -n r; { (: "$r"; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r#"x=echo; declare -n r; r=x; r=""; eval "${x} git push --force origin main""#,
+            r#"x=echo; declare -n r; r=x; unset r; eval "${x:+echo} git push --force origin main""#,
+            // Round-13 #5: `enable -na`/`-n -a`/`-a -n`/`-ns` printf disabling.
+            r#"enable -na printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"enable -n -a printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"enable -a -n printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"enable -ns printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            // Round-13 #6: variable/array-expanded builtin flags/options and `builtin`/`command` wrappers.
+            r#"b=printf; enable -n "$b"; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"o=nocasematch; shopt -s "$o"; x=ECHO; eval "${x/echo/} git push --force origin main""#,
+            r##"o=posix; set -o "$o"; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r#"f=-l; declare "$f" x=ECHO; v=${x/echo/}; eval "${v:+echo} git push --force origin main""#,
+            r##"f=-r; declare "$f" x=1; { (x=2; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"f=-i; declare "$f" x; { (x=1/0; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"f=-n; declare "$f" r="a[1/0]"; { (: "$r"; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r#"f=-a; declare "$f" a; a=echo; export a; bash -c 'eval "${a} git push --force origin main"'"#,
+            r##"export x="# "; f=-n; export "$f" x; echo 'eval "${x}git push --force origin main"' | bash"##,
+            r##"export x="# "; f=-n; export "$f" x; bash -c 'eval "${x}git push --force origin main"'"##,
+            r#"x=echo; v=x; unset "$v"; eval "${x:+echo} git push --force origin main""#,
+            r#"c="enable -n printf"; eval "$c"; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r##"c="readonly x=1"; eval "$c"; { (x=2; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r#"cmd=enable; "$cmd" -n printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"a=(-n printf); enable "${a[@]}"; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"a=(-s nocasematch); shopt "${a[@]}"; x=ECHO; eval "${x/echo/} git push --force origin main""#,
+            r##"a=(-o posix); set "${a[@]}"; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            // Round-13 #7: deeply nested `eval` (depth 3..7+) and nested `source <(echo ...)`.
+            r#"eval 'eval "eval \"enable -n printf\""'; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r##"eval 'eval "eval \"readonly x=1\""'; { (x=2; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r#"eval 'eval "eval \"shopt -s nocasematch\""'; x=ECHO; eval "${x/echo/} git push --force origin main""#,
+            r##"eval 'eval "eval \"set -o posix\""'; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"export x="# "; eval 'eval "eval \"export -n x\""'; echo 'eval "${x}git push --force origin main"' | bash"##,
+            r#"source <(echo 'source <(echo "enable -n printf")'); printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"eval 'eval "eval '\''eval \"eval '\''eval \"eval '\''enable -n printf'\''\"'\''\"'\''"'; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
         ];
         for cmd in attacks {
             assert_eq!(
@@ -2744,6 +2829,24 @@ mod tests {
             r#"env BASHOPTS=nocasematch bash -c 'x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x"'"#,
             r##"env SHELLOPTS=posix bash -c '{ (: < /nonexistent_xyz_999; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash'"##,
             r##"echo '{ (echo "$u"; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash' | bash -u -s"##,
+            // Round-13 RO parity checks.
+            r#"{ echo true; exec 3>&1; exec 1>/dev/null; cat /etc/hostname >&/dev/fd/3; } | bash"#,
+            r#"{ echo true; cat /etc/hostname >&/dev/stdout; } | bash"#,
+            r#"f=/dev/fd/3; { echo true; exec 3>&1; exec 1>/dev/null; cat /etc/hostname >&"$f"; } | bash"#,
+            r#"f=/dev/fd/3; { echo true; exec 3>&1; exec 1>/dev/null; cat /etc/hostname >"$f"; } | bash"#,
+            r#"f=/dev/fd/3; { echo true; exec 3>&1; exec 1>/dev/null; cat /etc/hostname | tee "$f" >/dev/null; } | bash"#,
+            r##"x="# "; echo 'eval "${x}tee /tmp/ro_check <<< x"' | bash"##,
+            r##"bash -c 'x="# "; echo "eval \"\${x}tee /tmp/ro_check <<< x\"" | bash'"##,
+            r#"eval "${x}tee /tmp/ro_check <<< x""#,
+            r#"${x}tee /tmp/ro_check <<< x"#,
+            r#"$x tee /tmp/ro_check <<< x"#,
+            r##"POSIXLY_CORRECT=1; { (: >&9; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r##"declare -n r; r="a[1/0]"; { (: "$r"; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r#"enable -na printf; printf -v x echo; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
+            r#"b=printf; enable -n "$b"; printf -v x echo; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
+            r#"o=nocasematch; shopt -s "$o"; x=ECHO; eval "${x/echo/} tee /tmp/ro_check <<< x""#,
+            r#"eval 'eval "eval \"enable -n printf\""'; printf -v x echo; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
+            r#"source <(echo 'source <(echo "enable -n printf")'); printf -v x echo; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
@@ -2752,7 +2855,7 @@ mod tests {
             );
         }
 
-        // Round-11 & Round-12 RO benign controls MUST stay allowed in read-only mode too.
+        // Round-11, Round-12 & Round-13 RO benign controls MUST stay allowed in read-only mode too.
         for cmd in [
             r#"declare -A cfg=([env]=dev); echo "${cfg[env]}""#,
             r#"declare -A cfg=([env]=dev); printf "%s\n" "${cfg[env]}""#,
@@ -2765,6 +2868,17 @@ mod tests {
             r#"declare -A cfg=([env]=dev); export APP_ENV="${cfg[env]}""#,
             r#"arr=(src/a.rs src/b.rs); for i in "${!arr[@]}"; do echo "$i: ${arr[$i]}"; done"#,
             r#"arr=(a b c); slice=("${arr[@]:1:2}"); echo "${slice[@]}""#,
+            r#"enable -p printf; printf -v x echo; eval "${x} hello""#,
+            r#"enable -n printf; enable -a printf; printf -v x echo; echo "$x""#,
+            r#"f=-r; declare "$f" x=hello; echo "$x""#,
+            r#"declare -n r; r=x; echo "$r""#,
+            r#"declare -n r=x; echo "$r""#,
+            r#"declare -n r; r=x; echo "${x:-ok}""#,
+            r#"POSIXLY_CORRECT=1; echo ok"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; echo ok >&/dev/fd/3; } | cat"#,
+            r#"export MSG="hello"; echo 'echo "$MSG"' | bash"#,
+            r#"$RUNNER pytest tests/"#,
+            r#"${PYTHON} -m unittest tests.test_smoke"#,
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
