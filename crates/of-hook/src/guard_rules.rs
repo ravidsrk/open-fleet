@@ -723,7 +723,7 @@ fn count_unquoted_delims(seg: &str, open: char, close: char) -> (usize, usize) {
 fn function_proxy_refusal(parsed: &ParsedPayload) -> Option<String> {
     let mut defined_funcs: BTreeSet<String> = BTreeSet::new();
 
-    for part in &parsed.parts {
+    for part in parsed.parts.iter().chain(parsed.body_texts.iter()) {
         let mut active_func: Option<(String, char, char, usize)> = None;
         for (_join, seg) in shlex_util::split_segments(part) {
             let (args, _writes) = shlex_util::tokenize_seg(&seg);
