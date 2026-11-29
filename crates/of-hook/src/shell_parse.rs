@@ -3572,9 +3572,13 @@ impl<'a> ParseCtx<'a> {
                 self.assign("BASH_REMATCH", ws[idx - 1].replace(QNL, " "));
             }
         }
+        let is_persistent_decl =
+            ws.is_empty() || ws.first().is_some_and(|w| DECLARERS.contains(&basename(w)));
         for w in words {
             if let Some(eq_idx) = w.find('=') {
+                let is_append = w[..eq_idx].ends_with('+');
                 let lhs = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
+                let is_indexed = lhs.contains('[');
                 let base = lhs.split('[').next().unwrap_or(lhs);
                 if is_ident(base) {
                     if base == "POSIXLY_CORRECT" {
@@ -3583,6 +3587,8 @@ impl<'a> ParseCtx<'a> {
                     if is_cond && !self.assigned.contains_key(base) {
                         self.maybe_unset.insert(base.to_string());
                         self.assign(base, String::new());
+                    } else if !is_cond && is_persistent_decl && !is_append && !is_indexed {
+                        self.maybe_unset.remove(base);
                     }
                     let val = w[eq_idx + 1..].replace(QNL, " ");
                     if let Some(tgt) = self.nameref_targets.get(base).cloned() {
@@ -3629,7 +3635,11 @@ impl<'a> ParseCtx<'a> {
     ) {
         let peeled = peel_leading_kw(ws);
         let head = peeled.first().map(|w| basename(w)).unwrap_or("");
-        if depth < 2 && matches!(head, "source" | ".") {
+        if matches!(head, "source" | ".") {
+            if depth >= 6 {
+                self.exported_vars.clear();
+                return;
+            }
             for w in &peeled[1..] {
                 for caps in sub_mark_re().captures_iter(w) {
                     if let Ok(k) = caps[1].parse::<usize>() {
@@ -9059,23 +9069,19 @@ impl<'a> ParseCtx<'a> {
                             // (`tee /dev/stderr >/dev/null`, `tee /dev/fd/3`, `tee /dev/fd/$f`,
                             // `tee /dev/fd/${a[0]}`, `tee /dev/fd/$((fd))`, `dd of=/dev/stderr`).
                             for dest_fd in arg_dev_dests {
-                                if head == "tee" {
-                                    let vars: Vec<(String, bool)> = stdin
-                                        .iter()
-                                        .filter(|(t, _)| !t.is_empty())
-                                        .cloned()
-                                        .collect();
-                                    if !vars.is_empty() {
-                                        frame.chunks.push(GroupChunk {
-                                            fd: dest_fd.clone(),
-                                            variants: vars,
-                                            optional: true,
-                                        });
-                                    }
-                                    if blind || stdin.is_empty() {
-                                        frame.blind_fds.insert(dest_fd);
-                                    }
-                                } else {
+                                let vars: Vec<(String, bool)> = stdin
+                                    .iter()
+                                    .filter(|(t, _)| !t.is_empty())
+                                    .cloned()
+                                    .collect();
+                                if !vars.is_empty() {
+                                    frame.chunks.push(GroupChunk {
+                                        fd: dest_fd.clone(),
+                                        variants: vars,
+                                        optional: true,
+                                    });
+                                }
+                                if head != "tee" || blind || stdin.is_empty() {
                                     frame.blind_fds.insert(dest_fd);
                                 }
                             }
@@ -9854,7 +9860,7 @@ impl<'a> ParseCtx<'a> {
                         let Some(sub_text) = self.sub_texts.get(k).cloned() else {
                             continue;
                         };
-                        if depth < 4 && sub_text.contains(SUB_MARK) {
+                        if depth < 8 && sub_text.contains(SUB_MARK) {
                             for caps in sub_mark_re().captures_iter(&sub_text) {
                                 if let Ok(nk) = caps[1].parse::<usize>() {
                                     if sub_seen.insert(nk) {
@@ -11039,26 +11045,34 @@ impl<'a> ParseCtx<'a> {
         let mut patches = sub.patches;
 
         for raw in sub.bodies {
-            if nest < 4 {
+            if nest < 8 {
                 let (more, more_patches) = self.expand(&raw, depth, nest + 1, written)?;
                 parts.extend(more);
                 patches.extend(more_patches);
             } else {
-                parts.push(ExpandedPart {
-                    text: self.expand_braces(&raw),
-                    child_scope: None,
-                });
+                return Err(
+                    "nested command substitution depth exceeds hook inspection limit".to_string(),
+                );
             }
         }
 
-        if depth < 3 {
-            for feed in self.fed_code(&sub.surface, &sub.flow_surface, &sub.docs, written)? {
+        let feeds = self.fed_code(&sub.surface, &sub.flow_surface, &sub.docs, written)?;
+        if depth >= 8 {
+            if !feeds.is_empty() {
+                return Err(
+                    "nested piped shell or source depth exceeds hook inspection limit".to_string(),
+                );
+            }
+        } else {
+            for feed in feeds {
                 let kind = feed.kind;
                 let code = feed.prog;
                 let child_env_opt = feed.child_env;
                 match kind {
                     FeedKind::Shell(opts) => {
-                        if code.contains(UNRESOLVED) && !self.cfg.hook_readonly {
+                        if code.contains(UNRESOLVED)
+                            && (!self.cfg.hook_readonly || self.fed_blind.is_empty())
+                        {
                             return Err("unreadable dynamic printf/format expansion fed to shell"
                                 .to_string());
                         }
@@ -11193,7 +11207,8 @@ impl<'a> ParseCtx<'a> {
                     && matches!(
                         e.as_str(),
                         "No closing quotation" | "No escaped character" | "unclosed ANSI-C quote"
-                    ) =>
+                    )
+                    && !coarse_writes_raw(body).is_empty() =>
             {
                 if let Some(ref mut out_texts) = texts {
                     out_texts.push(format!("{UNSPLIT_SENTINEL}{body}"));
@@ -11241,7 +11256,7 @@ impl<'a> ParseCtx<'a> {
                 out_texts.extend(all_segs);
             }
             groups
-        } else if self.cfg.hook_readonly {
+        } else if self.cfg.hook_readonly && !coarse_writes_raw(body).is_empty() {
             if let Some(ref mut out_texts) = texts {
                 out_texts.push(format!("{UNSPLIT_SENTINEL}{body}"));
             }
@@ -11308,7 +11323,18 @@ impl<'a> ParseCtx<'a> {
                     | "command"
             ) || head_raw.contains('$');
             if is_state_cmd {
-                let raw_seg = ws
+                let raw_seg_unquoted = ws
+                    .iter()
+                    .map(|w| {
+                        if w.contains('$') {
+                            w.clone()
+                        } else {
+                            shlex_join(std::slice::from_ref(w))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let raw_seg_quoted = ws
                     .iter()
                     .map(|w| {
                         if w.contains('$') {
@@ -11319,7 +11345,15 @@ impl<'a> ParseCtx<'a> {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                let exps = self.expand_body_vars(&raw_seg, true, None, false, self.in_posix_sh);
+                let mut exps =
+                    self.expand_body_vars(&raw_seg_unquoted, false, None, false, self.in_posix_sh);
+                for qexp in
+                    self.expand_body_vars(&raw_seg_quoted, true, None, false, self.in_posix_sh)
+                {
+                    if !exps.contains(&qexp) {
+                        exps.push(qexp);
+                    }
+                }
                 let eff_cond = is_cond || exps.len() > 1;
                 for exp in exps {
                     if let Ok((e_args, _)) = try_tokenize_seg(&exp) {
@@ -11332,10 +11366,27 @@ impl<'a> ParseCtx<'a> {
             }
         }
         let mut out = vec![(assigns.clone(), ws.clone())];
-        if depth < 3 {
-            let arith_bodies = self.arith_eval_bodies(args, &assigns, &ws)?;
+        let arith_bodies = self.arith_eval_bodies(args, &assigns, &ws)?;
+        if !arith_bodies.is_empty() {
+            if depth >= 8 {
+                return Err(
+                    "nested arithmetic evaluation depth exceeds hook inspection limit".to_string(),
+                );
+            }
             for abody in arith_bodies {
+                let assigned_before: BTreeSet<String> = self.assigned.keys().cloned().collect();
+                let arrays_before: BTreeSet<String> = self.array_elems.keys().cloned().collect();
                 let pairs = self.body_pairs(&abody, texts.as_deref_mut())?;
+                for k in self.assigned.keys() {
+                    if !assigned_before.contains(k) {
+                        self.maybe_unset.insert(k.clone());
+                    }
+                }
+                for k in self.array_elems.keys() {
+                    if !arrays_before.contains(k) {
+                        self.maybe_unset.insert(k.clone());
+                    }
+                }
                 for (_, inner) in pairs {
                     out.extend(self.views_with_cond(
                         &inner,
@@ -11346,11 +11397,10 @@ impl<'a> ParseCtx<'a> {
                 }
             }
         }
-        let body = if depth < 3 {
-            self.inner_body_with_assigns(args, &assigns, &ws)
-        } else {
-            None
-        };
+        let body = self.inner_body_with_assigns(args, &assigns, &ws);
+        if body.is_some() && depth >= 8 {
+            return Err("nested shell or eval depth exceeds hook inspection limit".to_string());
+        }
         if let Some(raw_body) = body {
             if raw_body.contains(UNRESOLVED) {
                 return Err("unresolvable dynamic expansion inside eval or shell body".to_string());
@@ -11384,7 +11434,19 @@ impl<'a> ParseCtx<'a> {
                 let prev_posix = this.in_posix_sh;
                 this.in_posix_sh = next_posix;
                 let expanded = this.expand_braces(&raw_body);
+                let assigned_before: BTreeSet<String> = this.assigned.keys().cloned().collect();
+                let arrays_before: BTreeSet<String> = this.array_elems.keys().cloned().collect();
                 let pairs_res = this.body_pairs_scoped(&expanded, texts.as_deref_mut());
+                for k in this.assigned.keys() {
+                    if !assigned_before.contains(k) {
+                        this.maybe_unset.insert(k.clone());
+                    }
+                }
+                for k in this.array_elems.keys() {
+                    if !arrays_before.contains(k) {
+                        this.maybe_unset.insert(k.clone());
+                    }
+                }
                 let res = match pairs_res {
                     Ok(groups) => {
                         let mut r = Ok(());
@@ -11845,16 +11907,15 @@ impl<'a> ParseCtx<'a> {
                 let repeat = repeats(&st.args, &st.ws);
                 let mine = token && k == 0 && !repeat;
                 let (st_assigns, _) = try_command_words_with_assigns(&st.args).unwrap_or_default();
-                let body = if opts.depth < 3 {
-                    self.inner_body_with_assigns(&st.args, &st_assigns, &st.ws)
-                } else {
-                    None
-                };
+                let body = self.inner_body_with_assigns(&st.args, &st_assigns, &st.ws);
+                if opts.depth >= 8 && (body.is_some() || !st.feeds.is_empty()) {
+                    return Ok(true);
+                }
                 let mut runs: Vec<(String, bool, bool)> = Vec::new();
                 if let Some(b) = body {
                     runs.push((b, mine && !is_deferred_def(&st.ws), true));
                 }
-                if opts.depth < 3 {
+                if opts.depth < 8 {
                     for ab in self.arith_eval_bodies(&st.args, &st_assigns, &st.ws)? {
                         runs.push((ab, false, false));
                     }
@@ -11911,7 +11972,7 @@ impl<'a> ParseCtx<'a> {
     }
 
     fn scan_shell_taint(&mut self, text: &str, depth: usize) -> (bool, bool, bool, bool) {
-        if depth >= 6 {
+        if depth >= 8 {
             return (true, true, true, true);
         }
         let mut d = false;
@@ -11986,8 +12047,8 @@ impl<'a> ParseCtx<'a> {
     }
 
     fn unreceipted_scope_inner(&mut self, text: &str, opts: ScopeOpts) -> Result<bool, String> {
-        if opts.depth > 4 {
-            return Ok(false);
+        if opts.depth > 8 {
+            return Ok(gh_word_re().is_match(text));
         }
         let expanded = self.expand_braces(text);
         let seeds_before = self.heredoc_arith_seeds.len();
@@ -12038,7 +12099,7 @@ impl<'a> ParseCtx<'a> {
         if self.unreceipted_flow(&pipe_refs, opts)? {
             return Ok(true);
         }
-        if (!new_heredoc_seeds.is_empty() || !new_heredoc_exprs.is_empty()) && opts.depth < 4 {
+        if (!new_heredoc_seeds.is_empty() || !new_heredoc_exprs.is_empty()) && opts.depth < 8 {
             for ab in self.resolve_arith_bodies(new_heredoc_exprs, new_heredoc_seeds)? {
                 let nested_opts = ScopeOpts {
                     armed: false,
@@ -12054,7 +12115,7 @@ impl<'a> ParseCtx<'a> {
                 }
             }
         }
-        if opts.nest >= 4 {
+        if opts.nest >= 8 {
             return Ok(sub.bodies.iter().any(|raw| gh_word_re().is_match(raw)));
         }
         for raw in sub.bodies {
@@ -12080,7 +12141,7 @@ impl<'a> ParseCtx<'a> {
             let words = try_tokenize_seg(&seg)
                 .and_then(|(a, _)| try_command_words_with_assigns(&a).map(|(_, w)| w))
                 .unwrap_or_else(|_| seg.split_whitespace().map(str::to_string).collect());
-            let body = if depth < 3 && !words.is_empty() {
+            let body = if depth < 8 && !words.is_empty() {
                 self.inner_body(&words)
             } else {
                 None
@@ -12166,30 +12227,28 @@ impl<'a> ParseCtx<'a> {
             if is_awk(&head) && !awk_write_targets(&rest).is_empty() {
                 return true;
             }
-            if depth < 4 {
-                if let Some(body) = self.inner_body_with_assigns(&words, &seg_assigns, &ws) {
-                    if body.contains(UNRESOLVED) {
-                        return true;
-                    }
-                    if !body.is_empty() {
-                        let wrote = self.with_shell_c_scope(&words, &seg_assigns, &ws, |this| {
-                            let mut scratch = BTreeMap::new();
-                            let Ok((parts, _)) = this.expand(&body, 0, 0, &mut scratch) else {
-                                return true;
-                            };
-                            parts.iter().any(|p| {
-                                if let Some(ref sc) = p.child_scope {
-                                    this.with_isolated_child_scope(sc, |inner| {
-                                        inner.has_write(&p.text, depth + 1)
-                                    })
-                                } else {
-                                    this.has_write(&p.text, depth + 1)
-                                }
-                            })
-                        });
-                        if wrote {
+            if let Some(body) = self.inner_body_with_assigns(&words, &seg_assigns, &ws) {
+                if depth >= 8 || body.contains(UNRESOLVED) {
+                    return true;
+                }
+                if !body.is_empty() {
+                    let wrote = self.with_shell_c_scope(&words, &seg_assigns, &ws, |this| {
+                        let mut scratch = BTreeMap::new();
+                        let Ok((parts, _)) = this.expand(&body, 0, 0, &mut scratch) else {
                             return true;
-                        }
+                        };
+                        parts.iter().any(|p| {
+                            if let Some(ref sc) = p.child_scope {
+                                this.with_isolated_child_scope(sc, |inner| {
+                                    inner.has_write(&p.text, depth + 1)
+                                })
+                            } else {
+                                this.has_write(&p.text, depth + 1)
+                            }
+                        })
+                    });
+                    if wrote {
+                        return true;
                     }
                 }
             }
@@ -16937,6 +16996,132 @@ fn resolve_device_path_dests(
     None
 }
 
+fn expand_simple_fd_path_vars(
+    target: &str,
+    assigned: &BTreeMap<String, BTreeSet<String>>,
+    array_elems: &ArrayElemMap,
+) -> Vec<String> {
+    if !target.contains('$') {
+        return Vec::new();
+    }
+    let mut variants = vec![target.to_string()];
+    for _ in 0..4 {
+        let mut next: Vec<String> = Vec::new();
+        let mut any_changed = false;
+        for cur in &variants {
+            let bytes = cur.as_bytes();
+            let n = bytes.len();
+            let mut i = 0usize;
+            let mut replaced = false;
+            while i < n {
+                if bytes[i] == b'$' && i + 1 < n {
+                    let (end, name, sub_opt) = if bytes[i + 1] == b'{' {
+                        let mut j = i + 2;
+                        let name_start = j;
+                        while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                            j += 1;
+                        }
+                        let name = &cur[name_start..j];
+                        if is_ident(name) {
+                            if j < n && bytes[j] == b'}' {
+                                (j + 1, name, None)
+                            } else if j < n && bytes[j] == b'[' {
+                                let sub_start = j + 1;
+                                let mut k = sub_start;
+                                while k < n && bytes[k] != b']' {
+                                    k += 1;
+                                }
+                                if k + 1 < n && bytes[k] == b']' && bytes[k + 1] == b'}' {
+                                    (k + 2, name, Some(&cur[sub_start..k]))
+                                } else {
+                                    i += 1;
+                                    continue;
+                                }
+                            } else {
+                                i += 1;
+                                continue;
+                            }
+                        } else {
+                            i += 1;
+                            continue;
+                        }
+                    } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                        let name_start = i + 1;
+                        let mut j = name_start + 1;
+                        while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                            j += 1;
+                        }
+                        (j, &cur[name_start..j], None)
+                    } else {
+                        i += 1;
+                        continue;
+                    };
+                    let mut vals: Vec<String> = Vec::new();
+                    if let Some(sub) = sub_opt {
+                        if let Some(Some(idx_map)) = array_elems.get(name) {
+                            if let Some(k) = eval_simple_int_arith(sub, assigned, 0) {
+                                let rk = if k < 0 {
+                                    idx_map.keys().next_back().map(|&mx| mx + 1 + (k as isize))
+                                } else {
+                                    Some(k as isize)
+                                };
+                                if let Some(idx) = rk {
+                                    if let Some(vs) = idx_map.get(&idx) {
+                                        for v in vs {
+                                            if !v.contains(UNRESOLVED) && !vals.contains(v) {
+                                                vals.push(v.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(Some(idx_map)) = array_elems.get(name) {
+                            if let Some(vs) = idx_map.get(&0) {
+                                for v in vs {
+                                    if !v.contains(UNRESOLVED) && !vals.contains(v) {
+                                        vals.push(v.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(vs) = assigned.get(name) {
+                            for v in vs {
+                                if !v.contains(UNRESOLVED) && !vals.contains(v) {
+                                    vals.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                    if !vals.is_empty() {
+                        for v in vals {
+                            let cand = format!("{}{v}{}", &cur[..i], &cur[end..]);
+                            if cand.len() <= 1024 && !next.contains(&cand) && next.len() < 16 {
+                                next.push(cand);
+                            }
+                        }
+                        replaced = true;
+                        any_changed = true;
+                        break;
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            if !replaced && !next.contains(cur) && next.len() < 16 {
+                next.push(cur.clone());
+            }
+        }
+        variants = next;
+        if !any_changed {
+            break;
+        }
+    }
+    variants.into_iter().filter(|v| v != target).collect()
+}
+
 fn resolve_var_device_path_dests(
     target: &str,
     fd_map: &FdTable,
@@ -16944,7 +17129,6 @@ fn resolve_var_device_path_dests(
     array_elems: &ArrayElemMap,
     outer_fd_tables: &[&FdTable],
 ) -> Option<BTreeSet<Option<String>>> {
-    let v = extract_fd_var_name(target)?;
     let mut out = BTreeSet::new();
     let mut check_val = |val: &str| {
         if let Some(dests) =
@@ -16953,38 +17137,53 @@ fn resolve_var_device_path_dests(
             out.extend(dests);
         }
     };
-    if let Some((base, rest)) = v.split_once('[') {
-        if let Some(sub) = rest.strip_suffix(']') {
-            if let Some(Some(idx_map)) = array_elems.get(base) {
-                if let Some(k) = eval_simple_int_arith(sub, assigned, 0) {
-                    let rk = if k < 0 {
-                        idx_map.keys().next_back().map(|&mx| mx + 1 + (k as isize))
-                    } else {
-                        Some(k as isize)
-                    };
-                    if let Some(idx) = rk {
-                        if let Some(vals) = idx_map.get(&idx) {
-                            for val in vals {
-                                check_val(val);
+    if let Some(v) = extract_fd_var_name(target) {
+        if let Some((base, rest)) = v.split_once('[') {
+            if let Some(sub) = rest.strip_suffix(']') {
+                if let Some(Some(idx_map)) = array_elems.get(base) {
+                    if let Some(k) = eval_simple_int_arith(sub, assigned, 0) {
+                        let rk = if k < 0 {
+                            idx_map.keys().next_back().map(|&mx| mx + 1 + (k as isize))
+                        } else {
+                            Some(k as isize)
+                        };
+                        if let Some(idx) = rk {
+                            if let Some(vals) = idx_map.get(&idx) {
+                                for val in vals {
+                                    check_val(val);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    } else {
-        if let Some(Some(idx_map)) = array_elems.get(v) {
-            if let Some(vals) = idx_map.get(&0) {
+        } else {
+            if let Some(Some(idx_map)) = array_elems.get(v) {
+                if let Some(vals) = idx_map.get(&0) {
+                    for val in vals {
+                        check_val(val);
+                    }
+                }
+            }
+            if let Some(vals) = assigned.get(v) {
                 for val in vals {
                     check_val(val);
                 }
             }
         }
-        if let Some(vals) = assigned.get(v) {
-            for val in vals {
-                check_val(val);
-            }
-        }
+    }
+    for exp in expand_simple_fd_path_vars(target, assigned, array_elems) {
+        check_val(&exp);
+    }
+    if out.is_empty()
+        && (target.contains("${") || target.contains(SUB_MARK) || target.contains('`'))
+        && (target.contains("/dev/fd")
+            || target.contains("/dev/stdout")
+            || target.contains("/dev/stderr")
+            || target.contains("/proc/self/fd")
+            || target.contains("/proc/thread-self/fd"))
+    {
+        collect_open_fd_dests(fd_map, outer_fd_tables, &mut out);
     }
     if !out.is_empty() {
         Some(out)
@@ -17080,6 +17279,9 @@ fn resolve_dynamic_fd_core(
     array_elems: &ArrayElemMap,
     outer_fd_tables: &[&FdTable],
 ) -> Option<BTreeSet<Option<String>>> {
+    if core.contains('/') {
+        return None;
+    }
     if !core.is_empty() && is_all_ascii_digits(core) {
         return Some(fd_table_get(fd_map, &canon_fd_str(core)));
     }
@@ -17206,6 +17408,26 @@ fn resolve_dynamic_fd_core(
             return Some(out);
         }
         return None;
+    }
+    if core.contains('$') || core.contains(SUB_MARK) || core.contains('`') {
+        let mut out = BTreeSet::new();
+        let exps = expand_simple_fd_path_vars(core, assigned, array_elems);
+        let mut saw_path_only = !exps.is_empty();
+        for exp in &exps {
+            let vc = exp.strip_suffix('-').unwrap_or(exp);
+            if !vc.is_empty() && is_all_ascii_digits(vc) {
+                saw_path_only = false;
+                out.extend(fd_table_get(fd_map, &canon_fd_str(vc)));
+            } else if !exp.contains('/') {
+                saw_path_only = false;
+            }
+        }
+        if out.is_empty() && !saw_path_only {
+            collect_open_fd_dests(fd_map, outer_fd_tables, &mut out);
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
     }
     None
 }
@@ -24645,6 +24867,8 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     // (`| bash`, `bash -s`, `bash /dev/fd/3`) strictly isolated to their exported child env.
     ctx.exported_vars.clear();
     ctx.allexport = false;
+    ctx.maybe_unset.extend(ctx.assigned.keys().cloned());
+    ctx.maybe_unset.extend(ctx.array_elems.keys().cloned());
     for item in &part_items {
         let segs = &item.segs;
         let meta = &item.meta;
@@ -24694,6 +24918,12 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
 
     ctx.exported_vars.clear();
     ctx.allexport = false;
+    // Mark every variable learned during `expand()` or Pass 1 as `maybe_unset` at the start of
+    // Pass 2 so later assignments (`eval "${x}cmd"; x="# "`, `$x cmd; x=echo`) never mask the
+    // fact that `$x` is unset during earlier segments, while preserving Pass-1 values for
+    // deferred function bodies (`f() { "$x" ...; }; x=git; f`).
+    ctx.maybe_unset.extend(ctx.assigned.keys().cloned());
+    ctx.maybe_unset.extend(ctx.array_elems.keys().cloned());
     for item in &part_items {
         let segs = &item.segs;
         let meta = &item.meta;
