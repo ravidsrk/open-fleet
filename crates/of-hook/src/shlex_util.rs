@@ -1039,6 +1039,65 @@ fn norm_join(sep_chars: &str) -> String {
     }
 }
 
+/// Scan a balanced `${...}` parameter expansion starting at `dollar_i` (`chars[dollar_i] == '$'`,
+/// `chars[dollar_i + 1] == '{'`), returning the exclusive end index right after the matching `}`.
+pub(crate) fn balanced_param_brace_end_chars(chars: &[char], dollar_i: usize) -> Option<usize> {
+    let n = chars.len();
+    if dollar_i + 1 >= n || chars[dollar_i] != '$' || chars[dollar_i + 1] != '{' {
+        return None;
+    }
+    let mut j = dollar_i + 2;
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut ansi = false;
+    while j < n {
+        let c = chars[j];
+        if let Some(q) = quote {
+            if c == '\\' && (q == DQ || ansi) && j + 1 < n {
+                j += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+                ansi = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if c == '$' && j + 1 < n && chars[j + 1] == SQ {
+            quote = Some(SQ);
+            ansi = true;
+            j += 2;
+            continue;
+        }
+        if c == SQ || c == DQ {
+            quote = Some(c);
+            ansi = false;
+            j += 1;
+            continue;
+        }
+        if c == '$' && j + 1 < n && chars[j + 1] == '{' {
+            depth += 1;
+            j += 2;
+            continue;
+        }
+        if c == '}' {
+            depth -= 1;
+            j += 1;
+            if depth == 0 {
+                return Some(j);
+            }
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Exact port of `_split` (`L1148–1263`): quote-aware segment splitter returning `(join, seg)`.
 pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = cmd.chars().collect();
@@ -1197,6 +1256,17 @@ pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
                 arith_bracket_depth = 1;
                 word_start = false;
                 i += 2;
+                continue;
+            }
+        }
+        if ch == '$' && i + 1 < n && chars[i + 1] == '{' {
+            if let Some(end) = balanced_param_brace_end_chars(&chars, i) {
+                sep_run.clear();
+                for &c in &chars[i..end] {
+                    cur.push(if c == '\n' { QNL } else { c });
+                }
+                word_start = false;
+                i = end;
                 continue;
             }
         }
@@ -1521,6 +1591,7 @@ fn unquote_word(text: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     let mut quote: Option<char> = None;
+    let mut param_depth = 0usize;
 
     while i < n {
         let ch = chars[i];
@@ -1561,6 +1632,19 @@ fn unquote_word(text: &str) -> Result<String, String> {
             out.push(SQ);
             i = next_i;
         } else if ch == '$' && i + 1 < n && chars[i + 1] == DQ {
+            i += 1;
+        } else if ch == '$' && i + 1 < n && chars[i + 1] == '{' {
+            param_depth += 1;
+            out.push('$');
+            out.push('{');
+            i += 2;
+        } else if ch == '}' && param_depth > 0 {
+            param_depth -= 1;
+            out.push('}');
+            i += 1;
+        } else if param_depth > 0 && matches!(ch, ' ' | '\t') {
+            out.push('\\');
+            out.push(ch);
             i += 1;
         } else {
             if ch == SQ || ch == DQ {
@@ -1669,6 +1753,13 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
                     i = end;
                     dollar = false;
                     continue;
+                }
+                if i + 1 < n && chars[i + 1] == '{' {
+                    if let Some(end) = balanced_param_brace_end_chars(&chars, i) {
+                        i = end;
+                        dollar = false;
+                        continue;
+                    }
                 }
             }
             dollar = quote.is_none() && ch == '$';
