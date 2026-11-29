@@ -242,7 +242,7 @@ fn printf_spec_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^%(?:(%)|([-+ #0']*)(-?[0-9]+|\*)?(\.(?:[0-9]*|\*))?(?:\(([^)]*)\)T|(?:hh|h|ll|l|j|z|t|L)?([A-Za-z])))",
+            r"^%(?:(%)|([-+ #0']*)(-?[0-9]+|\*)?(\.(?:[0-9]*|\*))?(?:\(([^)]*)\)T|(hh|h|ll|l|j|z|t|L)?([A-Za-z])))",
         )
         .unwrap()
     })
@@ -1848,6 +1848,11 @@ impl<'a> ParseCtx<'a> {
             return Err(format!(
                 "shell nesting depth exceeds limit ({MAX_PARSE_DEPTH})"
             ));
+        }
+        if contains_live_prompt_transform(text) {
+            return Err(
+                "prompt expansion (@P) executes embedded substitutions and is refused".to_string(),
+            );
         }
         self.scan_depth += 1;
         let res = self.substitution_bodies_inner(text, opts);
@@ -3694,11 +3699,11 @@ impl<'a> ParseCtx<'a> {
                         .map(|m| m.as_str())
                         .unwrap_or("");
                     let lookup = if matches!(name, "@" | "*") {
-                        "__pos_all__"
+                        "__pos_all__".to_string()
                     } else {
-                        name
+                        canon_pos_key(name)
                     };
-                    if let Some(vals) = self.assigned.get(lookup) {
+                    if let Some(vals) = self.assigned.get(&lookup) {
                         let m = caps.get(0).unwrap();
                         changed = true;
                         for v in vals {
@@ -3864,15 +3869,28 @@ impl<'a> ParseCtx<'a> {
         pos_all: &[String],
         in_posix: bool,
     ) -> Result<Vec<String>, String> {
+        self.expand_shell_pos_body_dyn(body, pos_all, false, in_posix)
+    }
+
+    fn expand_shell_pos_body_dyn(
+        &mut self,
+        body: &str,
+        pos_all: &[String],
+        init_shifted_dyn: bool,
+        in_posix: bool,
+    ) -> Result<Vec<String>, String> {
         let orig_assigned = self.assigned.clone();
-        let mut pos_states: Vec<(Vec<String>, bool)> = vec![(pos_all.to_vec(), false)];
+        let mut pos_states: Vec<(Vec<String>, bool)> = vec![(pos_all.to_vec(), init_shifted_dyn)];
         let segs = split_segments(body);
         let mut acc: Vec<String> = vec![String::new()];
         let mut any_changed = false;
         let mut any_unresolved = false;
 
         let mut cond_depth = 0usize;
+        let mut loop_depth = 0usize;
         let mut case_depth = 0usize;
+        let mut c_for_depth = 0usize;
+        let mut pending_func = false;
         let mut cond_brace_stack: Vec<bool> = Vec::new();
         let mut subshell_stack: Vec<SubshellSnapshot> = Vec::new();
 
@@ -3904,6 +3922,12 @@ impl<'a> ParseCtx<'a> {
                     }
                     entry.insert(val.clone());
                 } else {
+                    if k == "IFS" && !assigned.contains_key("IFS") {
+                        assigned
+                            .entry("IFS".to_string())
+                            .or_default()
+                            .insert(" \t\n".to_string());
+                    }
                     assigned.entry(k.clone()).or_default().insert(val.clone());
                 }
             }
@@ -3927,20 +3951,28 @@ impl<'a> ParseCtx<'a> {
                 .and_then(|(a, _)| try_command_words_with_assigns(&a).ok())
                 .map(|(_, w)| w)
                 .unwrap_or_default();
-            let shape = scan_seg_control_shape(seg, case_depth, &raw_ws);
+            let shape = scan_seg_control_shape(seg, case_depth, c_for_depth, pending_func, &raw_ws);
+            pending_func = shape.pending_func_end;
 
+            cond_depth += shape.cond_opens_before_sub;
+            loop_depth += shape.loop_opens_before_sub;
+            case_depth += shape.case_opens_before_sub;
+            c_for_depth += shape.c_for_opens;
             for _ in 0..shape.open_subshells {
                 subshell_stack.push(SubshellSnapshot {
                     pos_states: pos_states.clone(),
                     assigned: self.assigned.clone(),
                     cond_depth,
+                    loop_depth,
                     case_depth,
+                    c_for_depth,
                     cond_braces: cond_brace_stack.clone(),
                 });
             }
-            cond_depth += shape.cond_opens;
-            case_depth += shape.case_opens;
-            let brace_cond = matches!(join.as_str(), "&&" | "||" | "|" | "|&")
+            cond_depth += shape.cond_opens.saturating_sub(shape.cond_opens_before_sub);
+            loop_depth += shape.loop_opens.saturating_sub(shape.loop_opens_before_sub);
+            case_depth += shape.case_opens.saturating_sub(shape.case_opens_before_sub);
+            let brace_cond = matches!(join.as_str(), "&&" | "||" | "seq" | "|" | "|&")
                 || shape.is_clause_or_func
                 || cond_depth > 0
                 || cond_brace_stack.iter().any(|&c| c);
@@ -3948,36 +3980,51 @@ impl<'a> ParseCtx<'a> {
                 cond_brace_stack.push(brace_cond);
             }
 
-            let is_pipeline_or_bg =
-                matches!(join.as_str(), "|" | "|&") || matches!(next_join, Some("|" | "|&" | "&"));
+            let is_pipeline_or_bg = matches!(join.as_str(), "|" | "|&")
+                || matches!(next_join, Some("|" | "|&" | "&" | "seq"));
             let is_conditional = cond_depth > 0
                 || cond_brace_stack.iter().any(|&c| c)
                 || shape.is_clause_or_func
-                || matches!(join.as_str(), "&&" | "||")
+                || matches!(join.as_str(), "&&" | "||" | "seq")
                 || is_pipeline_or_bg;
 
             // Record literal (non-dynamic) assignments before expanding this segment so
-            // sequential state (`IFS=";"`, `p="a/b"`, `export IFS=";"`, `printf -v IFS ";"`)
-            // is immediately visible. Dynamic assignments (`IFS=$a`, `export IFS=$1`) are
-            // recorded AFTER expansion below.
-            let (pre_assigns, pre_bare, pre_unsets) = extract_seg_assigns(seg);
-            let lit_pre: Vec<(String, bool, String)> = pre_assigns
+            // sequential state (`IFS=";"`, `export IFS=";"`, `printf -v IFS ";"`,
+            // `: "${IFS:=;}"`, `for IFS in ";"`, `declare -n r=IFS`) is immediately visible.
+            // Dynamic assignments (`IFS=$a`, `export IFS=$1`) are recorded AFTER expansion below.
+            let pre = extract_seg_assigns(seg);
+            let is_lit = |v: &str| !v.contains('$') && !v.contains('`') && !v.contains(SUB_MARK);
+            let lit_persistent: Vec<(String, bool, String)> = pre
+                .persistent
                 .iter()
-                .filter(|(_, _, v)| !v.contains('$') && !v.contains('`') && !v.contains(SUB_MARK))
+                .filter(|(_, _, v)| is_lit(v))
                 .cloned()
                 .collect();
-            let saved_prefix_assigned =
-                if !pre_bare && (!lit_pre.is_empty() || !pre_unsets.is_empty()) {
-                    Some(self.assigned.clone())
-                } else {
-                    None
-                };
-            if !lit_pre.is_empty() || !pre_unsets.is_empty() {
+            let lit_prefix: Vec<(String, bool, String)> = pre
+                .prefix
+                .iter()
+                .filter(|(_, _, v)| is_lit(v))
+                .cloned()
+                .collect();
+            if !lit_persistent.is_empty() || !pre.unsets.is_empty() {
                 apply_assigns_to(
                     &mut self.assigned,
-                    &lit_pre,
-                    &pre_unsets,
-                    pre_bare && !is_conditional,
+                    &lit_persistent,
+                    &pre.unsets,
+                    pre.is_bare && !is_conditional,
+                );
+            }
+            let saved_prefix_assigned = if !pre.persist_prefix && !lit_prefix.is_empty() {
+                Some(self.assigned.clone())
+            } else {
+                None
+            };
+            if !lit_prefix.is_empty() {
+                apply_assigns_to(
+                    &mut self.assigned,
+                    &lit_prefix,
+                    &[],
+                    pre.is_bare && !is_conditional,
                 );
             }
 
@@ -4031,45 +4078,72 @@ impl<'a> ParseCtx<'a> {
             }
 
             // Record post-expansion assignments (`IFS=$a`, `export IFS=$1`, `printf -v IFS "$a"`,
-            // and any still-dynamic `IFS=$UNKNOWN` so using `$*` later fails closed).
+            // `: "${IFS:=$a}"`, `for IFS in "$a"`, `IFS=$a eval ...`, and unresolved sentinels).
             let post_overwrite = !is_conditional && seg_variants.len() == 1;
-            let mut post_items: Vec<(String, bool, String)> = Vec::new();
+            let mut post_prefix: Vec<(String, bool, String)> = Vec::new();
+            let mut post_persistent: Vec<(String, bool, String)> = Vec::new();
             let mut post_unsets: Vec<String> = Vec::new();
             let mut all_post_bare = true;
+            let mut all_post_persist_prefix = true;
             for sv in &seg_variants {
-                let (pa, pb, pu) = extract_seg_assigns(sv);
-                if !pb {
+                let pa = extract_seg_assigns(sv);
+                if !pa.is_bare {
                     all_post_bare = false;
                 }
-                for item in pa {
-                    if !post_items.contains(&item) {
-                        post_items.push(item);
+                if !pa.persist_prefix {
+                    all_post_persist_prefix = false;
+                }
+                for item in pa.prefix {
+                    if !post_prefix.contains(&item) {
+                        post_prefix.push(item);
                     }
                 }
-                for u in pu {
+                for item in pa.persistent {
+                    if !post_persistent.contains(&item) {
+                        post_persistent.push(item);
+                    }
+                }
+                for u in pa.unsets {
                     if !post_unsets.contains(&u) {
                         post_unsets.push(u);
                     }
                 }
             }
-            if all_post_bare && (!post_items.is_empty() || !post_unsets.is_empty()) {
+            if !post_persistent.is_empty() || !post_unsets.is_empty() {
                 apply_assigns_to(
                     &mut self.assigned,
-                    &post_items,
+                    &post_persistent,
                     &post_unsets,
-                    post_overwrite,
+                    all_post_bare && post_overwrite,
+                );
+            }
+            if all_post_persist_prefix && !post_prefix.is_empty() {
+                apply_assigns_to(
+                    &mut self.assigned,
+                    &post_prefix,
+                    &[],
+                    all_post_bare && post_overwrite,
                 );
             }
 
             // Track `set -- ...` and `shift [n]` mutations on positional parameters.
-            if apply_pos_mutation(&mut pos_states, &seg_variants, is_conditional).is_err() {
+            if apply_pos_mutation(
+                &mut pos_states,
+                &seg_variants,
+                is_conditional,
+                loop_depth > 0,
+            )
+            .is_err()
+            {
                 any_unresolved = true;
                 break;
             }
 
             // Close compound scopes and subshells after processing this segment.
             cond_depth = cond_depth.saturating_sub(shape.cond_closes);
+            loop_depth = loop_depth.saturating_sub(shape.loop_closes);
             case_depth = case_depth.saturating_sub(shape.case_closes);
+            c_for_depth = c_for_depth.saturating_sub(shape.c_for_closes);
             for _ in 0..shape.close_braces {
                 cond_brace_stack.pop();
             }
@@ -4078,7 +4152,9 @@ impl<'a> ParseCtx<'a> {
                     pos_states = snap.pos_states;
                     self.assigned = snap.assigned;
                     cond_depth = snap.cond_depth;
+                    loop_depth = snap.loop_depth;
                     case_depth = snap.case_depth;
+                    c_for_depth = snap.c_for_depth;
                     cond_brace_stack = snap.cond_braces;
                 }
             }
@@ -4088,8 +4164,10 @@ impl<'a> ParseCtx<'a> {
                 for sv in &seg_variants {
                     let combined = if prefix.is_empty() {
                         sv.clone()
-                    } else if join.is_empty() || join == "\n" {
+                    } else if join.is_empty() || join == "\n" || join == "start" {
                         format!("{prefix}\n{sv}")
+                    } else if join == "seq" {
+                        format!("{prefix}; {sv}")
                     } else {
                         format!("{prefix} {join} {sv}")
                     };
@@ -4207,24 +4285,13 @@ impl<'a> ParseCtx<'a> {
                     })
                     .collect();
             }
-            // Unquoted `$@` / `$*`: respect `IFS` if assigned (preserving `\n` when `\n` is not
-            // in `IFS`, and splitting on custom `IFS` delimiters like `IFS=":"`).
+            // Unquoted `$@` / `$*`: perform IFS word splitting and, when splicing into a real
+            // shell body (`escape_dq == true`), shell-quote each resulting field so `#` / `'` in
+            // argument values can never comment out or quote-swallow subsequent tokens.
             let mut out: Vec<(usize, usize, String)> = Vec::new();
             if let Some(ivals) = ifs_vals {
                 for iv in ivals {
-                    let joined = if iv.is_empty() {
-                        elems.join(" ")
-                    } else {
-                        elems
-                            .iter()
-                            .map(|e| {
-                                e.chars()
-                                    .map(|c| if iv.contains(c) { ' ' } else { c })
-                                    .collect::<String>()
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    };
+                    let joined = ifs_split_and_format(elems, Some(iv.as_str()), escape_dq);
                     let rep = (abs_start, abs_end, joined);
                     if !out.contains(&rep) {
                         out.push(rep);
@@ -4232,11 +4299,7 @@ impl<'a> ParseCtx<'a> {
                 }
             }
             if out.is_empty() {
-                let joined = elems
-                    .iter()
-                    .map(|e| e.replace('\n', " "))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let joined = ifs_split_and_format(elems, None, escape_dq);
                 out.push((abs_start, abs_end, joined));
             }
             out
@@ -4346,11 +4409,12 @@ impl<'a> ParseCtx<'a> {
                         continue;
                     }
                     let is_indirect = caps.get(1).is_some();
-                    let mut name = caps
+                    let raw_name = caps
                         .get(2)
                         .or_else(|| caps.get(4))
-                        .map(|x| x.as_str().to_string())
-                        .unwrap_or_default();
+                        .map(|x| x.as_str())
+                        .unwrap_or("");
+                    let mut name = canon_pos_key(raw_name);
                     let mut mod_str = caps.get(3).map(|x| x.as_str().to_string());
                     let inside_dq = is_inside_dq(&working, abs_start);
                     // Handle nested `${...}` or quoted/escaped `}` inside `${...}` (`${@:-${x}}`,
@@ -4363,7 +4427,7 @@ impl<'a> ParseCtx<'a> {
                             inside_dq && in_posix,
                         ) {
                             abs_end = true_end;
-                            let prefix_len = 2 + usize::from(is_indirect) + name.len();
+                            let prefix_len = 2 + usize::from(is_indirect) + raw_name.len();
                             let mod_start = abs_start + prefix_len;
                             let inner_end = abs_end.saturating_sub(1);
                             mod_str = if mod_start < inner_end {
@@ -4405,7 +4469,7 @@ impl<'a> ParseCtx<'a> {
                                     || is_ident(target)
                                     || is_all_ascii_digits(target)
                                 {
-                                    name = target.clone();
+                                    name = canon_pos_key(target);
                                 } else {
                                     hit_cap = true;
                                     any_expanded = true;
@@ -4501,40 +4565,39 @@ impl<'a> ParseCtx<'a> {
                                         || ms.starts_with('+') =>
                                 {
                                     let has_set = !pargs.is_empty();
-                                    let has_nonnull = pargs.iter().any(|s| !s.is_empty());
+                                    // In GNU Bash, `$@`/`$*` is non-null whenever `$# > 1` (even
+                                    // if every arg is `""`); in POSIX `/bin/dash` with `IFS=""`,
+                                    // all-empty args can be null. Model both soundly.
+                                    let has_nonnull_any =
+                                        pargs.iter().any(|s| !s.is_empty()) || pargs.len() > 1;
+                                    let maybe_null = !pargs.iter().any(|s| !s.is_empty());
                                     if let Some(word) = ms
                                         .strip_prefix(":-")
                                         .or_else(|| ms.strip_prefix(":="))
                                         .or_else(|| ms.strip_prefix(":?"))
                                     {
-                                        if has_nonnull && !pos_shifted_dyn {
-                                            push_reps(
-                                                &mut reps,
-                                                format_pos_elems_all(
-                                                    pargs,
-                                                    &name,
-                                                    enclosed_dq,
-                                                    inside_dq,
-                                                    abs_start,
-                                                    abs_end,
-                                                    ifs_vals,
-                                                ),
-                                            );
-                                        } else if word.is_empty() && !has_nonnull {
-                                            push_reps(
-                                                &mut reps,
-                                                format_pos_elems_all(
-                                                    &[],
-                                                    &name,
-                                                    enclosed_dq,
-                                                    inside_dq,
-                                                    abs_start,
-                                                    abs_end,
-                                                    ifs_vals,
-                                                ),
-                                            );
-                                        } else {
-                                            if has_nonnull {
+                                        if has_nonnull_any {
+                                            if pos_shifted_dyn {
+                                                if pargs.len() <= 16 {
+                                                    for s in 0..=pargs.len() {
+                                                        push_reps(
+                                                            &mut reps,
+                                                            format_pos_elems_all(
+                                                                &pargs[s..],
+                                                                &name,
+                                                                enclosed_dq,
+                                                                inside_dq,
+                                                                abs_start,
+                                                                abs_end,
+                                                                ifs_vals,
+                                                            ),
+                                                        );
+                                                    }
+                                                } else {
+                                                    hit_cap = true;
+                                                    any_expanded = true;
+                                                }
+                                            } else {
                                                 push_reps(
                                                     &mut reps,
                                                     format_pos_elems_all(
@@ -4548,45 +4611,56 @@ impl<'a> ParseCtx<'a> {
                                                     ),
                                                 );
                                             }
-                                            // Keep script-authored `word` live (never escape `$1`/`$(...)`).
-                                            push_reps(
-                                                &mut reps,
-                                                vec![(abs_start, abs_end, word.to_string())],
-                                            );
+                                        }
+                                        if maybe_null || pos_shifted_dyn {
+                                            if word.is_empty() {
+                                                push_reps(
+                                                    &mut reps,
+                                                    format_pos_elems_all(
+                                                        &[],
+                                                        &name,
+                                                        enclosed_dq,
+                                                        inside_dq,
+                                                        abs_start,
+                                                        abs_end,
+                                                        ifs_vals,
+                                                    ),
+                                                );
+                                            } else {
+                                                // Keep script-authored `word` live.
+                                                push_reps(
+                                                    &mut reps,
+                                                    vec![(abs_start, abs_end, word.to_string())],
+                                                );
+                                            }
                                         }
                                     } else if let Some(word) = ms
                                         .strip_prefix('-')
                                         .or_else(|| ms.strip_prefix('='))
                                         .or_else(|| ms.strip_prefix('?'))
                                     {
-                                        if has_set && !pos_shifted_dyn {
-                                            push_reps(
-                                                &mut reps,
-                                                format_pos_elems_all(
-                                                    pargs,
-                                                    &name,
-                                                    enclosed_dq,
-                                                    inside_dq,
-                                                    abs_start,
-                                                    abs_end,
-                                                    ifs_vals,
-                                                ),
-                                            );
-                                        } else if word.is_empty() && !has_set {
-                                            push_reps(
-                                                &mut reps,
-                                                format_pos_elems_all(
-                                                    &[],
-                                                    &name,
-                                                    enclosed_dq,
-                                                    inside_dq,
-                                                    abs_start,
-                                                    abs_end,
-                                                    ifs_vals,
-                                                ),
-                                            );
-                                        } else {
-                                            if has_set {
+                                        if has_set {
+                                            if pos_shifted_dyn {
+                                                if pargs.len() <= 16 {
+                                                    for s in 0..=pargs.len() {
+                                                        push_reps(
+                                                            &mut reps,
+                                                            format_pos_elems_all(
+                                                                &pargs[s..],
+                                                                &name,
+                                                                enclosed_dq,
+                                                                inside_dq,
+                                                                abs_start,
+                                                                abs_end,
+                                                                ifs_vals,
+                                                            ),
+                                                        );
+                                                    }
+                                                } else {
+                                                    hit_cap = true;
+                                                    any_expanded = true;
+                                                }
+                                            } else {
                                                 push_reps(
                                                     &mut reps,
                                                     format_pos_elems_all(
@@ -4600,19 +4674,36 @@ impl<'a> ParseCtx<'a> {
                                                     ),
                                                 );
                                             }
-                                            push_reps(
-                                                &mut reps,
-                                                vec![(abs_start, abs_end, word.to_string())],
-                                            );
+                                        }
+                                        if !has_set || pos_shifted_dyn {
+                                            if word.is_empty() {
+                                                push_reps(
+                                                    &mut reps,
+                                                    format_pos_elems_all(
+                                                        &[],
+                                                        &name,
+                                                        enclosed_dq,
+                                                        inside_dq,
+                                                        abs_start,
+                                                        abs_end,
+                                                        ifs_vals,
+                                                    ),
+                                                );
+                                            } else {
+                                                push_reps(
+                                                    &mut reps,
+                                                    vec![(abs_start, abs_end, word.to_string())],
+                                                );
+                                            }
                                         }
                                     } else if let Some(word) = ms.strip_prefix(":+") {
-                                        if has_nonnull {
+                                        if has_nonnull_any {
                                             push_reps(
                                                 &mut reps,
                                                 vec![(abs_start, abs_end, word.to_string())],
                                             );
                                         }
-                                        if !has_nonnull || pos_shifted_dyn {
+                                        if maybe_null || pos_shifted_dyn {
                                             push_reps(
                                                 &mut reps,
                                                 format_pos_elems_all(
@@ -4883,18 +4974,40 @@ impl<'a> ParseCtx<'a> {
                                             })
                                             .collect();
                                         if let Some(tv) = transformed {
-                                            push_reps(
-                                                &mut reps,
-                                                format_pos_elems_all(
-                                                    &tv,
-                                                    &name,
-                                                    enclosed_dq,
-                                                    inside_dq,
-                                                    abs_start,
-                                                    abs_end,
-                                                    ifs_vals,
-                                                ),
-                                            );
+                                            if pos_shifted_dyn {
+                                                if tv.len() <= 16 {
+                                                    for s in 0..=tv.len() {
+                                                        push_reps(
+                                                            &mut reps,
+                                                            format_pos_elems_all(
+                                                                &tv[s..],
+                                                                &name,
+                                                                enclosed_dq,
+                                                                inside_dq,
+                                                                abs_start,
+                                                                abs_end,
+                                                                ifs_vals,
+                                                            ),
+                                                        );
+                                                    }
+                                                } else {
+                                                    hit_cap = true;
+                                                    any_expanded = true;
+                                                }
+                                            } else {
+                                                push_reps(
+                                                    &mut reps,
+                                                    format_pos_elems_all(
+                                                        &tv,
+                                                        &name,
+                                                        enclosed_dq,
+                                                        inside_dq,
+                                                        abs_start,
+                                                        abs_end,
+                                                        ifs_vals,
+                                                    ),
+                                                );
+                                            }
                                         } else {
                                             // Fail closed whenever a positional array modifier
                                             // cannot be evaluated soundly.
@@ -5096,7 +5209,10 @@ impl<'a> ParseCtx<'a> {
                         raw_alt_words.push(String::new());
                     }
                     let ifs_vals = self.assigned.get("IFS");
-                    if keep_cands && !cands.is_empty() && !inside_dq && ifs_is_unresolved(ifs_vals)
+                    if !inside_dq
+                        && ifs_is_unresolved(ifs_vals)
+                        && ((keep_cands && !cands.is_empty())
+                            || raw_alt_words.iter().any(|w| !w.is_empty()))
                     {
                         hit_cap = true;
                         any_expanded = true;
@@ -5105,16 +5221,12 @@ impl<'a> ParseCtx<'a> {
                         if escape_dq && inside_dq {
                             vec![escape_for_dq(v)]
                         } else if !inside_dq {
+                            let one = [v.to_string()];
                             if let Some(ivals) = ifs_vals {
                                 let mut res = Vec::new();
                                 for iv in ivals {
-                                    let s = if iv.is_empty() {
-                                        v.to_string()
-                                    } else {
-                                        v.chars()
-                                            .map(|c| if iv.contains(c) { ' ' } else { c })
-                                            .collect()
-                                    };
+                                    let s =
+                                        ifs_split_and_format(&one, Some(iv.as_str()), escape_dq);
                                     if !res.contains(&s) {
                                         res.push(s);
                                     }
@@ -5123,7 +5235,7 @@ impl<'a> ParseCtx<'a> {
                                     return res;
                                 }
                             }
-                            vec![v.replace('\n', " ")]
+                            vec![ifs_split_and_format(&one, None, escape_dq)]
                         } else {
                             vec![v.to_string()]
                         }
@@ -5252,8 +5364,8 @@ impl<'a> ParseCtx<'a> {
                 if !self.pos_states.is_empty() {
                     let states = self.pos_states.clone();
                     for b in &bodies {
-                        for (pv, _) in &states {
-                            match self.expand_shell_pos_body(b, pv, outer_posix) {
+                        for (pv, sd) in &states {
+                            match self.expand_shell_pos_body_dyn(b, pv, *sd, outer_posix) {
                                 Ok(exp) => extra.extend(exp),
                                 Err(_) => extra.push(UNRESOLVED.to_string()),
                             }
@@ -5287,7 +5399,8 @@ impl<'a> ParseCtx<'a> {
         let ws = peel_shell(ws);
         let head = basename(&ws[0]);
         if matches!(head, "source" | ".") && ws.len() > 1 {
-            return Some(ws[1].clone());
+            let idx = if ws[1] == "--" && ws.len() > 2 { 2 } else { 1 };
+            return Some(ws[idx].clone());
         }
         if SHELLS.contains(&head) && stdin_kind(&ws).is_none() && self.inner_body(&ws).is_none() {
             let inv = parse_shell_invocation(&ws);
@@ -5486,12 +5599,19 @@ impl<'a> ParseCtx<'a> {
             self.pos_states = init_pos_states.clone();
             let mut flow_assigned = init_flow_assigned.clone();
             let mut flow_cond_depth = 0usize;
+            let mut flow_loop_depth = 0usize;
             let mut flow_case_depth = 0usize;
+            let mut flow_c_for_depth = 0usize;
+            let mut flow_pending_func = false;
+            let mut pipe_started_cond = false;
             let mut flow_cond_braces: Vec<bool> = Vec::new();
-            let mut flow_group_outs: Vec<(Vec<(String, bool)>, bool)> = Vec::new();
+            let mut flow_group_outs: Vec<GroupOutFrame> = Vec::new();
             let mut flow_subshells: Vec<SubshellSnapshot> = Vec::new();
 
             for (idx, (join, seg, args, seg_redirs)) in parsed.iter().enumerate() {
+                if !matches!(join.as_str(), "|" | "|&") {
+                    pipe_started_cond = matches!(join.as_str(), "&&" | "||" | "seq");
+                }
                 let (seg_assigns, ws) = try_command_words_with_assigns(args)?;
                 let prev_info = if join == "|" {
                     pipes
@@ -5534,10 +5654,17 @@ impl<'a> ParseCtx<'a> {
                 let mut own_fd0: Vec<(String, bool)> = Vec::new();
                 let mut own_extra_fds: HashMap<RedirFd, Vec<(String, bool)>> = HashMap::new();
                 let mut writes: Vec<(String, String)> = Vec::new();
+                let mut redirects_stdout = false;
                 let mut unread = false;
                 let mut missing_heredoc = false;
 
                 for (fd, op, target) in seg_redirs {
+                    if fd.is_stdout_or_amp()
+                        && !matches!(op.as_str(), "<<" | "<<-" | "<<<" | "<" | "<>" | "<&")
+                        && !(op == ">&" && target == "1")
+                    {
+                        redirects_stdout = true;
+                    }
                     let src = if matches!(op.as_str(), "<<" | "<<-") {
                         let item = if stray.is_empty() && k_doc < docs.len() {
                             vec![(docs[k_doc].2.clone(), true)]
@@ -5621,11 +5748,76 @@ impl<'a> ParseCtx<'a> {
                 }
 
                 let next_join = parsed.get(idx + 1).map(|p| p.0.as_str());
-                let flow_shape = scan_seg_control_shape(seg, flow_case_depth, &ws);
-                let group_opens = flow_shape.open_braces + flow_shape.open_subshells;
+                let flow_shape = scan_seg_control_shape(
+                    seg,
+                    flow_case_depth,
+                    flow_c_for_depth,
+                    flow_pending_func,
+                    &ws,
+                );
+                flow_pending_func = flow_shape.pending_func_end;
+                let flow_cond_before = flow_cond_depth;
                 let group_closes = flow_shape.close_braces + flow_shape.close_subshells;
-                for _ in 0..group_opens {
-                    flow_group_outs.push((Vec::new(), false));
+
+                // Track subshell/conditional/loop scope BEFORE group stdout recording so each
+                // `GroupOutFrame` knows whether it is a function body or conditionally executed.
+                flow_cond_depth += flow_shape.cond_opens_before_sub;
+                flow_loop_depth += flow_shape.loop_opens_before_sub;
+                flow_case_depth += flow_shape.case_opens_before_sub;
+                flow_c_for_depth += flow_shape.c_for_opens;
+                for _ in 0..flow_shape.open_subshells {
+                    flow_subshells.push(SubshellSnapshot {
+                        pos_states: self.pos_states.clone(),
+                        assigned: flow_assigned.clone(),
+                        cond_depth: flow_cond_depth,
+                        loop_depth: flow_loop_depth,
+                        case_depth: flow_case_depth,
+                        c_for_depth: flow_c_for_depth,
+                        cond_braces: flow_cond_braces.clone(),
+                    });
+                }
+                flow_cond_depth += flow_shape
+                    .cond_opens
+                    .saturating_sub(flow_shape.cond_opens_before_sub);
+                flow_loop_depth += flow_shape
+                    .loop_opens
+                    .saturating_sub(flow_shape.loop_opens_before_sub);
+                flow_case_depth += flow_shape
+                    .case_opens
+                    .saturating_sub(flow_shape.case_opens_before_sub);
+                let flow_brace_cond = matches!(join.as_str(), "&&" | "||" | "seq" | "|" | "|&")
+                    || flow_shape.is_clause_or_func
+                    || flow_cond_depth > 0
+                    || flow_cond_braces.iter().any(|&c| c);
+                for _ in 0..flow_shape.open_braces {
+                    flow_cond_braces.push(flow_brace_cond);
+                }
+                let flow_pipe_or_bg = matches!(join.as_str(), "|" | "|&")
+                    || matches!(next_join, Some("|" | "|&" | "&" | "seq"));
+                let flow_is_cond = flow_cond_depth > 0
+                    || flow_cond_braces.iter().any(|&c| c)
+                    || flow_shape.is_clause_or_func
+                    || matches!(join.as_str(), "&&" | "||" | "seq")
+                    || flow_pipe_or_bg;
+
+                for &(is_fn, cond_delta) in &flow_shape.open_groups {
+                    let parent_base_cond = flow_group_outs
+                        .last()
+                        .map(|p| p.base_cond_depth)
+                        .unwrap_or(0);
+                    let opened_cond = pipe_started_cond
+                        || matches!(join.as_str(), "&&" | "||" | "seq" | "|" | "|&")
+                        || matches!(next_join, Some("&" | "seq"))
+                        || flow_shape.is_clause_or_func
+                        || (flow_cond_before + cond_delta) > parent_base_cond;
+                    flow_group_outs.push(GroupOutFrame {
+                        chunks: Vec::new(),
+                        any_blind: false,
+                        is_func_def: is_fn,
+                        opened_cond,
+                        base_cond_depth: flow_cond_before + cond_delta,
+                        base_brace_len: flow_cond_braces.len(),
+                    });
                 }
 
                 let (mut out, mut out_blind) = if let Some(data) = echo_data(&ws) {
@@ -5669,40 +5861,149 @@ impl<'a> ParseCtx<'a> {
                 let pipes_next = matches!(next_join, Some("|" | "|&"));
                 if !flow_group_outs.is_empty()
                     && !is_bare_closer
+                    && !redirects_stdout
                     && writes.is_empty()
                     && !pipes_next
                 {
-                    if let Some((ref mut g_out, ref mut g_blind)) = flow_group_outs.last_mut() {
-                        if !out.is_empty() {
-                            g_out.extend(out.iter().cloned());
-                            *g_blind |= out_blind;
-                        } else if !ws.is_empty()
-                            && !matches!(head, "set" | "shift" | "unset" | ":" | "true" | "false")
-                            && !DECLARERS.contains(&head)
-                        {
-                            *g_blind |= out_blind;
+                    if let Some(frame) = flow_group_outs.last_mut() {
+                        if !frame.is_func_def {
+                            let is_opt = flow_cond_depth > frame.base_cond_depth
+                                || pipe_started_cond
+                                || matches!(join.as_str(), "&&" | "||" | "seq")
+                                || matches!(next_join, Some("&" | "seq"))
+                                || flow_shape.is_clause_or_func
+                                || (flow_cond_braces.len() > frame.base_brace_len
+                                    && flow_cond_braces[frame.base_brace_len..].iter().any(|&c| c));
+                            if !out.is_empty() {
+                                for (t, a) in &out {
+                                    if !t.is_empty() {
+                                        frame.chunks.push((t.clone(), *a, is_opt));
+                                    }
+                                }
+                                frame.any_blind |= out_blind;
+                            } else if !ws.is_empty()
+                                && !matches!(
+                                    head,
+                                    "set" | "shift" | "unset" | ":" | "true" | "false"
+                                )
+                                && !DECLARERS.contains(&head)
+                            {
+                                frame.any_blind |= out_blind;
+                            }
                         }
                     }
                 }
                 if group_closes > 0 {
                     for _ in 0..group_closes {
-                        if let Some((g_out, g_blind)) = flow_group_outs.pop() {
-                            if !g_out.is_empty() {
-                                let combined: String =
-                                    g_out.iter().map(|(t, _)| t.as_str()).collect();
-                                let all_arm = g_out.iter().all(|(_, a)| *a);
-                                out = vec![(combined, all_arm)];
-                                out_blind = g_blind;
+                        if let Some(frame) = flow_group_outs.pop() {
+                            let mut frame_can_be_empty = false;
+                            if frame.is_func_def {
+                                out = Vec::new();
+                                out_blind = false;
+                            } else if !frame.chunks.is_empty() {
+                                let opt_indices: Vec<usize> = frame
+                                    .chunks
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(
+                                        |(ci, (_, _, is_opt))| {
+                                            if *is_opt {
+                                                Some(ci)
+                                            } else {
+                                                None
+                                            }
+                                        },
+                                    )
+                                    .collect();
+                                if opt_indices.is_empty() {
+                                    let combined: String =
+                                        frame.chunks.iter().map(|(t, _, _)| t.as_str()).collect();
+                                    let all_arm = frame.chunks.iter().all(|(_, a, _)| *a);
+                                    out = vec![(combined, all_arm)];
+                                    out_blind = frame.any_blind;
+                                } else if opt_indices.len() <= 4 {
+                                    let mut variants: Vec<(String, bool)> = Vec::new();
+                                    let total_masks = 1usize << opt_indices.len();
+                                    for mask in 0..total_masks {
+                                        let mut buf = String::new();
+                                        let mut all_arm = true;
+                                        let mut opt_bit = 0usize;
+                                        for (t, a, is_opt) in &frame.chunks {
+                                            let include = if *is_opt {
+                                                let bit = (mask >> opt_bit) & 1 == 1;
+                                                opt_bit += 1;
+                                                bit
+                                            } else {
+                                                true
+                                            };
+                                            if include {
+                                                buf.push_str(t);
+                                                all_arm &= *a;
+                                            }
+                                        }
+                                        if buf.is_empty() {
+                                            frame_can_be_empty = true;
+                                        } else if !variants.iter().any(|(v, _)| v == &buf) {
+                                            variants.push((buf, all_arm));
+                                        }
+                                    }
+                                    out = variants;
+                                    out_blind = frame.any_blind;
+                                } else {
+                                    let mut variants: Vec<(String, bool)> = Vec::new();
+                                    let full: String =
+                                        frame.chunks.iter().map(|(t, _, _)| t.as_str()).collect();
+                                    let full_arm = frame.chunks.iter().all(|(_, a, _)| *a);
+                                    if !full.is_empty() {
+                                        variants.push((full, full_arm));
+                                    }
+                                    let uncond: String = frame
+                                        .chunks
+                                        .iter()
+                                        .filter(|(_, _, is_opt)| !*is_opt)
+                                        .map(|(t, _, _)| t.as_str())
+                                        .collect();
+                                    let uncond_arm = frame
+                                        .chunks
+                                        .iter()
+                                        .filter(|(_, _, is_opt)| !*is_opt)
+                                        .all(|(_, a, _)| *a);
+                                    if uncond.is_empty() {
+                                        frame_can_be_empty = true;
+                                    } else if !variants.iter().any(|(v, _)| v == &uncond) {
+                                        variants.push((uncond, uncond_arm));
+                                    }
+                                    variants.push((UNRESOLVED.to_string(), false));
+                                    out = variants;
+                                    out_blind = true;
+                                }
                             } else if is_bare_closer {
                                 out = Vec::new();
-                                out_blind = g_blind;
+                                out_blind = frame.any_blind;
                             }
-                            if !flow_group_outs.is_empty() && writes.is_empty() && !pipes_next {
-                                if let Some((ref mut p_out, ref mut p_blind)) =
-                                    flow_group_outs.last_mut()
-                                {
-                                    p_out.extend(out.iter().cloned());
-                                    *p_blind |= out_blind;
+                            if !frame.is_func_def
+                                && !flow_group_outs.is_empty()
+                                && !redirects_stdout
+                                && writes.is_empty()
+                                && !pipes_next
+                            {
+                                if let Some(parent) = flow_group_outs.last_mut() {
+                                    if !parent.is_func_def {
+                                        let prop_opt = frame.opened_cond
+                                            || frame_can_be_empty
+                                            || out.len() > 1
+                                            || flow_cond_depth > parent.base_cond_depth
+                                            || (flow_cond_braces.len() > parent.base_brace_len
+                                                && flow_cond_braces[parent.base_brace_len..]
+                                                    .iter()
+                                                    .any(|&c| c));
+                                        for (t, a) in &out {
+                                            if !t.is_empty() {
+                                                parent.chunks.push((t.clone(), *a, prop_opt));
+                                            }
+                                        }
+                                        parent.any_blind |= out_blind;
+                                    }
                                 }
                             }
                         }
@@ -5780,10 +6081,11 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
                 if let Some(k) = kind {
-                    let mut stdin_pos_all: Option<Vec<String>> = None;
+                    let mut stdin_pos_states: Vec<(Vec<String>, bool)> = Vec::new();
                     if matches!(k, "shell" | "posix_shell") && !ws.is_empty() {
                         let sh_ws = peel_shell(&ws);
-                        if SHELLS.contains(&basename(&sh_ws[0])) {
+                        let sh_head = basename(&sh_ws[0]);
+                        if SHELLS.contains(&sh_head) {
                             let inv = parse_shell_invocation(&sh_ws);
                             if inv.from_stdin || (!inv.has_c && inv.operand_idx >= sh_ws.len()) {
                                 let mut pa = vec![sh_ws[0].replace(QNL, "\n")];
@@ -5796,14 +6098,55 @@ impl<'a> ParseCtx<'a> {
                                         pa.push(val.replace(QNL, "\n"));
                                     }
                                 }
-                                stdin_pos_all = Some(pa);
+                                stdin_pos_states.push((pa, false));
+                            } else if !inv.has_c
+                                && inv.operand_idx < sh_ws.len()
+                                && is_stdin_path(&sh_ws[inv.operand_idx])
+                            {
+                                let pa: Vec<String> = sh_ws[inv.operand_idx..]
+                                    .iter()
+                                    .map(|v| v.replace(QNL, "\n"))
+                                    .collect();
+                                for (pos_i, val) in pa.iter().enumerate() {
+                                    if pos_i > 0 {
+                                        let clean = val.replace('\n', " ");
+                                        self.assign(&pos_i.to_string(), clean.clone());
+                                        self.assign("__pos_all__", clean);
+                                    }
+                                }
+                                stdin_pos_states.push((pa, false));
+                            }
+                        } else if matches!(sh_head, "source" | ".") && sh_ws.len() > 1 {
+                            let op_idx = if sh_ws[1] == "--" && sh_ws.len() > 2 {
+                                2
+                            } else {
+                                1
+                            };
+                            if is_stdin_path(&sh_ws[op_idx]) {
+                                if op_idx + 1 < sh_ws.len() {
+                                    let pa: Vec<String> = sh_ws[op_idx..]
+                                        .iter()
+                                        .map(|v| v.replace(QNL, "\n"))
+                                        .collect();
+                                    stdin_pos_states.push((pa, false));
+                                    if sh_head == "." && self.in_posix_sh {
+                                        stdin_pos_states.extend(self.pos_states.iter().cloned());
+                                    }
+                                } else if !self.pos_states.is_empty() {
+                                    stdin_pos_states.extend(self.pos_states.iter().cloned());
+                                } else {
+                                    stdin_pos_states
+                                        .push((vec![sh_ws[op_idx].replace(QNL, "\n")], false));
+                                }
                             }
                         }
                     }
                     for (t, a) in &stdin {
                         feeds.push((k, t.clone(), *a));
-                        if let Some(pa) = stdin_pos_all.as_deref() {
-                            for exp in self.expand_shell_pos_body(t, pa, k == "posix_shell")? {
+                        for (pa, sd) in &stdin_pos_states {
+                            for exp in
+                                self.expand_shell_pos_body_dyn(t, pa, *sd, k == "posix_shell")?
+                            {
                                 feeds.push((k, exp, *a));
                             }
                         }
@@ -5812,10 +6155,13 @@ impl<'a> ParseCtx<'a> {
                         let combined: String = stdin.iter().map(|(t, _)| t.as_str()).collect();
                         let all_arm = stdin.iter().all(|(_, a)| *a);
                         feeds.push((k, combined.clone(), all_arm));
-                        if let Some(pa) = stdin_pos_all.as_deref() {
-                            for exp in
-                                self.expand_shell_pos_body(&combined, pa, k == "posix_shell")?
-                            {
+                        for (pa, sd) in &stdin_pos_states {
+                            for exp in self.expand_shell_pos_body_dyn(
+                                &combined,
+                                pa,
+                                *sd,
+                                k == "posix_shell",
+                            )? {
                                 feeds.push((k, exp, all_arm));
                             }
                         }
@@ -5824,33 +6170,62 @@ impl<'a> ParseCtx<'a> {
                 if let Some(script) = self.script_operand(&ws) {
                     if !is_stdin_path(&script) {
                         let sh_ws = peel_shell(&ws);
-                        let script_kind = if is_posix_shell_head(basename(&sh_ws[0])) {
+                        let sh_head = basename(&sh_ws[0]);
+                        let script_kind = if is_posix_shell_head(sh_head)
+                            || (sh_head == "." && self.in_posix_sh)
+                        {
                             "posix_shell"
                         } else {
                             "shell"
                         };
-                        let script_pos_all: Option<Vec<String>> =
-                            if SHELLS.contains(&basename(&sh_ws[0])) {
-                                let inv = parse_shell_invocation(&sh_ws);
-                                if !inv.has_c && !inv.from_stdin && inv.operand_idx < sh_ws.len() {
-                                    Some(
-                                        sh_ws[inv.operand_idx..]
-                                            .iter()
-                                            .map(|v| v.replace(QNL, "\n"))
-                                            .collect(),
-                                    )
-                                } else {
-                                    None
-                                }
+                        let mut script_pos_states: Vec<(Vec<String>, bool)> = Vec::new();
+                        if SHELLS.contains(&sh_head) {
+                            let inv = parse_shell_invocation(&sh_ws);
+                            if !inv.has_c && !inv.from_stdin && inv.operand_idx < sh_ws.len() {
+                                script_pos_states.push((
+                                    sh_ws[inv.operand_idx..]
+                                        .iter()
+                                        .map(|v| v.replace(QNL, "\n"))
+                                        .collect(),
+                                    false,
+                                ));
+                            }
+                        } else if matches!(sh_head, "source" | ".") && sh_ws.len() > 1 {
+                            let op_idx = if sh_ws[1] == "--" && sh_ws.len() > 2 {
+                                2
                             } else {
-                                None
+                                1
                             };
+                            if op_idx + 1 < sh_ws.len() {
+                                script_pos_states.push((
+                                    sh_ws[op_idx..]
+                                        .iter()
+                                        .map(|v| v.replace(QNL, "\n"))
+                                        .collect(),
+                                    false,
+                                ));
+                                if sh_head == "." && self.in_posix_sh {
+                                    script_pos_states.extend(self.pos_states.iter().cloned());
+                                }
+                            } else if !self.pos_states.is_empty() {
+                                script_pos_states.extend(self.pos_states.iter().cloned());
+                            } else {
+                                script_pos_states
+                                    .push((vec![sh_ws[op_idx].replace(QNL, "\n")], false));
+                            }
+                        } else if sh_ws[0].contains('/') {
+                            script_pos_states.push((
+                                sh_ws.iter().map(|v| v.replace(QNL, "\n")).collect(),
+                                false,
+                            ));
+                        }
                         for (t, a) in self.file_texts(&script, &local) {
                             feeds.push((script_kind, t.clone(), a));
-                            if let Some(pa) = script_pos_all.as_deref() {
-                                for exp in self.expand_shell_pos_body(
+                            for (pa, sd) in &script_pos_states {
+                                for exp in self.expand_shell_pos_body_dyn(
                                     &t,
                                     pa,
+                                    *sd,
                                     script_kind == "posix_shell",
                                 )? {
                                     feeds.push((script_kind, exp, a));
@@ -5861,10 +6236,11 @@ impl<'a> ParseCtx<'a> {
                             if let Some(fd_entries) = fds.get(&RedirFd::Num(fd_num)) {
                                 for (t, a) in fd_entries {
                                     feeds.push((script_kind, t.clone(), *a));
-                                    if let Some(pa) = script_pos_all.as_deref() {
-                                        for exp in self.expand_shell_pos_body(
+                                    for (pa, sd) in &script_pos_states {
+                                        for exp in self.expand_shell_pos_body_dyn(
                                             t,
                                             pa,
+                                            *sd,
                                             script_kind == "posix_shell",
                                         )? {
                                             feeds.push((script_kind, exp, *a));
@@ -5910,34 +6286,9 @@ impl<'a> ParseCtx<'a> {
                     feeds.push(("shell", line, false));
                 }
 
-                // Track subshell/conditional scope and assignments (`IFS=...`, `export IFS=...`,
-                // `printf -v IFS ...`) for top-level `set --` / `shift` positional tracking.
-                for _ in 0..flow_shape.open_subshells {
-                    flow_subshells.push(SubshellSnapshot {
-                        pos_states: self.pos_states.clone(),
-                        assigned: flow_assigned.clone(),
-                        cond_depth: flow_cond_depth,
-                        case_depth: flow_case_depth,
-                        cond_braces: flow_cond_braces.clone(),
-                    });
-                }
-                flow_cond_depth += flow_shape.cond_opens;
-                flow_case_depth += flow_shape.case_opens;
-                let flow_brace_cond = matches!(join.as_str(), "&&" | "||" | "|" | "|&")
-                    || flow_shape.is_clause_or_func
-                    || flow_cond_depth > 0
-                    || flow_cond_braces.iter().any(|&c| c);
-                for _ in 0..flow_shape.open_braces {
-                    flow_cond_braces.push(flow_brace_cond);
-                }
-                let flow_pipe_or_bg = matches!(join.as_str(), "|" | "|&")
-                    || matches!(next_join, Some("|" | "|&" | "&"));
-                let flow_is_cond = flow_cond_depth > 0
-                    || flow_cond_braces.iter().any(|&c| c)
-                    || flow_shape.is_clause_or_func
-                    || matches!(join.as_str(), "&&" | "||")
-                    || flow_pipe_or_bg;
-
+                // Track assignments (`IFS=...`, `export IFS=...`, `printf -v IFS ...`,
+                // `: "${IFS:=;}"`, `for IFS in ";"`, `declare -n r=IFS`, `IFS=";" eval ...`)
+                // for top-level `set --` / `shift` positional tracking.
                 let apply_flow_assigns =
                     |map: &mut BTreeMap<String, BTreeSet<String>>,
                      items: &[(String, bool, String)],
@@ -5965,6 +6316,11 @@ impl<'a> ParseCtx<'a> {
                                 }
                                 entry.insert(val.clone());
                             } else {
+                                if k == "IFS" && !map.contains_key("IFS") {
+                                    map.entry("IFS".to_string())
+                                        .or_default()
+                                        .insert(" \t\n".to_string());
+                                }
                                 map.entry(k.clone()).or_default().insert(val.clone());
                             }
                         }
@@ -5979,34 +6335,55 @@ impl<'a> ParseCtx<'a> {
                         }
                     };
 
-                let (pre_fa, pre_fbare, pre_funsets) = extract_seg_assigns(seg);
-                let lit_pre_fa: Vec<(String, bool, String)> = pre_fa
+                let pre = extract_seg_assigns(seg);
+                let is_lit =
+                    |v: &str| !v.contains('$') && !v.contains('`') && !v.contains(SUB_MARK);
+                let lit_persistent: Vec<(String, bool, String)> = pre
+                    .persistent
                     .iter()
-                    .filter(|(_, _, v)| {
-                        !v.contains('$') && !v.contains('`') && !v.contains(SUB_MARK)
-                    })
+                    .filter(|(_, _, v)| is_lit(v))
                     .cloned()
                     .collect();
-                for (k, _, val) in &lit_pre_fa {
+                let lit_prefix: Vec<(String, bool, String)> = pre
+                    .prefix
+                    .iter()
+                    .filter(|(_, _, v)| is_lit(v))
+                    .cloned()
+                    .collect();
+                for (k, _, val) in &lit_persistent {
                     self.assign(k, val.clone());
                 }
-                let saved_prefix_flow_assigned =
-                    if !pre_fbare && (!lit_pre_fa.is_empty() || !pre_funsets.is_empty()) {
-                        Some(flow_assigned.clone())
-                    } else {
-                        None
-                    };
-                if !lit_pre_fa.is_empty() || !pre_funsets.is_empty() {
+                if pre.persist_prefix {
+                    for (k, _, val) in &lit_prefix {
+                        self.assign(k, val.clone());
+                    }
+                }
+                if !lit_persistent.is_empty() || !pre.unsets.is_empty() {
                     apply_flow_assigns(
                         &mut flow_assigned,
-                        &lit_pre_fa,
-                        &pre_funsets,
-                        pre_fbare && !flow_is_cond,
+                        &lit_persistent,
+                        &pre.unsets,
+                        pre.is_bare && !flow_is_cond,
                     );
                 }
-                let seg_has_dyn_assign = pre_fa
+                let saved_prefix_flow_assigned = if !pre.persist_prefix && !lit_prefix.is_empty() {
+                    Some(flow_assigned.clone())
+                } else {
+                    None
+                };
+                if !lit_prefix.is_empty() {
+                    apply_flow_assigns(
+                        &mut flow_assigned,
+                        &lit_prefix,
+                        &[],
+                        pre.is_bare && !flow_is_cond,
+                    );
+                }
+                let seg_has_dyn_assign = pre
+                    .prefix
                     .iter()
-                    .any(|(_, _, v)| v.contains('$') || v.contains('`') || v.contains(SUB_MARK));
+                    .chain(pre.persistent.iter())
+                    .any(|(_, _, v)| !is_lit(v));
                 let seg_has_pos_ref = (seg.contains('$') || seg.contains('`'))
                     && (seg_has_dyn_assign
                         || seg.contains("$@")
@@ -6014,6 +6391,7 @@ impl<'a> ParseCtx<'a> {
                         || seg.contains("$*")
                         || seg.contains("${*")
                         || seg.contains("${!")
+                        || seg.contains("${0")
                         || (1..=9).any(|d| {
                             seg.contains(&format!("${d}")) || seg.contains(&format!("${{{d}"))
                         }));
@@ -6038,7 +6416,7 @@ impl<'a> ParseCtx<'a> {
                                     if !pos_state_variants.contains(&exp) {
                                         pos_state_variants.push(exp.clone());
                                     }
-                                    if !is_set_or_shift && !pre_fbare {
+                                    if !is_set_or_shift && !pre.is_bare {
                                         feeds.push(("shell", exp, false));
                                     }
                                 }
@@ -6052,47 +6430,168 @@ impl<'a> ParseCtx<'a> {
                     self.assigned = saved_self_assigned;
                     raw_res?;
                 }
+                // Propagate active top-level positional parameters (`set -- ...`) into command
+                // and process substitutions (`x=$(rm "$1" "$2")`, `cat <(rm "$1" "$2")`).
+                if !self.pos_states.is_empty() && seg.contains(SUB_MARK) {
+                    let states = self.pos_states.clone();
+                    let is_px = self.in_posix_sh;
+                    let mut sub_queue: Vec<(usize, usize)> = Vec::new();
+                    let mut sub_seen: BTreeSet<usize> = BTreeSet::new();
+                    for caps in sub_mark_re().captures_iter(seg) {
+                        if let Ok(k) = caps[1].parse::<usize>() {
+                            if sub_seen.insert(k) {
+                                sub_queue.push((k, 0));
+                            }
+                        }
+                    }
+                    let mut sub_outputs: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+                    let saved_self_assigned =
+                        std::mem::replace(&mut self.assigned, flow_assigned.clone());
+                    let mut sub_res: Result<(), String> = Ok(());
+                    let mut q_idx = 0usize;
+                    while q_idx < sub_queue.len() {
+                        let (k, depth) = sub_queue[q_idx];
+                        q_idx += 1;
+                        let Some(sub_text) = self.sub_texts.get(k).cloned() else {
+                            continue;
+                        };
+                        if depth < 4 && sub_text.contains(SUB_MARK) {
+                            for caps in sub_mark_re().captures_iter(&sub_text) {
+                                if let Ok(nk) = caps[1].parse::<usize>() {
+                                    if sub_seen.insert(nk) {
+                                        sub_queue.push((nk, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                        if sub_text.contains('$') || sub_text.contains('`') {
+                            for (pv, sd) in &states {
+                                match self.expand_shell_pos_body_dyn(&sub_text, pv, *sd, is_px) {
+                                    Ok(exps) => {
+                                        for exp in exps {
+                                            if let Some(printed) = self.printed(&exp) {
+                                                let entry = sub_outputs.entry(k).or_default();
+                                                if !entry.contains(&printed) {
+                                                    entry.push(printed);
+                                                }
+                                            }
+                                            feeds.push(("shell", exp, false));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        sub_res = Err(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if sub_res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    self.assigned = saved_self_assigned;
+                    sub_res?;
+                    if !sub_outputs.is_empty() {
+                        let mut sub_assign_items: Vec<(String, bool, String)> = Vec::new();
+                        for (k_var, append, v_raw) in pre.prefix.iter().chain(pre.persistent.iter())
+                        {
+                            if let Some(rest) = v_raw.strip_prefix(SUB_MARK) {
+                                if let Some(digits) = rest.strip_suffix('_') {
+                                    if let Ok(sub_k) = digits.parse::<usize>() {
+                                        if let Some(vals) = sub_outputs.get(&sub_k) {
+                                            for val in vals {
+                                                self.assign(k_var, val.clone());
+                                                sub_assign_items.push((
+                                                    k_var.clone(),
+                                                    *append,
+                                                    val.clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !sub_assign_items.is_empty() && (pre.is_bare || pre.persist_prefix) {
+                            apply_flow_assigns(
+                                &mut flow_assigned,
+                                &sub_assign_items,
+                                &[],
+                                pre.is_bare && !flow_is_cond,
+                            );
+                        }
+                    }
+                }
                 if let Some(prev_fa) = saved_prefix_flow_assigned {
                     flow_assigned = prev_fa;
                 }
                 if !pos_state_variants.is_empty() {
                     let post_overwrite = !flow_is_cond && pos_state_variants.len() == 1;
-                    let mut post_items: Vec<(String, bool, String)> = Vec::new();
+                    let mut post_prefix: Vec<(String, bool, String)> = Vec::new();
+                    let mut post_persistent: Vec<(String, bool, String)> = Vec::new();
                     let mut post_unsets: Vec<String> = Vec::new();
                     let mut all_post_bare = true;
+                    let mut all_post_persist_prefix = true;
                     for sv in &pos_state_variants {
-                        let (post_fa, pb, pu) = extract_seg_assigns(sv);
-                        if !pb {
+                        let pa = extract_seg_assigns(sv);
+                        if !pa.is_bare {
                             all_post_bare = false;
                         }
-                        for (k, append, val) in post_fa {
+                        if !pa.persist_prefix {
+                            all_post_persist_prefix = false;
+                        }
+                        for (k, append, val) in pa.persistent {
                             self.assign(&k, val.clone());
                             let item = (k, append, val);
-                            if !post_items.contains(&item) {
-                                post_items.push(item);
+                            if !post_persistent.contains(&item) {
+                                post_persistent.push(item);
                             }
                         }
-                        for u in pu {
+                        for (k, append, val) in pa.prefix {
+                            if pa.persist_prefix {
+                                self.assign(&k, val.clone());
+                            }
+                            let item = (k, append, val);
+                            if !post_prefix.contains(&item) {
+                                post_prefix.push(item);
+                            }
+                        }
+                        for u in pa.unsets {
                             if !post_unsets.contains(&u) {
                                 post_unsets.push(u);
                             }
                         }
                     }
-                    if all_post_bare && (!post_items.is_empty() || !post_unsets.is_empty()) {
+                    if !post_persistent.is_empty() || !post_unsets.is_empty() {
                         apply_flow_assigns(
                             &mut flow_assigned,
-                            &post_items,
+                            &post_persistent,
                             &post_unsets,
-                            post_overwrite,
+                            all_post_bare && post_overwrite,
+                        );
+                    }
+                    if all_post_persist_prefix && !post_prefix.is_empty() {
+                        apply_flow_assigns(
+                            &mut flow_assigned,
+                            &post_prefix,
+                            &[],
+                            all_post_bare && post_overwrite,
                         );
                     }
                 }
                 if pos_state_variants.is_empty() {
                     pos_state_variants.push(seg.clone());
                 }
-                apply_pos_mutation(&mut self.pos_states, &pos_state_variants, flow_is_cond)?;
+                apply_pos_mutation(
+                    &mut self.pos_states,
+                    &pos_state_variants,
+                    flow_is_cond,
+                    flow_loop_depth > 0,
+                )?;
                 flow_cond_depth = flow_cond_depth.saturating_sub(flow_shape.cond_closes);
+                flow_loop_depth = flow_loop_depth.saturating_sub(flow_shape.loop_closes);
                 flow_case_depth = flow_case_depth.saturating_sub(flow_shape.case_closes);
+                flow_c_for_depth = flow_c_for_depth.saturating_sub(flow_shape.c_for_closes);
                 for _ in 0..flow_shape.close_braces {
                     flow_cond_braces.pop();
                 }
@@ -6101,7 +6600,9 @@ impl<'a> ParseCtx<'a> {
                         self.pos_states = snap.pos_states;
                         flow_assigned = snap.assigned;
                         flow_cond_depth = snap.cond_depth;
+                        flow_loop_depth = snap.loop_depth;
                         flow_case_depth = snap.case_depth;
+                        flow_c_for_depth = snap.c_for_depth;
                         flow_cond_braces = snap.cond_braces;
                     }
                 }
@@ -11144,8 +11645,236 @@ struct SubshellSnapshot {
     pos_states: Vec<(Vec<String>, bool)>,
     assigned: BTreeMap<String, BTreeSet<String>>,
     cond_depth: usize,
+    loop_depth: usize,
     case_depth: usize,
+    c_for_depth: usize,
     cond_braces: Vec<bool>,
+}
+
+struct GroupOutFrame {
+    chunks: Vec<(String, bool, bool)>,
+    any_blind: bool,
+    is_func_def: bool,
+    opened_cond: bool,
+    base_cond_depth: usize,
+    base_brace_len: usize,
+}
+
+fn canon_pos_key(name: &str) -> String {
+    if is_all_ascii_digits(name) {
+        let trimmed = name.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        name.to_string()
+    }
+}
+
+fn is_prompt_transform_body(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let n = bytes.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = 0usize;
+    if bytes[j] == b'!' {
+        j += 1;
+    }
+    if j >= n {
+        return false;
+    }
+    if matches!(bytes[j], b'@' | b'*') {
+        j += 1;
+    } else if bytes[j].is_ascii_digit() {
+        while j < n && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+    } else if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+        j += 1;
+        while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j < n && bytes[j] == b'[' {
+            let mut depth = 1usize;
+            j += 1;
+            while j < n && depth > 0 {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'[' {
+                    depth += 1;
+                } else if bytes[j] == b']' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+        }
+    } else {
+        return false;
+    }
+    inner[j..].starts_with("@P")
+}
+
+/// Detect any live (unquoted or double-quoted, unescaped) Bash `${...@P}` prompt expansion in
+/// `text`. `@P` decodes ANSI-C/prompt escapes (e.g. `\044(...)`) and then evaluates embedded
+/// command substitutions even inside benign commands like `echo "${a@P}"`.
+fn contains_live_prompt_transform(text: &str) -> bool {
+    if !text.contains("@P") || !text.contains("${") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_ansic = false;
+    let mut in_dq = false;
+    let mut at_word_start = true;
+    while i < n {
+        let b = bytes[i];
+        if in_ansic {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_ansic = false;
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                if let Some(end) = balanced_braced_param_end(text, i + 1, false) {
+                    if end > i + 3 && is_prompt_transform_body(&text[i + 2..end - 1]) {
+                        return true;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < n {
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        if b == b'#' && at_word_start {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            at_word_start = true;
+            continue;
+        }
+        if b == b'$' && i + 1 < n && bytes[i + 1] == b'\'' {
+            in_sq = true;
+            in_ansic = true;
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+            if let Some(end) = balanced_braced_param_end(text, i + 1, false) {
+                if end > i + 3 && is_prompt_transform_body(&text[i + 2..end - 1]) {
+                    return true;
+                }
+            }
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        at_word_start = b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b')');
+        i += 1;
+    }
+    false
+}
+
+/// POSIX / Bash IFS word-splitting over a single expanded string.
+fn ifs_split_fields(s: &str, ifs: Option<&str>) -> Vec<String> {
+    let delim = match ifs {
+        Some("") => {
+            return if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![s.to_string()]
+            };
+        }
+        Some(iv) => iv,
+        None => " \t\n",
+    };
+    let is_ifs_ws = |c: char| matches!(c, ' ' | '\t' | '\n') && delim.contains(c);
+    let is_ifs_nonws = |c: char| !matches!(c, ' ' | '\t' | '\n') && delim.contains(c);
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n && is_ifs_ws(chars[i]) {
+        i += 1;
+    }
+    let mut fields: Vec<String> = Vec::new();
+    while i < n {
+        let mut cur = String::new();
+        while i < n && !is_ifs_ws(chars[i]) && !is_ifs_nonws(chars[i]) {
+            cur.push(chars[i]);
+            i += 1;
+        }
+        fields.push(cur);
+        while i < n && is_ifs_ws(chars[i]) {
+            i += 1;
+        }
+        if i < n && is_ifs_nonws(chars[i]) {
+            i += 1;
+            while i < n && is_ifs_ws(chars[i]) {
+                i += 1;
+            }
+        }
+    }
+    fields
+}
+
+fn ifs_split_and_format(elems: &[String], ifs: Option<&str>, quote_fields: bool) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    for e in elems {
+        fields.extend(ifs_split_fields(e, ifs));
+    }
+    if quote_fields {
+        shlex_join(&fields)
+    } else {
+        fields.join(" ")
+    }
 }
 
 #[derive(Default)]
@@ -11153,15 +11882,32 @@ struct SegControlShape {
     open_subshells: usize,
     close_subshells: usize,
     cond_opens: usize,
+    cond_opens_before_sub: usize,
     cond_closes: usize,
+    loop_opens: usize,
+    loop_opens_before_sub: usize,
+    loop_closes: usize,
     case_opens: usize,
+    case_opens_before_sub: usize,
     case_closes: usize,
+    c_for_opens: usize,
+    c_for_closes: usize,
     open_braces: usize,
     close_braces: usize,
+    /// Ordered list of group opens (`{` or subshell `(`) in this segment:
+    /// `(is_func_body, cond_opens_seen_before_this_group)`.
+    open_groups: Vec<(bool, usize)>,
+    pending_func_end: bool,
     is_clause_or_func: bool,
 }
 
-fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) -> SegControlShape {
+fn scan_seg_control_shape(
+    seg: &str,
+    in_case_start: usize,
+    in_c_for_start: usize,
+    pending_func_start: bool,
+    raw_ws: &[String],
+) -> SegControlShape {
     let mut shape = SegControlShape::default();
     if func_def_name(raw_ws).is_some() || raw_ws.first().is_some_and(|w| w.as_str() == "function") {
         shape.is_clause_or_func = true;
@@ -11175,31 +11921,95 @@ fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) ->
     let mut in_bt = false;
     let mut sub_paren_depth = 0usize;
     let mut in_case = in_case_start;
+    let mut in_c_for = in_c_for_start;
+    let mut last_word_was_for = false;
+    let mut saw_subshell = false;
+    let mut pending_func = pending_func_start;
+    let mut expect_func_name = false;
     let mut word_start: Option<usize> = None;
 
     let flush_word = |start_opt: &mut Option<usize>,
                       end: usize,
                       shape: &mut SegControlShape,
-                      in_case: &mut usize| {
+                      in_case: &mut usize,
+                      last_for: &mut bool,
+                      pending_fn: &mut bool,
+                      expect_fn_name: &mut bool,
+                      saw_sub: bool| {
         if let Some(st) = start_opt.take() {
             let w = &seg[st..end];
+            *last_for = w == "for";
+            if *expect_fn_name {
+                *expect_fn_name = false;
+                // Keep `pending_fn = true` across the function name in `function foo { ... }`.
+                if !matches!(w, "{" | "}") {
+                    return;
+                }
+            }
             match w {
-                "if" | "while" | "until" | "for" | "select" => shape.cond_opens += 1,
+                "if" => {
+                    *pending_fn = false;
+                    shape.cond_opens += 1;
+                    if !saw_sub {
+                        shape.cond_opens_before_sub += 1;
+                    }
+                }
+                "while" | "until" | "for" | "select" => {
+                    *pending_fn = false;
+                    shape.cond_opens += 1;
+                    shape.loop_opens += 1;
+                    if !saw_sub {
+                        shape.cond_opens_before_sub += 1;
+                        shape.loop_opens_before_sub += 1;
+                    }
+                }
                 "case" => {
+                    *pending_fn = false;
                     shape.cond_opens += 1;
                     shape.case_opens += 1;
+                    if !saw_sub {
+                        shape.cond_opens_before_sub += 1;
+                        shape.case_opens_before_sub += 1;
+                    }
                     *in_case += 1;
                 }
-                "fi" | "done" => shape.cond_closes += 1,
+                "fi" => {
+                    *pending_fn = false;
+                    shape.cond_closes += 1;
+                }
+                "done" => {
+                    *pending_fn = false;
+                    shape.cond_closes += 1;
+                    shape.loop_closes += 1;
+                }
                 "esac" => {
+                    *pending_fn = false;
                     shape.cond_closes += 1;
                     shape.case_closes += 1;
                     *in_case = in_case.saturating_sub(1);
                 }
-                "then" | "else" | "elif" | "do" | "function" => shape.is_clause_or_func = true,
-                "{" => shape.open_braces += 1,
-                "}" => shape.close_braces += 1,
-                _ => {}
+                "then" | "else" | "elif" | "do" => {
+                    *pending_fn = false;
+                    shape.is_clause_or_func = true;
+                }
+                "function" => {
+                    shape.is_clause_or_func = true;
+                    *pending_fn = true;
+                    *expect_fn_name = true;
+                }
+                "{" => {
+                    let is_fn = *pending_fn;
+                    *pending_fn = false;
+                    shape.open_braces += 1;
+                    shape.open_groups.push((is_fn, shape.cond_opens));
+                }
+                "}" => {
+                    *pending_fn = false;
+                    shape.close_braces += 1;
+                }
+                _ => {
+                    *pending_fn = false;
+                }
             }
         }
     };
@@ -11261,32 +12071,77 @@ fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) ->
             continue;
         }
         if b == b'$' && i + 1 < n && bytes[i + 1] == b'\'' {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
             in_sq = true;
             in_ansic = true;
             i += 2;
             continue;
         }
         if b == b'\'' {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
             in_sq = true;
             i += 1;
             continue;
         }
         if b == b'"' {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
             in_dq = true;
             i += 1;
             continue;
         }
         if b == b'`' {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
             in_bt = true;
             i += 1;
             continue;
         }
         if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
             if let Some(end) = balanced_braced_param_end(seg, i + 1, false) {
                 i = end;
                 continue;
@@ -11301,15 +12156,40 @@ fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) ->
                 ) || p.is_ascii_alphanumeric()
                     || p == b'_'
             });
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
-            // Skip empty `()` / `( )` pairs (function header `f () { ... }`, never a subshell).
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
+            // C-style `for (( init; cond; step ))` or `for(( ... ))`: arithmetic header, never a subshell!
+            if last_word_was_for && i + 1 < n && bytes[i + 1] == b'(' {
+                shape.c_for_opens += 1;
+                in_c_for += 1;
+                last_word_was_for = false;
+                pending_func = false;
+                i += 2;
+                continue;
+            }
+            last_word_was_for = false;
+            if in_c_for > 0 {
+                sub_paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            // Skip empty `()` / `( )` pairs (`f() { ... }`, `f () { ... }`, `function f() { ... }`).
             let mut look = i + 1;
             while look < n && matches!(bytes[look], b' ' | b'\t') {
                 look += 1;
             }
             if look < n && bytes[look] == b')' {
-                if !attached_non_sub {
+                if !matches!(prev, Some(b'=' | b'$' | b'<' | b'>')) {
                     shape.is_clause_or_func = true;
+                    pending_func = true;
                 }
                 i = look + 1;
                 continue;
@@ -11317,15 +12197,36 @@ fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) ->
             if sub_paren_depth > 0 || attached_non_sub {
                 sub_paren_depth += 1;
             } else if in_case == 0 {
+                let is_fn = pending_func;
+                pending_func = false;
                 shape.open_subshells += 1;
+                shape.open_groups.push((is_fn, shape.cond_opens));
+                saw_subshell = true;
             }
             i += 1;
             continue;
         }
         if b == b')' {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
+            last_word_was_for = false;
             if sub_paren_depth > 0 {
                 sub_paren_depth -= 1;
+            } else if in_c_for > 0 && i + 1 < n && bytes[i + 1] == b')' {
+                shape.c_for_closes += 1;
+                in_c_for -= 1;
+                i += 2;
+                continue;
+            } else if in_c_for > 0 {
+                // Unmatched `)` inside arithmetic expression — ignore for subshell stack.
             } else if in_case > 0 {
                 shape.is_clause_or_func = true;
             } else {
@@ -11335,7 +12236,21 @@ fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) ->
             continue;
         }
         if b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|') {
-            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            flush_word(
+                &mut word_start,
+                i,
+                &mut shape,
+                &mut in_case,
+                &mut last_word_was_for,
+                &mut pending_func,
+                &mut expect_func_name,
+                saw_subshell,
+            );
+            if !b.is_ascii_whitespace() {
+                last_word_was_for = false;
+                pending_func = false;
+                expect_func_name = false;
+            }
             i += 1;
             continue;
         }
@@ -11344,7 +12259,17 @@ fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) ->
         }
         i += 1;
     }
-    flush_word(&mut word_start, n, &mut shape, &mut in_case);
+    flush_word(
+        &mut word_start,
+        n,
+        &mut shape,
+        &mut in_case,
+        &mut last_word_was_for,
+        &mut pending_func,
+        &mut expect_func_name,
+        saw_subshell,
+    );
+    shape.pending_func_end = pending_func;
     shape
 }
 
@@ -11375,6 +12300,38 @@ fn peel_leading_kw(ws: &[String]) -> &[String] {
         ) {
             i += 1;
             continue;
+        }
+        if ws[i] == "builtin" {
+            i += 1;
+            if i < ws.len() && ws[i] == "--" {
+                i += 1;
+            }
+            continue;
+        }
+        if ws[i] == "command" {
+            let mut j = i + 1;
+            let mut is_query = false;
+            while j < ws.len() {
+                let w = ws[j].as_str();
+                if w == "--" {
+                    j += 1;
+                    break;
+                }
+                if w.starts_with('-') && w.len() > 1 {
+                    if w[1..].contains('v') || w[1..].contains('V') {
+                        is_query = true;
+                        break;
+                    }
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if !is_query && j < ws.len() {
+                i = j;
+                continue;
+            }
+            break;
         }
         if ws[i] == "function" && i + 1 < ws.len() {
             i += 2;
@@ -11423,19 +12380,36 @@ fn parse_set_pos_args(ws: &[String]) -> Option<Vec<String>> {
     }
 }
 
-/// Extract variable assignments `(name, is_append, value)`, whether the segment is a bare
-/// assignment (no trailing command), and `unset` targets from a segment — covering plain `k=v`,
-/// `export`/`declare`/`typeset`/`local`/`readonly k=v`, `printf -v k [--] fmt args...`,
-/// and `read ... IFS`.
-fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<String>) {
-    let mut out: Vec<(String, bool, String)> = Vec::new();
-    let mut unsets: Vec<String> = Vec::new();
+#[derive(Default)]
+struct SegAssigns {
+    /// Leading `k=v` prefix assignments (persistent when `persist_prefix` is true).
+    prefix: Vec<(String, bool, String)>,
+    /// Persistent side-effect assignments (`export`/`declare`, `printf -v`, `${var:=val}`,
+    /// `for var in ...`, `read IFS`, namerefs targeting `IFS`).
+    persistent: Vec<(String, bool, String)>,
+    unsets: Vec<String>,
+    /// True when the segment has no command OR invokes a special builtin (`eval`, `:`, `.`,
+    /// `source`, ...) whose prefix assignments persist/apply inside the builtin.
+    persist_prefix: bool,
+    /// True when the segment is a pure assignment / declaration / unset (no execution command).
+    is_bare: bool,
+}
+
+/// Extract variable assignments and `unset` targets from a segment — covering plain `k=v`,
+/// `export`/`declare`/`typeset`/`local`/`readonly k=v`, `declare -n r=IFS`, `printf -v`,
+/// `${var:=val}`/`${var=val}` parameter assignments, `for var in ...`, and `read ... IFS`.
+fn extract_seg_assigns(seg: &str) -> SegAssigns {
+    extract_seg_assigns_depth(seg, 0)
+}
+
+fn extract_seg_assigns_depth(seg: &str, depth: usize) -> SegAssigns {
+    let mut res = SegAssigns::default();
     let cleaned = strip_subshell_parens(seg);
     let Ok((args, _)) = try_tokenize_seg(cleaned) else {
-        return (out, false, unsets);
+        return res;
     };
     let Ok((assigns, raw_ws)) = try_command_words_with_assigns(&args) else {
-        return (out, false, unsets);
+        return res;
     };
     let push_kv = |out: &mut Vec<(String, bool, String)>, tok: &str| {
         if let Some(eq) = tok.find('=') {
@@ -11450,19 +12424,50 @@ fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<Str
             }
         }
     };
+    // Always extract persistent `${var:=val}` / `${var=val}` parameter assignments in any word.
+    for tok in assigns.iter().chain(raw_ws.iter()) {
+        for (var, rhs) in param_assigns_in_token(tok) {
+            if is_ident(&var) {
+                res.persistent.push((var, false, rhs.replace(QNL, "\n")));
+            }
+        }
+    }
     for a in &assigns {
-        push_kv(&mut out, a);
+        push_kv(&mut res.prefix, a);
     }
     let mut ws = peel_leading_kw(&raw_ws);
     while !ws.is_empty() && is_env_assign(&ws[0]) {
-        push_kv(&mut out, &ws[0]);
+        push_kv(&mut res.prefix, &ws[0]);
         ws = &ws[1..];
     }
     if ws.is_empty() {
-        return (out, true, unsets);
+        res.persist_prefix = true;
+        res.is_bare = true;
+        return res;
     }
     let head = basename(&ws[0]);
+    if matches!(
+        head,
+        "eval"
+            | ":"
+            | "."
+            | "source"
+            | "set"
+            | "shift"
+            | "unset"
+            | "export"
+            | "readonly"
+            | "trap"
+            | "exec"
+            | "return"
+            | "times"
+            | "true"
+    ) {
+        res.persist_prefix = true;
+    }
     if DECLARERS.contains(&head) {
+        let is_export = head == "export";
+        let mut is_nameref = false;
         let mut i = 1usize;
         let mut after_dd = false;
         while i < ws.len() {
@@ -11473,13 +12478,37 @@ fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<Str
                 continue;
             }
             if !after_dd && (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
+                if !is_export && w.starts_with('-') && w[1..].contains('n') {
+                    is_nameref = true;
+                }
                 i += 1;
                 continue;
             }
-            push_kv(&mut out, w);
+            if is_nameref {
+                let target = w.split_once('=').map(|(_, r)| r).unwrap_or("");
+                if target == "IFS"
+                    || target.is_empty()
+                    || target.contains('$')
+                    || target.contains('`')
+                    || target.contains(SUB_MARK)
+                {
+                    res.persistent
+                        .push(("IFS".to_string(), false, UNRESOLVED.to_string()));
+                }
+            }
+            push_kv(&mut res.persistent, w);
             i += 1;
         }
-        return (out, true, unsets);
+        res.persist_prefix = true;
+        res.is_bare = true;
+        return res;
+    }
+    if matches!(head, "for" | "select") && ws.len() >= 4 && ws[2] == "in" && is_ident(&ws[1]) {
+        for val in &ws[3..] {
+            res.persistent
+                .push((ws[1].clone(), false, val.replace(QNL, "\n")));
+        }
+        return res;
     }
     if head == "printf" {
         let mut target_opt: Option<&str> = None;
@@ -11508,16 +12537,18 @@ fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<Str
             let base = target.split('[').next().unwrap_or(target);
             if is_ident(base) {
                 if is_pure_numeric_strftime_fmt(&ws[k]) {
-                    out.push((base.to_string(), false, UNRESOLVED_NUM.to_string()));
+                    res.persistent
+                        .push((base.to_string(), false, UNRESOLVED_NUM.to_string()));
                 } else {
                     let (whole, unread) = printf_render(&ws[k], &ws[k + 1..], false);
-                    out.push((base.to_string(), false, whole));
+                    res.persistent.push((base.to_string(), false, whole));
                     if unread {
                         let alt = printf_render(&ws[k], &ws[k + 1..], true).0;
-                        out.push((base.to_string(), false, alt));
+                        res.persistent.push((base.to_string(), false, alt));
                     }
                 }
-                return (out, true, unsets);
+                res.is_bare = true;
+                return res;
             }
         }
     }
@@ -11527,10 +12558,41 @@ fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<Str
                 continue;
             }
             if is_ident(w) {
-                unsets.push(w.clone());
+                res.unsets.push(w.clone());
             }
         }
-        return (out, true, unsets);
+        res.is_bare = true;
+        return res;
+    }
+    if head == "eval" && ws.len() > 1 && depth < 2 {
+        let arg_start = if ws[1] == "--" { 2 } else { 1 };
+        if arg_start < ws.len() {
+            let eval_body = ws[arg_start..]
+                .iter()
+                .map(|w| w.replace(QNL, "\n"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for (_, inner_seg) in split_segments(&eval_body) {
+                let inner = extract_seg_assigns_depth(&inner_seg, depth + 1);
+                if inner.persist_prefix {
+                    for item in inner.prefix {
+                        if !res.persistent.contains(&item) {
+                            res.persistent.push(item);
+                        }
+                    }
+                }
+                for item in inner.persistent {
+                    if !res.persistent.contains(&item) {
+                        res.persistent.push(item);
+                    }
+                }
+                for u in inner.unsets {
+                    if !res.unsets.contains(&u) {
+                        res.unsets.push(u);
+                    }
+                }
+            }
+        }
     }
     if head == "read" {
         for name in parse_read_targets(ws) {
@@ -11541,7 +12603,7 @@ fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<Str
                     let mut got_hs = false;
                     for (_, op, tgt) in rds {
                         if op == "<<<" {
-                            out.push((
+                            res.persistent.push((
                                 "IFS".to_string(),
                                 false,
                                 tgt.replace(QNL, "\n")
@@ -11554,21 +12616,34 @@ fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<Str
                         }
                     }
                     if !got_hs {
-                        out.push(("IFS".to_string(), false, UNRESOLVED.to_string()));
+                        res.persistent
+                            .push(("IFS".to_string(), false, UNRESOLVED.to_string()));
                     }
                 } else {
-                    out.push(("IFS".to_string(), false, UNRESOLVED.to_string()));
+                    res.persistent
+                        .push(("IFS".to_string(), false, UNRESOLVED.to_string()));
                 }
             }
         }
     }
-    (out, false, unsets)
+    res
 }
 
 fn apply_pos_mutation(
     pos_states: &mut Vec<(Vec<String>, bool)>,
     state_variants: &[String],
     is_conditional: bool,
+    in_loop: bool,
+) -> Result<(), String> {
+    apply_pos_mutation_depth(pos_states, state_variants, is_conditional, in_loop, 0)
+}
+
+fn apply_pos_mutation_depth(
+    pos_states: &mut Vec<(Vec<String>, bool)>,
+    state_variants: &[String],
+    is_conditional: bool,
+    in_loop: bool,
+    depth: usize,
 ) -> Result<(), String> {
     let mut mutated_any = false;
     let mut next_states: Vec<(Vec<String>, bool)> = Vec::new();
@@ -11605,26 +12680,132 @@ fn apply_pos_mutation(
             }
         } else if head == "shift" && !pos_states.is_empty() {
             mutated_any = true;
-            if ws.len() == 1 {
-                for (pv, sd) in pos_states.iter() {
-                    let mut npv = pv.clone();
-                    if npv.len() > 1 {
-                        npv.remove(1);
-                    }
-                    push_state(&mut next_states, (npv, *sd));
-                }
-            } else if let Ok(n) = ws[1].parse::<usize>() {
-                for (pv, sd) in pos_states.iter() {
-                    let mut npv = pv.clone();
-                    if npv.len() > 1 {
-                        let drop_n = n.min(npv.len() - 1);
-                        npv.drain(1..1 + drop_n);
-                    }
-                    push_state(&mut next_states, (npv, *sd));
-                }
-            } else {
+            if in_loop {
+                // `shift` inside a `for`/`while`/`until` loop can execute an arbitrary number of
+                // times; mark all active states dynamically shifted.
                 for (pv, _) in pos_states.iter() {
                     push_state(&mut next_states, (pv.clone(), true));
+                }
+            } else {
+                let shift_arg = if ws.get(1).map(String::as_str) == Some("--") {
+                    ws.get(2)
+                } else {
+                    ws.get(1)
+                };
+                if shift_arg.is_none() {
+                    for (pv, sd) in pos_states.iter() {
+                        let mut npv = pv.clone();
+                        if npv.len() > 1 {
+                            npv.remove(1);
+                        }
+                        push_state(&mut next_states, (npv, *sd));
+                    }
+                } else if let Some(Ok(n)) = shift_arg.map(|a| a.parse::<usize>()) {
+                    for (pv, sd) in pos_states.iter() {
+                        let mut npv = pv.clone();
+                        if npv.len() > 1 {
+                            let drop_n = n.min(npv.len() - 1);
+                            npv.drain(1..1 + drop_n);
+                        }
+                        push_state(&mut next_states, (npv, *sd));
+                    }
+                } else {
+                    for (pv, _) in pos_states.iter() {
+                        push_state(&mut next_states, (pv.clone(), true));
+                    }
+                }
+            }
+        } else if head == "eval" && ws.len() > 1 && depth < 2 {
+            let arg_start = if ws[1] == "--" { 2 } else { 1 };
+            if arg_start < ws.len() {
+                let eval_body = ws[arg_start..]
+                    .iter()
+                    .map(|w| w.replace(QNL, "\n"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut eval_states = pos_states.clone();
+                let mut e_cond_depth = 0usize;
+                let mut e_loop_depth = 0usize;
+                let mut e_case_depth = 0usize;
+                let mut e_c_for_depth = 0usize;
+                let mut e_pending_fn = false;
+                struct EvalSubSnap {
+                    pos_states: Vec<(Vec<String>, bool)>,
+                    cond_depth: usize,
+                    loop_depth: usize,
+                    case_depth: usize,
+                    c_for_depth: usize,
+                }
+                let mut e_sub_stack: Vec<EvalSubSnap> = Vec::new();
+                let e_segs = split_segments(&eval_body);
+                for (ei, (ejoin, eseg)) in e_segs.iter().enumerate() {
+                    let e_next = e_segs.get(ei + 1).map(|(j, _)| j.as_str());
+                    let e_raw_ws: Vec<String> = try_tokenize_seg(eseg)
+                        .ok()
+                        .and_then(|(a, _)| try_command_words_with_assigns(&a).ok())
+                        .map(|(_, w)| w)
+                        .unwrap_or_default();
+                    let eshape = scan_seg_control_shape(
+                        eseg,
+                        e_case_depth,
+                        e_c_for_depth,
+                        e_pending_fn,
+                        &e_raw_ws,
+                    );
+                    e_pending_fn = eshape.pending_func_end;
+                    e_cond_depth += eshape.cond_opens_before_sub;
+                    e_loop_depth += eshape.loop_opens_before_sub;
+                    e_case_depth += eshape.case_opens_before_sub;
+                    e_c_for_depth += eshape.c_for_opens;
+                    for _ in 0..eshape.open_subshells {
+                        e_sub_stack.push(EvalSubSnap {
+                            pos_states: eval_states.clone(),
+                            cond_depth: e_cond_depth,
+                            loop_depth: e_loop_depth,
+                            case_depth: e_case_depth,
+                            c_for_depth: e_c_for_depth,
+                        });
+                    }
+                    e_cond_depth += eshape
+                        .cond_opens
+                        .saturating_sub(eshape.cond_opens_before_sub);
+                    e_loop_depth += eshape
+                        .loop_opens
+                        .saturating_sub(eshape.loop_opens_before_sub);
+                    e_case_depth += eshape
+                        .case_opens
+                        .saturating_sub(eshape.case_opens_before_sub);
+                    let e_is_cond = is_conditional
+                        || e_cond_depth > 0
+                        || eshape.is_clause_or_func
+                        || matches!(ejoin.as_str(), "&&" | "||" | "seq" | "|" | "|&")
+                        || matches!(e_next, Some("|" | "|&" | "&" | "seq"));
+                    apply_pos_mutation_depth(
+                        &mut eval_states,
+                        std::slice::from_ref(eseg),
+                        e_is_cond,
+                        in_loop || e_loop_depth > 0,
+                        depth + 1,
+                    )?;
+                    e_cond_depth = e_cond_depth.saturating_sub(eshape.cond_closes);
+                    e_loop_depth = e_loop_depth.saturating_sub(eshape.loop_closes);
+                    e_case_depth = e_case_depth.saturating_sub(eshape.case_closes);
+                    e_c_for_depth = e_c_for_depth.saturating_sub(eshape.c_for_closes);
+                    for _ in 0..eshape.close_subshells {
+                        if let Some(snap) = e_sub_stack.pop() {
+                            eval_states = snap.pos_states;
+                            e_cond_depth = snap.cond_depth;
+                            e_loop_depth = snap.loop_depth;
+                            e_case_depth = snap.case_depth;
+                            e_c_for_depth = snap.c_for_depth;
+                        }
+                    }
+                }
+                if eval_states != *pos_states {
+                    mutated_any = true;
+                    for st in eval_states {
+                        push_state(&mut next_states, st);
+                    }
                 }
             }
         }
@@ -11632,7 +12813,7 @@ fn apply_pos_mutation(
     if !mutated_any {
         return Ok(());
     }
-    if !is_conditional && state_variants.len() == 1 {
+    if !is_conditional && !in_loop && state_variants.len() == 1 {
         *pos_states = next_states;
     } else {
         for st in next_states {
@@ -11856,7 +13037,7 @@ impl<'a> SimpleArith<'a> {
         } else {
             return None;
         }
-        let name = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let name = canon_pos_key(std::str::from_utf8(&self.bytes[start..self.pos]).ok()?);
         if braced {
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
                 self.pos += 1;
@@ -11864,7 +13045,7 @@ impl<'a> SimpleArith<'a> {
                 return None;
             }
         }
-        let vals = self.assigned.get(name)?;
+        let vals = self.assigned.get(&name)?;
         if vals.len() != 1 {
             return None;
         }
@@ -11965,7 +13146,7 @@ fn resolve_mod_vars(ms: &str, assigned: &BTreeMap<String, BTreeSet<String>>) -> 
             } else {
                 return None;
             }
-            let name = &ms[start..j];
+            let name = canon_pos_key(&ms[start..j]);
             if braced {
                 if j < n && bytes[j] == b'}' {
                     j += 1;
@@ -11973,7 +13154,7 @@ fn resolve_mod_vars(ms: &str, assigned: &BTreeMap<String, BTreeSet<String>>) -> 
                     return None;
                 }
             }
-            let vals = assigned.get(name)?;
+            let vals = assigned.get(&name)?;
             if vals.len() != 1 {
                 return None;
             }
@@ -12324,7 +13505,7 @@ fn run_bash_pattern_dp(
     Some(())
 }
 
-fn split_bash_subst(rest: &str) -> (&str, &str) {
+fn split_bash_subst(rest: &str, allow_empty_pat: bool) -> (&str, &str) {
     let mut in_sq = false;
     let mut in_dq = false;
     let mut escaped = false;
@@ -12351,7 +13532,10 @@ fn split_bash_subst(rest: &str) -> (&str, &str) {
             '\\' => escaped = true,
             '\'' => in_sq = true,
             '"' => in_dq = true,
-            '/' => return (&rest[..off], &rest[off + 1..]),
+            // In Bash `${var/pat/rep}` and `${var//pat/rep}`, the first char after the operator is
+            // always part of the pattern (even `/`, e.g. `${v////rep}` replaces all `/`), whereas
+            // `${var/#/rep}` and `${var/%/rep}` allow an empty pattern at index 0.
+            '/' if allow_empty_pat || off > 0 => return (&rest[..off], &rest[off + 1..]),
             _ => {}
         }
     }
@@ -12480,7 +13664,8 @@ fn expand_single_assigned_var_chars(
     } else {
         return None;
     }
-    let name: String = chars[start..j].iter().collect();
+    let raw_name: String = chars[start..j].iter().collect();
+    let name = canon_pos_key(&raw_name);
     if braced {
         if j < n && chars[j] == '}' {
             j += 1;
@@ -12596,7 +13781,7 @@ fn apply_bash_str_mod(
         } else {
             ("first", after_slash)
         };
-        let (raw_pat, raw_rep) = split_bash_subst(rest);
+        let (raw_pat, raw_rep) = split_bash_subst(rest, matches!(mode, "prefix" | "suffix"));
         let rep = expand_bash_subst_rep(raw_rep, assigned)?;
         let resolved_pat = resolve_mod_vars(raw_pat, assigned)?;
         if resolved_pat.is_empty() {
@@ -12641,6 +13826,14 @@ fn apply_bash_str_mod(
                 return Some(val.to_string());
             }
             _ => {
+                if n == 0 {
+                    run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, steps)?;
+                    return if dp[0] {
+                        Some(rep)
+                    } else {
+                        Some(String::new())
+                    };
+                }
                 let mut out = String::with_capacity(val.len());
                 let mut pos = 0usize;
                 let mut safety = 0usize;
@@ -13137,11 +14330,23 @@ fn printf_render_pass(
     let mut next_idx = 0usize;
     let mut need_alt = false;
     let mut has_unrecognized_percent = false;
+    let max_total_out = (MAX_PRINTF_SIZE as usize).max(
+        fmt.len()
+            .saturating_add(args.iter().map(String::len).sum::<usize>())
+            .saturating_add(256)
+            .min(16384),
+    );
 
     loop {
         let mut used = 0usize;
         let mut pos = 0usize;
         while pos < fn_len {
+            if out.len() > max_total_out {
+                if pass == PrintfPass::AltMark {
+                    return (UNRESOLVED.to_string(), true);
+                }
+                return (out, true);
+            }
             let ch = fchars[pos];
             if ch == '\\' {
                 // Decode backslash escapes in the SAME pass as `%` specifiers so `\x25.0s` /
@@ -13197,8 +14402,10 @@ fn printf_render_pass(
             let has_width = !width_str.is_empty();
             let prec = caps.get(4).map(|m| m.as_str()).unwrap_or("");
             let time_fmt_opt = caps.get(5).map(|m| m.as_str());
+            let len_mod = caps.get(6).map(|m| m.as_str()).unwrap_or("");
+            let has_len_mod = !len_mod.is_empty();
             let conv = caps
-                .get(6)
+                .get(7)
                 .and_then(|m| m.as_str().chars().next())
                 .unwrap_or('s');
 
@@ -13283,7 +14490,9 @@ fn printf_render_pass(
                 let _ = take();
                 let (mut t, tf_unsure) = render_strftime_fmt(time_fmt);
                 let sized_directive = (cut.is_some() || has_width) && time_fmt.contains('%');
-                if tf_unsure || unread_prec || unread_width || sized_directive {
+                // `%(...)T` is a Bash extension that aborts POSIX `/bin/dash` mid-format even for
+                // constant `%(%%)T`, so fail closed on `AltMark` whenever stdout may feed a shell.
+                if tf_unsure || flag_gnu_esc || unread_prec || unread_width || sized_directive {
                     need_alt = true;
                     if pass == PrintfPass::AltMark {
                         out.push_str(UNRESOLVED);
@@ -13319,24 +14528,26 @@ fn printf_render_pass(
                             (arg.replace('\0', ""), arg.contains('\0'), false, false)
                         };
                         let sized = cut.is_some() || has_width;
-                        // `%q` quoting varies across shells/locales for control and non-ASCII
-                        // chars even without width/precision (`$'\x07'` vs `$'\a'`), and varies
-                        // for any quoted char when width/precision is applied.
+                        // `%q` is a Bash extension (aborts `/bin/dash` mid-format) and varies
+                        // across shells/locales for control/non-ASCII chars and sized fields.
                         let q_ambig = conv == 'q'
-                            && ((sized && t != arg)
+                            && (flag_gnu_esc
+                                || (sized && t != arg)
                                 || arg
                                     .chars()
                                     .any(|c| (c as u32) < 0x20 || c == '\x7f' || !c.is_ascii()));
-                        let nul_or_c_ambig = sized
-                            && (had_nul
-                                || (conv == 'c'
-                                    && (arg.is_empty() || !arg.as_bytes()[0].is_ascii())));
+                        // `%c` on multibyte UTF-8 emits a single raw byte in Bash/dash (even
+                        // without width/precision), never a full UTF-8 character.
+                        let c_non_ascii_ambig =
+                            conv == 'c' && !arg.is_empty() && !arg.as_bytes()[0].is_ascii();
+                        let nul_or_c_ambig = c_non_ascii_ambig
+                            || (sized && (had_nul || (conv == 'c' && arg.is_empty())));
                         let dyn_sized_ambig = sized
                             && (arg.starts_with('~')
                                 || arg.contains('$')
                                 || arg.contains('`')
                                 || arg.contains(SUB_MARK));
-                        let gnu_esc_ambig = had_gnu_esc && flag_gnu_esc;
+                        let gnu_esc_ambig = (had_gnu_esc || has_len_mod) && flag_gnu_esc;
                         if unread_prec
                             || unread_width
                             || q_ambig
@@ -13371,6 +14582,12 @@ fn printf_render_pass(
                             // `%b` `\c` halts ALL further `printf` output immediately (both the
                             // rest of this format string and any subsequent argument-reuse loops).
                             let byte_len = t.len();
+                            if out.len().saturating_add(pad.max(byte_len)) > max_total_out {
+                                if pass == PrintfPass::AltMark {
+                                    return (UNRESOLVED.to_string(), true);
+                                }
+                                return (out, true);
+                            }
                             if byte_len >= pad {
                                 out.push_str(&t);
                             } else {
@@ -13397,7 +14614,12 @@ fn printf_render_pass(
                             printf_int_base0(&arg)
                                 .filter(|&v| v >= i64::MIN as i128 && v <= i64::MAX as i128)
                         };
-                        if unread_prec || unread_width || flags.contains('\'') || parsed.is_none() {
+                        if unread_prec
+                            || unread_width
+                            || flags.contains('\'')
+                            || parsed.is_none()
+                            || (has_len_mod && flag_gnu_esc)
+                        {
                             need_alt = true;
                             if pass == PrintfPass::AltMark {
                                 out.push_str(UNRESOLVED);
@@ -13444,7 +14666,12 @@ fn printf_render_pass(
                             printf_int_base0(&arg)
                                 .filter(|&v| v >= i64::MIN as i128 && v <= u64::MAX as i128)
                         };
-                        if unread_prec || unread_width || flags.contains('\'') || parsed.is_none() {
+                        if unread_prec
+                            || unread_width
+                            || flags.contains('\'')
+                            || parsed.is_none()
+                            || (has_len_mod && flag_gnu_esc)
+                        {
                             need_alt = true;
                             if pass == PrintfPass::AltMark {
                                 out.push_str(UNRESOLVED);
@@ -13502,6 +14729,12 @@ fn printf_render_pass(
             };
 
             let byte_len = rendered_piece.len();
+            if out.len().saturating_add(pad.max(byte_len)) > max_total_out {
+                if pass == PrintfPass::AltMark {
+                    return (UNRESOLVED.to_string(), true);
+                }
+                return (out, true);
+            }
             if byte_len >= pad {
                 out.push_str(&rendered_piece);
             } else {
@@ -13570,22 +14803,28 @@ fn echo_data(ws: &[String]) -> Option<String> {
         }
         variants.join("\n")
     } else if head == "printf" {
+        let mut writes_var = false;
         while !rest.is_empty() {
             if rest[0] == "--" {
                 rest = &rest[1..];
                 break;
             }
             if rest[0] == "-v" {
+                writes_var = true;
                 rest = &rest[2.min(rest.len())..];
                 continue;
             }
             if rest[0].starts_with("-v") && rest[0].len() > 2 {
+                writes_var = true;
                 rest = &rest[1..];
                 continue;
             }
             break;
         }
-        if let Some((fmt, args)) = rest.split_first() {
+        // `printf -v var ...` assigns to `var` and writes nothing to stdout.
+        if writes_var {
+            String::new()
+        } else if let Some((fmt, args)) = rest.split_first() {
             printf_text(fmt, args)
         } else {
             String::new()
