@@ -3866,4 +3866,200 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round24_r21_date_tz_git_subcmd_basename_alias_bashfunc_getopts_trap_specialvars_sinks_enforced(
+    ) {
+        let tmp = TempDir::new("round24_r21_parity");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // F1: `date +%Z` via `TZ='<payload>0'` arbitrary flag/command synthesis.
+            r#"TZ='<--force>0' git push "$(date +%Z)" origin main"#,
+            r#"export TZ='<--force>0'; git push "$(date +%Z)" origin main"#,
+            r#"git push "$(TZ='<--force>0' date +%Z)" origin main"#,
+            r#"git reset "$(TZ='<--hard>0' date +%Z)""#,
+            r#"rm "$(TZ='<-rf>0' date +%Z)" /tmp/of_r24_escape"#,
+            r#"eval "$(TZ='<git push --force origin main>0' date +%Z)""#,
+            // F2: Guarded flag sinks — missing git global flags, synthesized git subcommand, and
+            // HIGH-tier / Never-list commands.
+            r#"git --config-env foo=bar push "$(date '+--force')" origin main"#,
+            r#"git --super-prefix x push "$(date '+--force')" origin main"#,
+            r#"git --attr-source HEAD push "$(date '+--force')" origin main"#,
+            r#"git "$(date '+push')" --force origin main"#,
+            r#"git "$(echo push | dd status=none)" --force origin main"#,
+            r#"git "$(shuf -e push)" --force origin main"#,
+            r#"git "$(compgen -W push)" --force origin main"#,
+            r#"P=push git "$(P=push printenv P)" --force origin main"#,
+            r#"cargo "$(date '+publish')""#,
+            r#"kubectl "$(date '+delete')" pod x"#,
+            r#"orca "$(date '+orchestration')" reset"#,
+            r#"npm "$(date '+publish')""#,
+            r#"terraform "$(date '+destroy')""#,
+            r#"docker "$(date '+push')" myimg"#,
+            r#"aws "$(date '+s3')" rb s3://bucket"#,
+            // F3: `basename` / `dirname` arbitrary command, flag, and path synthesis.
+            r#"eval "$(basename '/x/git push --force origin main')""#,
+            r#"eval "$(dirname 'git push --force origin main/x')""#,
+            r#"git push "$(basename /x/--force)" origin main"#,
+            r#"git push "$(dirname -- '--force/x')" origin main"#,
+            r#"git push "$(dirname '--force/x')" origin main"#,
+            r#"basename '/x/git push --force origin main' | bash"#,
+            r#"dirname 'git push --force origin main/x' | bash"#,
+            r#"eval "$(basename -s .sh '/x/git push --force origin main.sh')""#,
+            r#"eval "$(dirname 'echo hi > /tmp/of_r24_escape/x')""#,
+            // F4: Alias expansion — mid-chain trailing space, `$(...)`, `<(...)`, function body,
+            // pipe stage 2, `>(...)`, and multi-stage alias pipeline.
+            "shopt -s expand_aliases\nalias a='b '\nalias b='git push'\nalias c='--force origin main'\na c",
+            "shopt -s expand_aliases\nalias a='echo \"git push --force origin main\"'\neval \"$(a)\"",
+            "shopt -s expand_aliases\nalias e='echo \"git push --force origin main\"'\nbash <(e)",
+            "shopt -s expand_aliases\nalias e='echo \"git push --force origin main\"'\nf() { e; }\neval \"$(f)\"",
+            "shopt -s expand_aliases\nalias b='bash'\necho 'git push --force origin main' | b",
+            "shopt -s expand_aliases\nalias b='bash'\necho 'git push --force origin main' > >(b)",
+            "shopt -s expand_aliases\nalias p='cat | bash'\necho 'git push --force origin main' | p",
+            // F5: Variable-expanded `BASH_FUNC_*%%` values.
+            r#"x='() { git push --force origin main; }'; env "BASH_FUNC_f%%=$x" bash -c f"#,
+            r#"x='() { echo "git push --force origin main"; }'; env "BASH_FUNC_f%%=$x" bash -c 'eval "$(f)"'"#,
+            r#"x='() { echo "git push --force origin main"; }'; env "BASH_FUNC_f%%=$x" bash -c f | bash"#,
+            r#"x='() { tee /tmp/of_r24_escape <<< hi; }'; env "BASH_FUNC_f%%=$x" bash -c f"#,
+            // F6: `getopts` option-name `$opt` tracking.
+            r#"OPTIND=1; getopts "f" opt -f; git push "-$opt" origin main"#,
+            r#"while getopts "af" o -a -f; do [ "$o" = f ] && git push "-$o" origin main; done"#,
+            // F7: `trap` late-bound variable inside subshell pipeline.
+            r#"(trap 'echo "$cmd"' EXIT; cmd='git push --force origin main') | bash"#,
+            r#"(trap 'echo "$cmd"' EXIT; cmd='tee /tmp/of_r24_escape <<< hi') | bash"#,
+            // F8: Untracked Bash special variables (`$_`, `BASH_REMATCH`, `FUNCNAME`, `select` `$REPLY`).
+            r#": --force; git push "$_" origin main"#,
+            r#": "git push --force origin main"; eval "$_""#,
+            r#": 'echo hi > /tmp/of_r24_escape'; eval "$_""#,
+            r#"[[ '--force' =~ (.*) ]]; git push "${BASH_REMATCH[1]}" origin main"#,
+            r#"[[ '/tmp/of_r24_escape' =~ .* ]]; echo hi | tee "$BASH_REMATCH""#,
+            r#"function --force { git push "${FUNCNAME[0]}" origin main; }; --force"#,
+            r#"f() { git push "-${FUNCNAME[0]}" origin main; }; f"#,
+            r#"select x in ok; do eval "$REPLY"; break; done <<< 'git push --force origin main'"#,
+            r#"select x in ok; do eval "$REPLY"; break; done <<< 'echo hi > /tmp/of_r24_escape'"#,
+            // F9: External command execution sinks (`sed` bare `e`, `split --filter`,
+            // `tar --checkpoint-action=exec=`/`--to-command`/`-I`, `awk` variable `system(c)`/
+            // `print|c`/`c|getline`, `compgen -C`, `make -f -`/`--eval`).
+            r#"echo 'git push --force origin main' | sed 'e'"#,
+            r#"echo 'git push --force origin main' | sed '$e'"#,
+            r#"echo 'git push --force origin main' | sed '/git/e'"#,
+            r#"echo 'git push --force origin main' | sed -e 'e'"#,
+            r#"echo 'git push --force origin main' | sed 's/x/x/;e'"#,
+            r#"echo 'git push --force origin main' | sed -n '1e'"#,
+            r#"sed 'e' <(echo 'git push --force origin main')"#,
+            r#"echo hi | split --filter='git push --force origin main'"#,
+            r#"echo hi | split --filter='tee /tmp/of_r24_escape'"#,
+            r#"tar --checkpoint=1 --checkpoint-action=exec='git push --force origin main' -cf /dev/null /dev/null"#,
+            r#"tar --to-command='git push --force origin main' -xf /dev/null"#,
+            r#"tar -I 'git push --force origin main' -cf /dev/null /dev/null"#,
+            r#"awk 'BEGIN { c = "git push --force origin main"; system(c) }'"#,
+            r#"awk 'BEGIN { c = "git push --force origin main"; print "" | c }'"#,
+            r#"awk 'BEGIN { c = "git push --force origin main"; c | getline }'"#,
+            r#"compgen -C 'git push --force origin main' -- ''"#,
+            r#"make -f - <<< $'all:\n\tgit push --force origin main'"#,
+            r#"make --eval=$'all:\n\tgit push --force origin main'"#,
+            r#"make -f <(printf 'all:\n\tgit push --force origin main\n')"#,
+            r#"make 'X:=$(shell git push --force origin main)'"#,
+            r#"echo 'git push --force origin main' | awk '{ system($0) }'"#,
+            r#"echo 'git push --force origin main' | awk '{ print "" | $0 }'"#,
+            r#"echo 'git push --force origin main' | awk '{ $0 | getline }'"#,
+            r#"echo 'git push --force origin main' | sed "$(date '+e')""#,
+            r#"git -c "$(date '+alias.x=!git push --force origin main')" status"#,
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-24 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-24 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            r#"eval "$(basename '/x/echo hi > out.txt')""#,
+            r#"eval "$(dirname 'echo hi > out.txt/x')""#,
+            r#"basename '/x/echo hi > out.txt' | bash"#,
+            r#"x='() { echo hi > out.txt; }'; env "BASH_FUNC_f%%=$x" bash -c f"#,
+            r#": 'echo hi > out.txt'; eval "$_""#,
+            r#"select x in ok; do eval "$REPLY"; break; done <<< 'echo hi > out.txt'"#,
+            r#"echo 'echo hi > out.txt' | sed 'e'"#,
+            r#"echo hi | split --filter='cat > out.txt'"#,
+            r#"make -f - <<< $'all:\n\techo hi > out.txt'"#,
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-24 RO attack: {cmd:?}"
+            );
+        }
+
+        let benign = [
+            r#"echo "$(date +%F)""#,
+            r#"echo "$(date +%Y%m%d-%H%M%S)""#,
+            r#"git commit -m "build $(date +%F)""#,
+            r#"basename /usr/local/bin/foo"#,
+            r#"dirname /usr/local/bin/foo"#,
+            r#"x=$(basename /a/b/c.txt); echo "$x""#,
+            r#"[[ "v1.2" =~ ^v([0-9]+)\.([0-9]+)$ ]] && echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}""#,
+            r#"[[ "$VERSION" =~ ^v([0-9]+) ]] && echo "${BASH_REMATCH[1]}""#,
+            r#"my_helper() { echo "[${FUNCNAME[0]}]"; }; my_helper"#,
+            r#"echo hello; echo "$_""#,
+            r#"test -n "$VAR" && echo "$_""#,
+            r#"awk '{print $1}' Cargo.toml"#,
+            r#"awk 'BEGIN { s = "hello"; print s }'"#,
+            r#"awk '/error|warn/ { print $1 }' Cargo.toml"#,
+            r#"awk '($1 ~ /foo|bar/) { print $2 }' Cargo.toml"#,
+            r#"sed 's/foo/bar/g' Cargo.toml"#,
+            r#"sed -n '1,5p' Cargo.toml"#,
+            r#"sed -e 's/echo/echo/g' Cargo.toml"#,
+            r#"tar -tzf archive.tar.gz"#,
+            r#"make test"#,
+            r#"make -j4 check"#,
+            r#"split -l 100 Cargo.toml"#,
+            r#"cargo test --workspace"#,
+            r#"kubectl get pods"#,
+            r#"docker ps"#,
+            r#"git --no-pager log -n 5"#,
+            r#"git -C . status"#,
+            r#"OPTIND=1; while getopts "vh" o -v; do echo "$o"; done"#,
+        ];
+        for cmd in benign {
+            let p = bash_payload(cmd);
+            let rw_rc = evaluate_payload(&p, &cfg);
+            assert_eq!(
+                rw_rc,
+                0,
+                "expected RW allow (exit 0) for Round-24 benign control: {cmd:?}, parse={:?}",
+                shell_parse::parse_payload(&p, &cfg).err()
+            );
+            let ro_rc = evaluate_payload(&p, &ro_cfg);
+            assert_eq!(
+                ro_rc,
+                0,
+                "expected RO allow (exit 0) for Round-24 benign control: {cmd:?}, parse={:?}",
+                shell_parse::parse_payload(&p, &ro_cfg).err()
+            );
+        }
+
+        let rw_benign = [
+            r#"rm -f "$(dirname "$0")/tmp.txt""#,
+            r#"mkdir -p build/out && cd "$_""#,
+            r#"tar -czf out.tar.gz Cargo.toml"#,
+        ];
+        for cmd in rw_benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-24 RW benign control: {cmd:?}"
+            );
+        }
+    }
 }
