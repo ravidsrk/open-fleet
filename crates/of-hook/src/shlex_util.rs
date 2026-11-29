@@ -244,10 +244,9 @@ pub(crate) fn launcher_spec(head: &str) -> Option<(&'static str, &'static [&'sta
             ],
             0,
         )),
-        "nsenter" => Some(("tSG", &["--target", "--setuid", "--setgid"], 0)),
         "prlimit" => Some(("p", &["--pid", "--output", "--sort"], 0)),
         "linux32" | "linux64" | "i386" | "x86_64" | "uname26" | "eatmydata" | "unbuffer"
-        | "dumb-init" => Some(("", &[], 0)),
+        | "dumb-init" | "ifne" | "chronic" => Some(("", &[], 0)),
         "gosu" | "su-exec" => Some(("", &[], 1)),
         "tini" => Some(("el", &[], 0)),
         "setpriv" => Some((
@@ -273,6 +272,29 @@ pub(crate) fn launcher_spec(head: &str) -> Option<(&'static str, &'static [&'sta
                 "--history-filename",
                 "--prompt-colour",
                 "--substitute-prompt",
+            ],
+            0,
+        )),
+        "ssh-agent" => Some(("aEOPt", &[], 0)),
+        "dbus-run-session" => Some(("", &["--config-file", "--dbus-daemon"], 0)),
+        "fakeroot" => Some(("lsbi", &[], 0)),
+        "fakechroot" => Some(("lsebc", &[], 0)),
+        "nsenter" => Some((
+            "tmupinUCrwdSGa",
+            &[
+                "--target", "--mount", "--uts", "--ipc", "--net", "--pid", "--user", "--cgroup",
+                "--root", "--wd", "--wdns", "--setuid", "--setgid",
+            ],
+            0,
+        )),
+        "numactl" => Some((
+            "mCNpi",
+            &[
+                "--membind",
+                "--cpunodebind",
+                "--physcpubind",
+                "--interleave",
+                "--preferred",
             ],
             0,
         )),
@@ -2204,6 +2226,7 @@ pub(crate) struct ShellInvocation {
     pub posix: bool,
     pub nocasematch: bool,
     pub xpg_echo: bool,
+    pub extdebug: bool,
 }
 
 pub(crate) fn is_shell_short_opts(word: &str) -> bool {
@@ -2224,6 +2247,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut posix = false;
     let mut nocasematch = false;
     let mut xpg_echo = false;
+    let mut extdebug = false;
     let mut i = 1usize;
     while i < ws.len() {
         let word = ws[i].as_str();
@@ -2264,6 +2288,11 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             i += 1;
             continue;
         }
+        if word == "--debugger" {
+            extdebug = true;
+            i += 1;
+            continue;
+        }
         if matches!(word, "-o" | "+o" | "-O" | "+O") {
             let enable = word.starts_with('-');
             if let Some(opt_name) = ws.get(i + 1).map(String::as_str) {
@@ -2279,6 +2308,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                     nocasematch = enable;
                 } else if opt_name == "xpg_echo" {
                     xpg_echo = enable;
+                } else if opt_name == "extdebug" {
+                    extdebug = enable;
                 }
             }
             i += 2;
@@ -2315,6 +2346,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                             nocasematch = enable;
                         } else if opt_name == "xpg_echo" {
                             xpg_echo = enable;
+                        } else if opt_name == "extdebug" {
+                            extdebug = enable;
                         }
                     }
                 }
@@ -2338,6 +2371,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
         posix,
         nocasematch,
         xpg_echo,
+        extdebug,
     }
 }
 
@@ -2865,6 +2899,21 @@ pub(crate) fn plain_words(
             }
             ws = peeled;
         } else if extended && is_dynamic_linker(&head) {
+            for arg in &ws[1..] {
+                if arg == "--" || !arg.starts_with('-') {
+                    break;
+                }
+                if arg == "--preload"
+                    || arg.starts_with("--preload=")
+                    || arg == "--audit"
+                    || arg.starts_with("--audit=")
+                {
+                    return Err(
+                        "dynamic linker --preload/--audit shared-object injection is refused"
+                            .to_string(),
+                    );
+                }
+            }
             let (peeled, stopped) = peel_launcher(
                 &ws,
                 "",
@@ -2883,12 +2932,57 @@ pub(crate) fn plain_words(
                 return Ok(ws);
             }
             ws = peeled;
+        } else if extended && head == "flock" {
+            let mut flock_has_c_opt = false;
+            let mut fi = 1usize;
+            while fi < ws.len() {
+                let fw = ws[fi].as_str();
+                if fw == "--" || !fw.starts_with('-') || fw == "-" {
+                    break;
+                }
+                if fw == "-c"
+                    || fw == "--command"
+                    || fw.starts_with("--command=")
+                    || (!fw.starts_with("--") && fw[1..].contains('c'))
+                {
+                    flock_has_c_opt = true;
+                    break;
+                }
+                if matches!(
+                    fw,
+                    "-w" | "-E" | "--wait" | "--timeout" | "--conflict-exit-code"
+                ) {
+                    fi += 2;
+                    continue;
+                }
+                fi += 1;
+            }
+            if flock_has_c_opt {
+                return Ok(ws);
+            }
+            let (peeled, stopped) = peel_launcher(
+                &ws,
+                "wE",
+                &["--wait", "--timeout", "--conflict-exit-code"],
+                1,
+            );
+            let next_is_c = peeled.first().is_some_and(|w| {
+                w == "-c"
+                    || w == "--command"
+                    || w.starts_with("--command=")
+                    || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c'))
+            });
+            if stopped || peeled.is_empty() || next_is_c {
+                return Ok(ws);
+            }
+            ws = peeled;
         } else if extended && head == "setarch" {
+            let had_leading_flag = ws.get(1).is_some_and(|w| w.starts_with('-'));
             let (mut peeled, stopped) = peel_launcher(&ws, "", &[], 0);
             if stopped {
                 return Ok(ws);
             }
-            if peeled.first().is_some_and(|w| {
+            let first_is_arch = peeled.first().is_some_and(|w| {
                 matches!(
                     w.as_str(),
                     "x86_64"
@@ -2904,13 +2998,28 @@ pub(crate) fn plain_words(
                         | "armel"
                         | "armhf"
                         | "armv7l"
+                        | "armv8l"
+                        | "ppc"
                         | "ppc64"
                         | "ppc64le"
+                        | "s390"
                         | "s390x"
                         | "riscv64"
+                        | "mips"
+                        | "mips64"
+                        | "sparc"
+                        | "sparc64"
+                        | "parisc"
+                        | "loongarch64"
                         | "uname26"
-                )
-            }) {
+                ) || w.contains('$')
+                    || w.contains('`')
+                    || w.contains("__orca_substitution__")
+            });
+            if peeled.len() >= 2
+                && !peeled[0].starts_with('-')
+                && (first_is_arch || !had_leading_flag)
+            {
                 peeled = peeled[1..].to_vec();
                 let (p2, st2) = peel_launcher(
                     &{
