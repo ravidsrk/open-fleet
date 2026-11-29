@@ -24,6 +24,7 @@ const SQ: char = '\'';
 const DQ: char = '"';
 const SUB_MARK: &str = "__orca_substitution__";
 const UNRESOLVED: &str = "${__OPEN_FLEET_UNRESOLVED__}";
+const UNRESOLVED_NUM: &str = "${__OPEN_FLEET_UNRESOLVED__}:num";
 const REPLACED_MARK: &str = "\0replaced\0";
 
 const BRACE_CAP: usize = 512;
@@ -201,7 +202,7 @@ fn simple_var_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*]))",
+            r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]|[@*]))",
         )
         .unwrap()
     })
@@ -211,7 +212,7 @@ fn param_var_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\$(?:\{(!)?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])([#%:^,/+=?@~-][^}]*)?\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*]))",
+            r"\$(?:\{(!)?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])([#%:^,/+=?@~-][^}]*)?\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]|[@*]))",
         )
         .unwrap()
     })
@@ -1266,8 +1267,7 @@ struct ParseCtx<'a> {
     heredoc_param_assigns: Vec<(String, String)>,
     xtrace_active: bool,
     in_posix_sh: bool,
-    pos_vec: Vec<String>,
-    pos_shifted_dyn: bool,
+    pos_states: Vec<(Vec<String>, bool)>,
     fed_sub: Vec<String>,
     fed_interp: Vec<String>,
     fed_blind: Vec<String>,
@@ -1294,8 +1294,7 @@ impl<'a> ParseCtx<'a> {
             heredoc_param_assigns: Vec::new(),
             xtrace_active: false,
             in_posix_sh: false,
-            pos_vec: Vec::new(),
-            pos_shifted_dyn: false,
+            pos_states: Vec::new(),
             fed_sub: Vec::new(),
             fed_interp: Vec::new(),
             fed_blind: Vec::new(),
@@ -3046,8 +3045,29 @@ impl<'a> ParseCtx<'a> {
                 }
             }
         }
+        // Do not misparse a `bash -c 'p=.txt; ...'` script operand (or `eval '...'` string) as a
+        // single outer `p=.txt; ...` variable assignment; the inner body is analyzed separately.
+        let skip_body_word_idx: Option<usize> = if !ws.is_empty() {
+            let sh_ws = peel_shell(ws);
+            let prefix_len = ws.len().saturating_sub(sh_ws.len());
+            if !sh_ws.is_empty() && SHELLS.contains(&basename(&sh_ws[0])) {
+                let inv = parse_shell_invocation(&sh_ws);
+                if inv.has_c && inv.operand_idx < sh_ws.len() {
+                    Some(prefix_len + inv.operand_idx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut active_arrays: Vec<String> = Vec::new();
-        for w in ws {
+        for (wi, w) in ws.iter().enumerate() {
+            if skip_body_word_idx == Some(wi) {
+                continue;
+            }
             let clean = w.trim_end_matches(')').replace(QNL, " ");
             if !clean.is_empty() {
                 for arr_name in &active_arrays {
@@ -3098,13 +3118,17 @@ impl<'a> ParseCtx<'a> {
                 break;
             }
             if let (Some(target), true) = (target_opt, k < ws.len()) {
-                let (whole, unread) = printf_render(&ws[k], &ws[k + 1..], false);
-                let mut views = vec![whole];
-                if unread {
-                    views.push(printf_render(&ws[k], &ws[k + 1..], true).0);
-                }
-                for v in views {
-                    words.push(format!("{target}={}", v.replace('\n', " ")));
+                if is_pure_numeric_strftime_fmt(&ws[k]) {
+                    words.push(format!("{target}={UNRESOLVED_NUM}"));
+                } else {
+                    let (whole, unread) = printf_render(&ws[k], &ws[k + 1..], false);
+                    let mut views = vec![whole];
+                    if unread {
+                        views.push(printf_render(&ws[k], &ws[k + 1..], true).0);
+                    }
+                    for v in views {
+                        words.push(format!("{target}={}", v.replace('\n', " ")));
+                    }
                 }
             }
         }
@@ -3150,36 +3174,13 @@ impl<'a> ParseCtx<'a> {
                     break;
                 }
                 if saw_opts_end || idx < ws.len() {
-                    let arg0 = self
-                        .pos_vec
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "sh".to_string());
-                    let mut pv = vec![arg0];
                     for (pos_i, val) in ws[idx..].iter().enumerate() {
                         let clean = val.replace(QNL, " ");
                         self.assign(&(pos_i + 1).to_string(), clean.clone());
                         self.assign("__pos_all__", clean);
-                        pv.push(val.replace(QNL, "\n"));
                     }
-                    self.pos_vec = pv;
-                    self.pos_shifted_dyn = false;
                 }
             } else if head == "shift" {
-                if !self.pos_vec.is_empty() {
-                    if ws.len() == 1 {
-                        if self.pos_vec.len() > 1 {
-                            self.pos_vec.remove(1);
-                        }
-                    } else if let Ok(n) = ws[1].parse::<usize>() {
-                        if self.pos_vec.len() > 1 {
-                            let drop_n = n.min(self.pos_vec.len() - 1);
-                            self.pos_vec.drain(1..1 + drop_n);
-                        }
-                    } else {
-                        self.pos_shifted_dyn = true;
-                    }
-                }
                 if let Some(pos_vals) = self.assigned.get("__pos_all__").cloned() {
                     let mut pos_keys: Vec<String> = self
                         .assigned
@@ -3360,7 +3361,7 @@ impl<'a> ParseCtx<'a> {
                 }
                 if let Some(vals) = self.assigned.get(tok) {
                     for v in vals {
-                        if v.contains(UNRESOLVED) {
+                        if v.contains(UNRESOLVED) && v != UNRESOLVED_NUM {
                             return Err(
                                 "arithmetic variable expansion exceeded hook tracking limit"
                                     .to_string(),
@@ -3803,6 +3804,44 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
+    fn with_shell_c_pos_scope<R>(&mut self, ws: &[String], f: impl FnOnce(&mut Self) -> R) -> R {
+        let sh_ws = peel_shell(ws);
+        let sh_head = sh_ws.first().map(|w| basename(w)).unwrap_or("");
+        let mut saved_pos: Vec<(String, Option<BTreeSet<String>>)> = Vec::new();
+        let mut saved_pos_states: Option<Vec<(Vec<String>, bool)>> = None;
+        if SHELLS.contains(&sh_head) {
+            let inv = parse_shell_invocation(&sh_ws);
+            if inv.has_c {
+                let inner_pos_nl: Vec<String> = if inv.operand_idx + 1 < sh_ws.len() {
+                    sh_ws[inv.operand_idx + 1..]
+                        .iter()
+                        .map(|v| v.replace(QNL, "\n"))
+                        .collect()
+                } else {
+                    vec![sh_ws[0].replace(QNL, "\n")]
+                };
+                let inner_pos: Vec<String> =
+                    inner_pos_nl.iter().map(|v| v.replace('\n', " ")).collect();
+                saved_pos = self.save_and_bind_pos_keys(&inner_pos);
+                if let Some((_, pargs)) = inner_pos.split_first() {
+                    for val in pargs {
+                        self.assign("__pos_all__", val.clone());
+                    }
+                }
+                saved_pos_states = Some(std::mem::replace(
+                    &mut self.pos_states,
+                    vec![(inner_pos_nl, false)],
+                ));
+            }
+        }
+        let res = f(self);
+        if let Some(prev_states) = saved_pos_states {
+            self.pos_states = prev_states;
+        }
+        self.restore_saved_assigns(saved_pos);
+        res
+    }
+
     fn expand_raw_pos_seg(
         &mut self,
         seg: &str,
@@ -3825,142 +3864,222 @@ impl<'a> ParseCtx<'a> {
         pos_all: &[String],
         in_posix: bool,
     ) -> Result<Vec<String>, String> {
-        let mut saved = self.save_and_bind_pos_keys(pos_all);
-        let mut cur_pos: Vec<String> = pos_all.to_vec();
-        let mut shifted_dyn = false;
+        let orig_assigned = self.assigned.clone();
+        let mut pos_states: Vec<(Vec<String>, bool)> = vec![(pos_all.to_vec(), false)];
         let segs = split_segments(body);
         let mut acc: Vec<String> = vec![String::new()];
         let mut any_changed = false;
         let mut any_unresolved = false;
 
-        fn peel_leading_kw(ws: &[String]) -> &[String] {
-            let mut i = 0usize;
-            while i < ws.len()
-                && matches!(
-                    ws[i].as_str(),
-                    "then" | "do" | "else" | "elif" | "!" | "time" | "{" | "("
-                )
-            {
-                i += 1;
-            }
-            &ws[i..]
-        }
+        let mut cond_depth = 0usize;
+        let mut case_depth = 0usize;
+        let mut cond_brace_stack: Vec<bool> = Vec::new();
+        let mut subshell_stack: Vec<SubshellSnapshot> = Vec::new();
 
-        for (join, seg) in segs {
-            // Record inline/prefix assignments (`IFS=";"`, `a=1`, `p=x`, ...) before expanding
-            // this segment so sequential state is visible immediately on the same and later lines.
-            if let Ok((args, _)) = try_tokenize_seg(&seg) {
-                if let Ok((assigns, _ws)) = try_command_words_with_assigns(&args) {
-                    for a in &assigns {
-                        if let Some(eq) = a.find('=') {
-                            let raw_k = &a[..eq];
-                            let (k, append) = if let Some(stripped) = raw_k.strip_suffix('+') {
-                                (stripped, true)
-                            } else {
-                                (raw_k, false)
-                            };
-                            if is_ident(k) {
-                                if !saved.iter().any(|(sk, _)| sk == k) {
-                                    saved.push((k.to_string(), self.assigned.get(k).cloned()));
-                                }
-                                let val = a[eq + 1..].replace(QNL, "\n");
-                                if append {
-                                    let entry = self.assigned.entry(k.to_string()).or_default();
-                                    let prev: Vec<String> = entry.iter().cloned().collect();
-                                    entry.clear();
-                                    if prev.is_empty() {
-                                        entry.insert(val);
-                                    } else {
-                                        for p in prev {
-                                            entry.insert(format!("{p}{val}"));
-                                        }
-                                    }
-                                } else {
-                                    let mut set = BTreeSet::new();
-                                    set.insert(val);
-                                    self.assigned.insert(k.to_string(), set);
-                                }
-                            }
+        let apply_assigns_to = |assigned: &mut BTreeMap<String, BTreeSet<String>>,
+                                items: &[(String, bool, String)],
+                                unsets: &[String],
+                                overwrite: bool| {
+            // Group by variable name so multiple values from one segment (e.g. printf alt)
+            // union together even when `overwrite` replaces the previous value.
+            let mut cleared: BTreeSet<String> = BTreeSet::new();
+            for (k, append, val) in items {
+                if *append {
+                    let entry = assigned.entry(k.clone()).or_default();
+                    let prev: Vec<String> = entry.iter().cloned().collect();
+                    if overwrite && cleared.insert(k.clone()) {
+                        entry.clear();
+                    }
+                    if prev.is_empty() {
+                        entry.insert(val.clone());
+                    } else {
+                        for p in prev {
+                            entry.insert(format!("{p}{val}"));
                         }
                     }
+                } else if overwrite {
+                    let entry = assigned.entry(k.clone()).or_default();
+                    if cleared.insert(k.clone()) {
+                        entry.clear();
+                    }
+                    entry.insert(val.clone());
+                } else {
+                    assigned.entry(k.clone()).or_default().insert(val.clone());
                 }
+            }
+            for u in unsets {
+                if overwrite {
+                    assigned.remove(u);
+                } else if u == "IFS" {
+                    assigned
+                        .entry("IFS".to_string())
+                        .or_default()
+                        .insert(" \t\n".to_string());
+                }
+            }
+        };
+
+        for seg_idx in 0..segs.len() {
+            let (ref join, ref seg) = segs[seg_idx];
+            let next_join = segs.get(seg_idx + 1).map(|(j, _)| j.as_str());
+            let raw_ws: Vec<String> = try_tokenize_seg(seg)
+                .ok()
+                .and_then(|(a, _)| try_command_words_with_assigns(&a).ok())
+                .map(|(_, w)| w)
+                .unwrap_or_default();
+            let shape = scan_seg_control_shape(seg, case_depth, &raw_ws);
+
+            for _ in 0..shape.open_subshells {
+                subshell_stack.push(SubshellSnapshot {
+                    pos_states: pos_states.clone(),
+                    assigned: self.assigned.clone(),
+                    cond_depth,
+                    case_depth,
+                    cond_braces: cond_brace_stack.clone(),
+                });
+            }
+            cond_depth += shape.cond_opens;
+            case_depth += shape.case_opens;
+            let brace_cond = matches!(join.as_str(), "&&" | "||" | "|" | "|&")
+                || shape.is_clause_or_func
+                || cond_depth > 0
+                || cond_brace_stack.iter().any(|&c| c);
+            for _ in 0..shape.open_braces {
+                cond_brace_stack.push(brace_cond);
+            }
+
+            let is_pipeline_or_bg =
+                matches!(join.as_str(), "|" | "|&") || matches!(next_join, Some("|" | "|&" | "&"));
+            let is_conditional = cond_depth > 0
+                || cond_brace_stack.iter().any(|&c| c)
+                || shape.is_clause_or_func
+                || matches!(join.as_str(), "&&" | "||")
+                || is_pipeline_or_bg;
+
+            // Record literal (non-dynamic) assignments before expanding this segment so
+            // sequential state (`IFS=";"`, `p="a/b"`, `export IFS=";"`, `printf -v IFS ";"`)
+            // is immediately visible. Dynamic assignments (`IFS=$a`, `export IFS=$1`) are
+            // recorded AFTER expansion below.
+            let (pre_assigns, pre_bare, pre_unsets) = extract_seg_assigns(seg);
+            let lit_pre: Vec<(String, bool, String)> = pre_assigns
+                .iter()
+                .filter(|(_, _, v)| !v.contains('$') && !v.contains('`') && !v.contains(SUB_MARK))
+                .cloned()
+                .collect();
+            let saved_prefix_assigned =
+                if !pre_bare && (!lit_pre.is_empty() || !pre_unsets.is_empty()) {
+                    Some(self.assigned.clone())
+                } else {
+                    None
+                };
+            if !lit_pre.is_empty() || !pre_unsets.is_empty() {
+                apply_assigns_to(
+                    &mut self.assigned,
+                    &lit_pre,
+                    &pre_unsets,
+                    pre_bare && !is_conditional,
+                );
             }
 
             let seg_variants = if seg.contains('$') || seg.contains('`') || seg.contains(SUB_MARK) {
-                let exp = self.expand_body_vars(&seg, true, Some(&cur_pos), shifted_dyn, in_posix);
-                if exp.iter().any(|e| e.contains(UNRESOLVED)) {
-                    any_unresolved = true;
+                let mut all_exp: Vec<String> = Vec::new();
+                let mut state_changed = false;
+                for (pv, sd) in &pos_states {
+                    self.rebind_pos_keys_in_place(pv);
+                    let exp = self.expand_body_vars(seg, true, Some(pv), *sd, in_posix);
+                    if exp.iter().any(|e| e.contains(UNRESOLVED)) {
+                        any_unresolved = true;
+                        break;
+                    }
+                    if exp.is_empty() {
+                        if !all_exp.contains(seg) {
+                            all_exp.push(seg.clone());
+                        }
+                    } else {
+                        state_changed = true;
+                        for item in exp {
+                            if !all_exp.contains(&item) {
+                                all_exp.push(item);
+                            }
+                            if all_exp.len() > 64 {
+                                any_unresolved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if any_unresolved {
+                        break;
+                    }
+                }
+                if any_unresolved {
                     break;
                 }
-                if exp.is_empty() {
+                if state_changed {
+                    any_changed = true;
+                }
+                if all_exp.is_empty() {
                     vec![seg.clone()]
                 } else {
-                    any_changed = true;
-                    exp
+                    all_exp
                 }
             } else {
                 vec![seg.clone()]
             };
 
-            // Track `set -- ...` and `shift [n]` mutations on positional parameters.
-            let state_seg = if seg_variants.len() == 1 {
-                seg_variants[0].as_str()
-            } else {
-                seg.as_str()
-            };
-            if let Ok((args, _)) = try_tokenize_seg(state_seg) {
-                if let Ok((_, raw_ws)) = try_command_words_with_assigns(&args) {
-                    let ws = peel_leading_kw(&raw_ws);
-                    if let Some(head) = ws.first().map(|w| basename(w)) {
-                        if head == "set" {
-                            let mut idx = 1usize;
-                            let mut saw_opts_end = false;
-                            while idx < ws.len() {
-                                let w = ws[idx].as_str();
-                                if matches!(w, "--" | "-") {
-                                    idx += 1;
-                                    saw_opts_end = true;
-                                    break;
-                                }
-                                if matches!(w, "-o" | "+o") {
-                                    idx += 2;
-                                    continue;
-                                }
-                                if (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
-                                    let o_count = w[1..].bytes().filter(|&b| b == b'o').count();
-                                    idx += 1 + o_count;
-                                    continue;
-                                }
-                                break;
-                            }
-                            if saw_opts_end || idx < ws.len() {
-                                let arg0 =
-                                    cur_pos.first().cloned().unwrap_or_else(|| "sh".to_string());
-                                let mut next_pos = vec![arg0];
-                                for val in &ws[idx..] {
-                                    next_pos.push(val.replace(QNL, "\n"));
-                                }
-                                cur_pos = next_pos;
-                                shifted_dyn = false;
-                                self.rebind_pos_keys_in_place(&cur_pos);
-                            }
-                        } else if head == "shift" {
-                            if ws.len() == 1 {
-                                if cur_pos.len() > 1 {
-                                    cur_pos.remove(1);
-                                }
-                                self.rebind_pos_keys_in_place(&cur_pos);
-                            } else if let Ok(n) = ws[1].parse::<usize>() {
-                                if cur_pos.len() > 1 {
-                                    let drop_n = n.min(cur_pos.len() - 1);
-                                    cur_pos.drain(1..1 + drop_n);
-                                }
-                                self.rebind_pos_keys_in_place(&cur_pos);
-                            } else {
-                                shifted_dyn = true;
-                            }
-                        }
+            if let Some(prev_a) = saved_prefix_assigned {
+                self.assigned = prev_a;
+            }
+
+            // Record post-expansion assignments (`IFS=$a`, `export IFS=$1`, `printf -v IFS "$a"`,
+            // and any still-dynamic `IFS=$UNKNOWN` so using `$*` later fails closed).
+            let post_overwrite = !is_conditional && seg_variants.len() == 1;
+            let mut post_items: Vec<(String, bool, String)> = Vec::new();
+            let mut post_unsets: Vec<String> = Vec::new();
+            let mut all_post_bare = true;
+            for sv in &seg_variants {
+                let (pa, pb, pu) = extract_seg_assigns(sv);
+                if !pb {
+                    all_post_bare = false;
+                }
+                for item in pa {
+                    if !post_items.contains(&item) {
+                        post_items.push(item);
                     }
+                }
+                for u in pu {
+                    if !post_unsets.contains(&u) {
+                        post_unsets.push(u);
+                    }
+                }
+            }
+            if all_post_bare && (!post_items.is_empty() || !post_unsets.is_empty()) {
+                apply_assigns_to(
+                    &mut self.assigned,
+                    &post_items,
+                    &post_unsets,
+                    post_overwrite,
+                );
+            }
+
+            // Track `set -- ...` and `shift [n]` mutations on positional parameters.
+            if apply_pos_mutation(&mut pos_states, &seg_variants, is_conditional).is_err() {
+                any_unresolved = true;
+                break;
+            }
+
+            // Close compound scopes and subshells after processing this segment.
+            cond_depth = cond_depth.saturating_sub(shape.cond_closes);
+            case_depth = case_depth.saturating_sub(shape.case_closes);
+            for _ in 0..shape.close_braces {
+                cond_brace_stack.pop();
+            }
+            for _ in 0..shape.close_subshells {
+                if let Some(snap) = subshell_stack.pop() {
+                    pos_states = snap.pos_states;
+                    self.assigned = snap.assigned;
+                    cond_depth = snap.cond_depth;
+                    case_depth = snap.case_depth;
+                    cond_brace_stack = snap.cond_braces;
                 }
             }
 
@@ -3992,7 +4111,7 @@ impl<'a> ParseCtx<'a> {
             acc = next_acc;
         }
 
-        self.restore_saved_assigns(saved);
+        self.assigned = orig_assigned;
         if any_unresolved {
             return Err("unresolvable dynamic expansion inside shell positional body".to_string());
         }
@@ -4122,10 +4241,12 @@ impl<'a> ParseCtx<'a> {
             }
             out
         };
+        const MAX_EXP_STEPS: usize = 6;
         let mut variants = vec![body.to_string()];
         let mut any_expanded = false;
         let mut hit_cap = false;
-        for step in 0..4 {
+        let mut dp_steps = 0usize;
+        for step in 0..MAX_EXP_STEPS {
             let mut nxt = Vec::new();
             let mut changed = false;
             for cur in &variants {
@@ -4182,6 +4303,10 @@ impl<'a> ParseCtx<'a> {
                     else {
                         break;
                     };
+                    if is_inside_sq(&working, abs_start) || is_escaped_at(&working, abs_start) {
+                        lit_from = abs_start + 1;
+                        continue;
+                    }
                     let Some(printed) = self.printed(&inner) else {
                         lit_from = abs_end;
                         continue;
@@ -4216,6 +4341,10 @@ impl<'a> ParseCtx<'a> {
                     let m = caps.get(0).unwrap();
                     let abs_start = search_from + m.start();
                     let mut abs_end = search_from + m.end();
+                    if is_inside_sq(&working, abs_start) || is_escaped_at(&working, abs_start) {
+                        search_from = abs_start + 1;
+                        continue;
+                    }
                     let is_indirect = caps.get(1).is_some();
                     let mut name = caps
                         .get(2)
@@ -4304,6 +4433,12 @@ impl<'a> ParseCtx<'a> {
                     if matches!(name.as_str(), "@" | "*") {
                         if let Some(all_args) = pos_all {
                             let ifs_vals = self.assigned.get("IFS");
+                            if ((name == "*" && inside_dq) || !inside_dq)
+                                && ifs_is_unresolved(ifs_vals)
+                            {
+                                hit_cap = true;
+                                any_expanded = true;
+                            }
                             let pargs = if all_args.len() > 1 {
                                 &all_args[1..]
                             } else {
@@ -4476,7 +4611,8 @@ impl<'a> ParseCtx<'a> {
                                                 &mut reps,
                                                 vec![(abs_start, abs_end, word.to_string())],
                                             );
-                                        } else {
+                                        }
+                                        if !has_nonnull || pos_shifted_dyn {
                                             push_reps(
                                                 &mut reps,
                                                 format_pos_elems_all(
@@ -4496,7 +4632,8 @@ impl<'a> ParseCtx<'a> {
                                                 &mut reps,
                                                 vec![(abs_start, abs_end, word.to_string())],
                                             );
-                                        } else {
+                                        }
+                                        if !has_set || pos_shifted_dyn {
                                             push_reps(
                                                 &mut reps,
                                                 format_pos_elems_all(
@@ -4589,21 +4726,8 @@ impl<'a> ParseCtx<'a> {
                                                     {
                                                         hit_cap = true;
                                                         any_expanded = true;
-                                                    } else if base_slice.is_empty() {
-                                                        push_reps(
-                                                            &mut reps,
-                                                            format_pos_elems_all(
-                                                                &[],
-                                                                &name,
-                                                                enclosed_dq,
-                                                                inside_dq,
-                                                                abs_start,
-                                                                abs_end,
-                                                                ifs_vals,
-                                                            ),
-                                                        );
                                                     } else {
-                                                        for k in 1..=base_slice.len() {
+                                                        for k in 0..=base_slice.len() {
                                                             push_reps(
                                                                 &mut reps,
                                                                 format_pos_elems_all(
@@ -4633,7 +4757,7 @@ impl<'a> ParseCtx<'a> {
                                                         hit_cap = true;
                                                         any_expanded = true;
                                                     } else {
-                                                        for start in 0..all_args.len() {
+                                                        for start in 0..=all_args.len() {
                                                             push_reps(
                                                                 &mut reps,
                                                                 format_pos_elems_all(
@@ -4669,7 +4793,7 @@ impl<'a> ParseCtx<'a> {
                                                     } else {
                                                         let take = usize::try_from(lv)
                                                             .unwrap_or(all_args.len());
-                                                        for start in 0..all_args.len() {
+                                                        for start in 0..=all_args.len() {
                                                             let end = start
                                                                 .saturating_add(take)
                                                                 .min(all_args.len());
@@ -4693,6 +4817,18 @@ impl<'a> ParseCtx<'a> {
                                                         hit_cap = true;
                                                         any_expanded = true;
                                                     } else {
+                                                        push_reps(
+                                                            &mut reps,
+                                                            format_pos_elems_all(
+                                                                &[],
+                                                                &name,
+                                                                enclosed_dq,
+                                                                inside_dq,
+                                                                abs_start,
+                                                                abs_end,
+                                                                ifs_vals,
+                                                            ),
+                                                        );
                                                         for start in 0..all_args.len() {
                                                             for end in (start + 1)..=all_args.len()
                                                             {
@@ -4734,20 +4870,18 @@ impl<'a> ParseCtx<'a> {
                                             ),
                                         );
                                     } else {
-                                        let transformed: Option<Vec<String>> =
-                                            resolve_mod_vars(ms, &self.assigned).and_then(|rms| {
-                                                pargs
-                                                    .iter()
-                                                    .map(|arg| {
-                                                        apply_bash_str_mod(
-                                                            arg,
-                                                            &rms,
-                                                            &self.assigned,
-                                                            false,
-                                                        )
-                                                    })
-                                                    .collect()
-                                            });
+                                        let transformed: Option<Vec<String>> = pargs
+                                            .iter()
+                                            .map(|arg| {
+                                                apply_bash_str_mod(
+                                                    arg,
+                                                    ms,
+                                                    &self.assigned,
+                                                    false,
+                                                    &mut dp_steps,
+                                                )
+                                            })
+                                            .collect();
                                         if let Some(tv) = transformed {
                                             push_reps(
                                                 &mut reps,
@@ -4840,29 +4974,97 @@ impl<'a> ParseCtx<'a> {
                             cands.push(v.clone());
                         }
                     }
-                    let mut raw_alt_word: Option<String> = None;
+                    let is_exact_pos = pos_all.is_some()
+                        && is_all_ascii_digits(lookup)
+                        && lookup != "0"
+                        && !pos_shifted_dyn;
+                    let mut raw_alt_words: Vec<String> = Vec::new();
+                    let mut keep_cands = true;
                     if let Some(ms) = mod_str.as_deref() {
-                        if let Some(alt_word) = ms
+                        if let Some(word) = ms.strip_prefix(":+") {
+                            keep_cands = false;
+                            if is_exact_pos {
+                                let has_nonempty = cands.iter().any(|v| !v.is_empty());
+                                let has_empty_or_unset =
+                                    cands.is_empty() || cands.iter().any(|v| v.is_empty());
+                                if has_nonempty {
+                                    raw_alt_words.push(word.to_string());
+                                }
+                                if has_empty_or_unset && !raw_alt_words.iter().any(|s| s.is_empty())
+                                {
+                                    raw_alt_words.push(String::new());
+                                }
+                            } else if !cands.is_empty() {
+                                if cands.iter().any(|v| !v.is_empty()) {
+                                    raw_alt_words.push(word.to_string());
+                                }
+                                if (cands.iter().any(|v| v.is_empty()) || pos_shifted_dyn)
+                                    && !raw_alt_words.iter().any(|s| s.is_empty())
+                                {
+                                    raw_alt_words.push(String::new());
+                                }
+                            } else {
+                                // Untracked/unset variable: at runtime could be unset/empty (`""`)
+                                // or set in the environment (`word`).
+                                raw_alt_words.push(String::new());
+                                if !word.is_empty() {
+                                    raw_alt_words.push(word.to_string());
+                                }
+                            }
+                        } else if let Some(word) = ms.strip_prefix('+') {
+                            keep_cands = false;
+                            if is_exact_pos {
+                                if !cands.is_empty() {
+                                    raw_alt_words.push(word.to_string());
+                                } else {
+                                    raw_alt_words.push(String::new());
+                                }
+                            } else if !cands.is_empty() {
+                                raw_alt_words.push(word.to_string());
+                                if pos_shifted_dyn && !raw_alt_words.iter().any(|s| s.is_empty()) {
+                                    raw_alt_words.push(String::new());
+                                }
+                            } else {
+                                raw_alt_words.push(String::new());
+                                if !word.is_empty() {
+                                    raw_alt_words.push(word.to_string());
+                                }
+                            }
+                        } else if let Some(word) = ms
                             .strip_prefix(":-")
                             .or_else(|| ms.strip_prefix(":="))
-                            .or_else(|| ms.strip_prefix(":+"))
                             .or_else(|| ms.strip_prefix(":?"))
-                            .or_else(|| ms.strip_prefix('-'))
+                        {
+                            if is_exact_pos {
+                                let has_empty_or_unset =
+                                    cands.is_empty() || cands.iter().any(|v| v.is_empty());
+                                cands.retain(|v| !v.is_empty());
+                                if has_empty_or_unset {
+                                    raw_alt_words.push(word.to_string());
+                                }
+                            } else {
+                                cands.retain(|v| !v.is_empty());
+                                raw_alt_words.push(word.to_string());
+                            }
+                        } else if let Some(word) = ms
+                            .strip_prefix('-')
                             .or_else(|| ms.strip_prefix('='))
-                            .or_else(|| ms.strip_prefix('+'))
                             .or_else(|| ms.strip_prefix('?'))
                         {
-                            if !alt_word.is_empty() {
-                                raw_alt_word = Some(alt_word.to_string());
+                            if is_exact_pos {
+                                if cands.is_empty() {
+                                    raw_alt_words.push(word.to_string());
+                                }
+                            } else {
+                                raw_alt_words.push(word.to_string());
                             }
                         } else if !cands.is_empty() {
-                            let transformed: Option<Vec<String>> =
-                                resolve_mod_vars(ms, &self.assigned).and_then(|rms| {
-                                    cands
-                                        .iter()
-                                        .map(|v| apply_bash_str_mod(v, &rms, &self.assigned, true))
-                                        .collect()
-                                });
+                            let transformed: Option<Vec<String>> = cands
+                                .iter()
+                                .map(|v| {
+                                    apply_bash_str_mod(v, ms, &self.assigned, true, &mut dp_steps)
+                                })
+                                .collect();
                             if let Some(tv) = transformed {
                                 if ms.starts_with("@E")
                                     && cands.iter().any(|v| v.contains('\\') || has_danger_meta(v))
@@ -4884,9 +5086,21 @@ impl<'a> ParseCtx<'a> {
                                 search_from = abs_end;
                                 continue;
                             }
+                        } else if is_exact_pos {
+                            // Any strip/replace/case/slice/@transform on a provably-unset
+                            // positional parameter expands to the empty string.
+                            raw_alt_words.push(String::new());
                         }
+                    } else if is_exact_pos && cands.is_empty() {
+                        // Bare provably-unset `$N` expands to empty.
+                        raw_alt_words.push(String::new());
                     }
                     let ifs_vals = self.assigned.get("IFS");
+                    if keep_cands && !cands.is_empty() && !inside_dq && ifs_is_unresolved(ifs_vals)
+                    {
+                        hit_cap = true;
+                        any_expanded = true;
+                    }
                     let format_cand = |v: &str| -> Vec<String> {
                         if escape_dq && inside_dq {
                             vec![escape_for_dq(v)]
@@ -4915,14 +5129,16 @@ impl<'a> ParseCtx<'a> {
                         }
                     };
                     let mut rep_strs: Vec<String> = Vec::new();
-                    for v in &cands {
-                        for r in format_cand(v) {
-                            if !rep_strs.contains(&r) {
-                                rep_strs.push(r);
+                    if keep_cands {
+                        for v in &cands {
+                            for r in format_cand(v) {
+                                if !rep_strs.contains(&r) {
+                                    rep_strs.push(r);
+                                }
                             }
                         }
                     }
-                    if let Some(aw) = raw_alt_word {
+                    for aw in raw_alt_words {
                         if !rep_strs.contains(&aw) {
                             rep_strs.push(aw);
                         }
@@ -4971,6 +5187,13 @@ impl<'a> ParseCtx<'a> {
             if !changed {
                 break;
             }
+            if step + 1 == MAX_EXP_STEPS
+                && variants
+                    .iter()
+                    .any(|v| v.contains('$') || v.contains('`') || v.contains(SUB_MARK))
+            {
+                hit_cap = true;
+            }
         }
         if hit_cap {
             variants.push(UNRESOLVED.to_string());
@@ -4991,9 +5214,6 @@ impl<'a> ParseCtx<'a> {
         if head == "eval" || SHELLS.contains(&head) {
             let mut extra = Vec::new();
             let outer_posix = self.in_posix_sh;
-            for b in &bodies {
-                extra.extend(self.expand_body_vars(b, false, None, false, outer_posix));
-            }
             if SHELLS.contains(&head) {
                 let inv = parse_shell_invocation(&ws);
                 if inv.has_c {
@@ -5006,10 +5226,37 @@ impl<'a> ParseCtx<'a> {
                     } else {
                         vec![ws[0].replace(QNL, "\n")]
                     };
+                    // Isolate outer positional keys (`0`, `1`, ..., `__pos_all__`) during the
+                    // outer named-var expansion pass so `set -- -rf /; bash -c 'rm "$1"' _ safe`
+                    // never leaks outer positionals into the child shell body.
+                    let saved_outer_pos = self.save_and_bind_pos_keys(&[]);
+                    for b in &bodies {
+                        extra.extend(self.expand_body_vars(b, false, None, false, outer_posix));
+                    }
+                    self.restore_saved_assigns(saved_outer_pos);
                     for b in &bodies {
                         match self.expand_shell_pos_body(b, &pos_all, inner_posix) {
                             Ok(exp) => extra.extend(exp),
                             Err(_) => extra.push(UNRESOLVED.to_string()),
+                        }
+                    }
+                } else {
+                    for b in &bodies {
+                        extra.extend(self.expand_body_vars(b, false, None, false, outer_posix));
+                    }
+                }
+            } else {
+                for b in &bodies {
+                    extra.extend(self.expand_body_vars(b, false, None, false, outer_posix));
+                }
+                if !self.pos_states.is_empty() {
+                    let states = self.pos_states.clone();
+                    for b in &bodies {
+                        for (pv, _) in &states {
+                            match self.expand_shell_pos_body(b, pv, outer_posix) {
+                                Ok(exp) => extra.extend(exp),
+                                Err(_) => extra.push(UNRESOLVED.to_string()),
+                            }
                         }
                     }
                 }
@@ -5223,6 +5470,8 @@ impl<'a> ParseCtx<'a> {
         let mut extra_fds: BTreeMap<usize, HashMap<RedirFd, Vec<(String, bool)>>> = BTreeMap::new();
         let mut pipes: Vec<(String, Vec<Stage>)> = Vec::new();
         let mut local: BTreeMap<String, Vec<String>> = written.clone();
+        let init_pos_states = self.pos_states.clone();
+        let init_flow_assigned = self.assigned.clone();
 
         for _ in 0..4 {
             pipes = Vec::new();
@@ -5234,6 +5483,13 @@ impl<'a> ParseCtx<'a> {
                 BTreeMap::new();
             let mut env_rc_vars: BTreeMap<String, Vec<String>> = BTreeMap::new();
             local = written.clone();
+            self.pos_states = init_pos_states.clone();
+            let mut flow_assigned = init_flow_assigned.clone();
+            let mut flow_cond_depth = 0usize;
+            let mut flow_case_depth = 0usize;
+            let mut flow_cond_braces: Vec<bool> = Vec::new();
+            let mut flow_group_outs: Vec<(Vec<(String, bool)>, bool)> = Vec::new();
+            let mut flow_subshells: Vec<SubshellSnapshot> = Vec::new();
 
             for (idx, (join, seg, args, seg_redirs)) in parsed.iter().enumerate() {
                 let (seg_assigns, ws) = try_command_words_with_assigns(args)?;
@@ -5364,7 +5620,15 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
 
-                let (out, out_blind) = if let Some(data) = echo_data(&ws) {
+                let next_join = parsed.get(idx + 1).map(|p| p.0.as_str());
+                let flow_shape = scan_seg_control_shape(seg, flow_case_depth, &ws);
+                let group_opens = flow_shape.open_braces + flow_shape.open_subshells;
+                let group_closes = flow_shape.close_braces + flow_shape.close_subshells;
+                for _ in 0..group_opens {
+                    flow_group_outs.push((Vec::new(), false));
+                }
+
+                let (mut out, mut out_blind) = if let Some(data) = echo_data(&ws) {
                     let mut flags = Vec::new();
                     for a in &ws[1..] {
                         if !is_echo_flags(a) {
@@ -5399,6 +5663,51 @@ impl<'a> ParseCtx<'a> {
                 } else {
                     (Vec::new(), true)
                 };
+
+                let is_bare_closer = (ws.is_empty() && seg_assigns.is_empty() && group_closes > 0)
+                    || (ws.len() == 1 && matches!(ws[0].as_str(), "}" | ")"));
+                let pipes_next = matches!(next_join, Some("|" | "|&"));
+                if !flow_group_outs.is_empty()
+                    && !is_bare_closer
+                    && writes.is_empty()
+                    && !pipes_next
+                {
+                    if let Some((ref mut g_out, ref mut g_blind)) = flow_group_outs.last_mut() {
+                        if !out.is_empty() {
+                            g_out.extend(out.iter().cloned());
+                            *g_blind |= out_blind;
+                        } else if !ws.is_empty()
+                            && !matches!(head, "set" | "shift" | "unset" | ":" | "true" | "false")
+                            && !DECLARERS.contains(&head)
+                        {
+                            *g_blind |= out_blind;
+                        }
+                    }
+                }
+                if group_closes > 0 {
+                    for _ in 0..group_closes {
+                        if let Some((g_out, g_blind)) = flow_group_outs.pop() {
+                            if !g_out.is_empty() {
+                                let combined: String =
+                                    g_out.iter().map(|(t, _)| t.as_str()).collect();
+                                let all_arm = g_out.iter().all(|(_, a)| *a);
+                                out = vec![(combined, all_arm)];
+                                out_blind = g_blind;
+                            } else if is_bare_closer {
+                                out = Vec::new();
+                                out_blind = g_blind;
+                            }
+                            if !flow_group_outs.is_empty() && writes.is_empty() && !pipes_next {
+                                if let Some((ref mut p_out, ref mut p_blind)) =
+                                    flow_group_outs.last_mut()
+                                {
+                                    p_out.extend(out.iter().cloned());
+                                    *p_blind |= out_blind;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let out_texts: Vec<String> = out.iter().map(|(t, _)| t.clone()).collect();
                 for (f, op) in &writes {
@@ -5476,13 +5785,16 @@ impl<'a> ParseCtx<'a> {
                         let sh_ws = peel_shell(&ws);
                         if SHELLS.contains(&basename(&sh_ws[0])) {
                             let inv = parse_shell_invocation(&sh_ws);
-                            if inv.from_stdin && inv.operand_idx < sh_ws.len() {
+                            if inv.from_stdin || (!inv.has_c && inv.operand_idx >= sh_ws.len()) {
                                 let mut pa = vec![sh_ws[0].replace(QNL, "\n")];
-                                for (pos_i, val) in sh_ws[inv.operand_idx..].iter().enumerate() {
-                                    let clean = val.replace(QNL, " ");
-                                    self.assign(&(pos_i + 1).to_string(), clean.clone());
-                                    self.assign("__pos_all__", clean);
-                                    pa.push(val.replace(QNL, "\n"));
+                                if inv.from_stdin && inv.operand_idx < sh_ws.len() {
+                                    for (pos_i, val) in sh_ws[inv.operand_idx..].iter().enumerate()
+                                    {
+                                        let clean = val.replace(QNL, " ");
+                                        self.assign(&(pos_i + 1).to_string(), clean.clone());
+                                        self.assign("__pos_all__", clean);
+                                        pa.push(val.replace(QNL, "\n"));
+                                    }
                                 }
                                 stdin_pos_all = Some(pa);
                             }
@@ -5517,23 +5829,22 @@ impl<'a> ParseCtx<'a> {
                         } else {
                             "shell"
                         };
-                        let script_pos_all: Option<Vec<String>> = if SHELLS
-                            .contains(&basename(&sh_ws[0]))
-                        {
-                            let inv = parse_shell_invocation(&sh_ws);
-                            if !inv.has_c && !inv.from_stdin && inv.operand_idx + 1 < sh_ws.len() {
-                                Some(
-                                    sh_ws[inv.operand_idx..]
-                                        .iter()
-                                        .map(|v| v.replace(QNL, "\n"))
-                                        .collect(),
-                                )
+                        let script_pos_all: Option<Vec<String>> =
+                            if SHELLS.contains(&basename(&sh_ws[0])) {
+                                let inv = parse_shell_invocation(&sh_ws);
+                                if !inv.has_c && !inv.from_stdin && inv.operand_idx < sh_ws.len() {
+                                    Some(
+                                        sh_ws[inv.operand_idx..]
+                                            .iter()
+                                            .map(|v| v.replace(QNL, "\n"))
+                                            .collect(),
+                                    )
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
-                            }
-                        } else {
-                            None
-                        };
+                            };
                         for (t, a) in self.file_texts(&script, &local) {
                             feeds.push((script_kind, t.clone(), a));
                             if let Some(pa) = script_pos_all.as_deref() {
@@ -5598,18 +5909,107 @@ impl<'a> ParseCtx<'a> {
                 for line in xargs_lines(args, &ws, &stdin) {
                     feeds.push(("shell", line, false));
                 }
-                if let Ok((seg_assigns, _)) = try_command_words_with_assigns(args) {
-                    for a in &seg_assigns {
-                        if let Some(eq) = a.find('=') {
-                            let k = &a[..eq];
-                            if is_ident(k) {
-                                self.assign(k, a[eq + 1..].replace(QNL, "\n"));
+
+                // Track subshell/conditional scope and assignments (`IFS=...`, `export IFS=...`,
+                // `printf -v IFS ...`) for top-level `set --` / `shift` positional tracking.
+                for _ in 0..flow_shape.open_subshells {
+                    flow_subshells.push(SubshellSnapshot {
+                        pos_states: self.pos_states.clone(),
+                        assigned: flow_assigned.clone(),
+                        cond_depth: flow_cond_depth,
+                        case_depth: flow_case_depth,
+                        cond_braces: flow_cond_braces.clone(),
+                    });
+                }
+                flow_cond_depth += flow_shape.cond_opens;
+                flow_case_depth += flow_shape.case_opens;
+                let flow_brace_cond = matches!(join.as_str(), "&&" | "||" | "|" | "|&")
+                    || flow_shape.is_clause_or_func
+                    || flow_cond_depth > 0
+                    || flow_cond_braces.iter().any(|&c| c);
+                for _ in 0..flow_shape.open_braces {
+                    flow_cond_braces.push(flow_brace_cond);
+                }
+                let flow_pipe_or_bg = matches!(join.as_str(), "|" | "|&")
+                    || matches!(next_join, Some("|" | "|&" | "&"));
+                let flow_is_cond = flow_cond_depth > 0
+                    || flow_cond_braces.iter().any(|&c| c)
+                    || flow_shape.is_clause_or_func
+                    || matches!(join.as_str(), "&&" | "||")
+                    || flow_pipe_or_bg;
+
+                let apply_flow_assigns =
+                    |map: &mut BTreeMap<String, BTreeSet<String>>,
+                     items: &[(String, bool, String)],
+                     unsets: &[String],
+                     overwrite: bool| {
+                        let mut cleared: BTreeSet<String> = BTreeSet::new();
+                        for (k, append, val) in items {
+                            if *append {
+                                let entry = map.entry(k.clone()).or_default();
+                                let prev: Vec<String> = entry.iter().cloned().collect();
+                                if overwrite && cleared.insert(k.clone()) {
+                                    entry.clear();
+                                }
+                                if prev.is_empty() {
+                                    entry.insert(val.clone());
+                                } else {
+                                    for p in prev {
+                                        entry.insert(format!("{p}{val}"));
+                                    }
+                                }
+                            } else if overwrite {
+                                let entry = map.entry(k.clone()).or_default();
+                                if cleared.insert(k.clone()) {
+                                    entry.clear();
+                                }
+                                entry.insert(val.clone());
+                            } else {
+                                map.entry(k.clone()).or_default().insert(val.clone());
                             }
                         }
-                    }
+                        for u in unsets {
+                            if overwrite {
+                                map.remove(u);
+                            } else if u == "IFS" {
+                                map.entry("IFS".to_string())
+                                    .or_default()
+                                    .insert(" \t\n".to_string());
+                            }
+                        }
+                    };
+
+                let (pre_fa, pre_fbare, pre_funsets) = extract_seg_assigns(seg);
+                let lit_pre_fa: Vec<(String, bool, String)> = pre_fa
+                    .iter()
+                    .filter(|(_, _, v)| {
+                        !v.contains('$') && !v.contains('`') && !v.contains(SUB_MARK)
+                    })
+                    .cloned()
+                    .collect();
+                for (k, _, val) in &lit_pre_fa {
+                    self.assign(k, val.clone());
                 }
+                let saved_prefix_flow_assigned =
+                    if !pre_fbare && (!lit_pre_fa.is_empty() || !pre_funsets.is_empty()) {
+                        Some(flow_assigned.clone())
+                    } else {
+                        None
+                    };
+                if !lit_pre_fa.is_empty() || !pre_funsets.is_empty() {
+                    apply_flow_assigns(
+                        &mut flow_assigned,
+                        &lit_pre_fa,
+                        &pre_funsets,
+                        pre_fbare && !flow_is_cond,
+                    );
+                }
+                let seg_has_dyn_assign = pre_fa
+                    .iter()
+                    .any(|(_, _, v)| v.contains('$') || v.contains('`') || v.contains(SUB_MARK));
                 let seg_has_pos_ref = (seg.contains('$') || seg.contains('`'))
-                    && (seg.contains("$@")
+                    && (seg_has_dyn_assign
+                        || seg.contains("$@")
                         || seg.contains("${@")
                         || seg.contains("$*")
                         || seg.contains("${*")
@@ -5617,75 +6017,92 @@ impl<'a> ParseCtx<'a> {
                         || (1..=9).any(|d| {
                             seg.contains(&format!("${d}")) || seg.contains(&format!("${{{d}"))
                         }));
-                let mut expanded_for_pos_state: Option<String> = None;
-                if !self.pos_vec.is_empty() && seg_has_pos_ref {
-                    let pv = self.pos_vec.clone();
-                    let sd = self.pos_shifted_dyn;
+                let mut pos_state_variants: Vec<String> = Vec::new();
+                if !self.pos_states.is_empty() && seg_has_pos_ref {
+                    let states = self.pos_states.clone();
                     let is_px = self.in_posix_sh;
-                    let exps = self.expand_raw_pos_seg(seg, &pv, sd, is_px)?;
-                    if exps.len() == 1 {
-                        expanded_for_pos_state = Some(exps[0].clone());
-                    }
-                    if !matches!(head, "set" | "shift") {
-                        for exp in exps {
-                            feeds.push(("shell", exp, false));
-                        }
-                    }
-                }
-                if matches!(head, "set" | "shift") {
-                    let state_ws = expanded_for_pos_state
-                        .as_deref()
-                        .and_then(|s| try_tokenize_seg(s).ok())
+                    let cleaned_head = try_tokenize_seg(strip_subshell_parens(seg))
+                        .ok()
                         .and_then(|(a, _)| try_command_words_with_assigns(&a).ok())
-                        .map(|(_, w)| w)
-                        .unwrap_or_else(|| ws.clone());
-                    if head == "set" {
-                        let mut idx = 1usize;
-                        let mut saw_opts_end = false;
-                        while idx < state_ws.len() {
-                            let w = state_ws[idx].as_str();
-                            if matches!(w, "--" | "-") {
-                                idx += 1;
-                                saw_opts_end = true;
+                        .and_then(|(_, w)| {
+                            peel_leading_kw(&w).first().map(|h| basename(h).to_string())
+                        });
+                    let is_set_or_shift = matches!(cleaned_head.as_deref(), Some("set" | "shift"));
+                    let saved_self_assigned =
+                        std::mem::replace(&mut self.assigned, flow_assigned.clone());
+                    let mut raw_res: Result<(), String> = Ok(());
+                    for (pv, sd) in states {
+                        match self.expand_raw_pos_seg(seg, &pv, sd, is_px) {
+                            Ok(exps) => {
+                                for exp in exps {
+                                    if !pos_state_variants.contains(&exp) {
+                                        pos_state_variants.push(exp.clone());
+                                    }
+                                    if !is_set_or_shift && !pre_fbare {
+                                        feeds.push(("shell", exp, false));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                raw_res = Err(e);
                                 break;
                             }
-                            if matches!(w, "-o" | "+o") {
-                                idx += 2;
-                                continue;
-                            }
-                            if (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
-                                let o_count = w[1..].bytes().filter(|&b| b == b'o').count();
-                                idx += 1 + o_count;
-                                continue;
-                            }
-                            break;
                         }
-                        if saw_opts_end || idx < state_ws.len() {
-                            let arg0 = self
-                                .pos_vec
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| "sh".to_string());
-                            let mut pv = vec![arg0];
-                            for val in &state_ws[idx..] {
-                                pv.push(val.replace(QNL, "\n"));
-                            }
-                            self.pos_vec = pv;
-                            self.pos_shifted_dyn = false;
+                    }
+                    self.assigned = saved_self_assigned;
+                    raw_res?;
+                }
+                if let Some(prev_fa) = saved_prefix_flow_assigned {
+                    flow_assigned = prev_fa;
+                }
+                if !pos_state_variants.is_empty() {
+                    let post_overwrite = !flow_is_cond && pos_state_variants.len() == 1;
+                    let mut post_items: Vec<(String, bool, String)> = Vec::new();
+                    let mut post_unsets: Vec<String> = Vec::new();
+                    let mut all_post_bare = true;
+                    for sv in &pos_state_variants {
+                        let (post_fa, pb, pu) = extract_seg_assigns(sv);
+                        if !pb {
+                            all_post_bare = false;
                         }
-                    } else if !self.pos_vec.is_empty() {
-                        if state_ws.len() == 1 {
-                            if self.pos_vec.len() > 1 {
-                                self.pos_vec.remove(1);
+                        for (k, append, val) in post_fa {
+                            self.assign(&k, val.clone());
+                            let item = (k, append, val);
+                            if !post_items.contains(&item) {
+                                post_items.push(item);
                             }
-                        } else if let Ok(n) = state_ws[1].parse::<usize>() {
-                            if self.pos_vec.len() > 1 {
-                                let drop_n = n.min(self.pos_vec.len() - 1);
-                                self.pos_vec.drain(1..1 + drop_n);
-                            }
-                        } else {
-                            self.pos_shifted_dyn = true;
                         }
+                        for u in pu {
+                            if !post_unsets.contains(&u) {
+                                post_unsets.push(u);
+                            }
+                        }
+                    }
+                    if all_post_bare && (!post_items.is_empty() || !post_unsets.is_empty()) {
+                        apply_flow_assigns(
+                            &mut flow_assigned,
+                            &post_items,
+                            &post_unsets,
+                            post_overwrite,
+                        );
+                    }
+                }
+                if pos_state_variants.is_empty() {
+                    pos_state_variants.push(seg.clone());
+                }
+                apply_pos_mutation(&mut self.pos_states, &pos_state_variants, flow_is_cond)?;
+                flow_cond_depth = flow_cond_depth.saturating_sub(flow_shape.cond_closes);
+                flow_case_depth = flow_case_depth.saturating_sub(flow_shape.case_closes);
+                for _ in 0..flow_shape.close_braces {
+                    flow_cond_braces.pop();
+                }
+                for _ in 0..flow_shape.close_subshells {
+                    if let Some(snap) = flow_subshells.pop() {
+                        self.pos_states = snap.pos_states;
+                        flow_assigned = snap.assigned;
+                        flow_cond_depth = snap.cond_depth;
+                        flow_case_depth = snap.case_depth;
+                        flow_cond_braces = snap.cond_braces;
                     }
                 }
                 if matches!(head, "read" | "mapfile" | "readarray") {
@@ -6139,56 +6556,32 @@ impl<'a> ParseCtx<'a> {
             } else {
                 true
             };
-            // Bind positional parameters (`$0`, `$1`..`$N`, `$@`, `$*`) when invoking `bash -c '...' arg0 arg1...`.
-            let mut saved_pos: Vec<(String, Option<BTreeSet<String>>)> = Vec::new();
-            if SHELLS.contains(&sh_head) {
-                let inv = parse_shell_invocation(&sh_ws);
-                if inv.has_c && inv.operand_idx + 1 < sh_ws.len() {
-                    saved_pos.push(("0".to_string(), self.assigned.get("0").cloned()));
-                    self.assign("0", sh_ws[inv.operand_idx + 1].replace(QNL, " "));
-                    if inv.operand_idx + 2 < sh_ws.len() {
-                        saved_pos.push((
-                            "__pos_all__".to_string(),
-                            self.assigned.get("__pos_all__").cloned(),
-                        ));
-                        for (pos_i, val) in sh_ws[inv.operand_idx + 2..].iter().enumerate() {
-                            let key = (pos_i + 1).to_string();
-                            saved_pos.push((key.clone(), self.assigned.get(&key).cloned()));
-                            let clean = val.replace(QNL, " ");
-                            self.assign(&key, clean.clone());
-                            self.assign("__pos_all__", clean);
-                        }
-                    }
-                }
-            }
-            let prev_posix = self.in_posix_sh;
-            self.in_posix_sh = next_posix;
-            let expanded = self.expand_braces(&raw_body);
-            let pairs_res = self.body_pairs(&expanded, texts.as_deref_mut());
-            let inner_res = match pairs_res {
-                Ok(pairs) => {
-                    let mut res = Ok(());
-                    for (_, inner) in pairs {
-                        match self.views(&inner, depth + 1, texts.as_deref_mut()) {
-                            Ok(more) => out.extend(more),
-                            Err(e) => {
-                                res = Err(e);
-                                break;
+            // Bind positional parameters (`$0`, `$1`..`$N`, `$@`, `$*`) and isolate from outer
+            // positional state when invoking `bash -c '...' [arg0 arg1...]`.
+            let inner_res = self.with_shell_c_pos_scope(&ws, |this| {
+                let prev_posix = this.in_posix_sh;
+                this.in_posix_sh = next_posix;
+                let expanded = this.expand_braces(&raw_body);
+                let pairs_res = this.body_pairs(&expanded, texts.as_deref_mut());
+                let res = match pairs_res {
+                    Ok(pairs) => {
+                        let mut r = Ok(());
+                        for (_, inner) in pairs {
+                            match this.views(&inner, depth + 1, texts.as_deref_mut()) {
+                                Ok(more) => out.extend(more),
+                                Err(e) => {
+                                    r = Err(e);
+                                    break;
+                                }
                             }
                         }
+                        r
                     }
-                    res
-                }
-                Err(e) => Err(e),
-            };
-            self.in_posix_sh = prev_posix;
-            for (k, prev_v) in saved_pos.into_iter().rev() {
-                if let Some(v) = prev_v {
-                    self.assigned.insert(k, v);
-                } else {
-                    self.assigned.remove(&k);
-                }
-            }
+                    Err(e) => Err(e),
+                };
+                this.in_posix_sh = prev_posix;
+                res
+            });
             inner_res?;
         }
         Ok(out)
@@ -6600,27 +6993,27 @@ impl<'a> ParseCtx<'a> {
                 } else {
                     None
                 };
-                let mut runs: Vec<(String, bool)> = Vec::new();
+                let mut runs: Vec<(String, bool, bool)> = Vec::new();
                 if let Some(b) = body {
-                    runs.push((b, mine && !is_deferred_def(&st.ws)));
+                    runs.push((b, mine && !is_deferred_def(&st.ws), true));
                 }
                 if opts.depth < 3 {
                     let (st_assigns, _) =
                         try_command_words_with_assigns(&st.args).unwrap_or_default();
                     for ab in self.arith_eval_bodies(&st.args, &st_assigns, &st.ws)? {
-                        runs.push((ab, false));
+                        runs.push((ab, false, false));
                     }
                     for (kind, prog, arm) in &st.feeds {
                         if *kind == "interp" {
                             for code in code_commands(prog) {
-                                runs.push((code, false));
+                                runs.push((code, false, false));
                             }
                         } else {
-                            runs.push((prog.clone(), token && *arm && !repeat));
+                            runs.push((prog.clone(), token && *arm && !repeat, false));
                         }
                     }
                 }
-                for (text, lead) in &runs {
+                for (text, lead, is_body) in &runs {
                     let sub_opts = ScopeOpts {
                         armed: *lead,
                         depth: opts.depth + 1,
@@ -6630,7 +7023,14 @@ impl<'a> ParseCtx<'a> {
                         path_hijacked,
                         egress_shadowed,
                     };
-                    match self.unreceipted_scope_inner(text, sub_opts) {
+                    let scope_res = if *is_body {
+                        self.with_shell_c_pos_scope(&st.ws, |this| {
+                            this.unreceipted_scope_inner(text, sub_opts)
+                        })
+                    } else {
+                        self.unreceipted_scope_inner(text, sub_opts)
+                    };
+                    match scope_res {
                         Ok(true) => return Ok(true),
                         Ok(false) => {}
                         Err(_) => {
@@ -6831,12 +7231,14 @@ impl<'a> ParseCtx<'a> {
                 None
             };
             let final_words = if let Some(b) = body {
-                let mut scratch = BTreeMap::new();
-                let lines = self
-                    .expand(&b, 0, 0, &mut scratch)
-                    .map(|(parts, _)| parts.join("\n"))
-                    .unwrap_or(b);
-                vec![words[0].clone(), self.rline(&lines, depth + 1)]
+                self.with_shell_c_pos_scope(&words, |this| {
+                    let mut scratch = BTreeMap::new();
+                    let lines = this
+                        .expand(&b, 0, 0, &mut scratch)
+                        .map(|(parts, _)| parts.join("\n"))
+                        .unwrap_or(b);
+                    vec![words[0].clone(), this.rline(&lines, depth + 1)]
+                })
             } else {
                 data_dropped(&words)
             };
@@ -6903,11 +7305,14 @@ impl<'a> ParseCtx<'a> {
             if depth < 4 {
                 if let Some(body) = self.inner_body(&ws) {
                     if !body.is_empty() {
-                        let mut scratch = BTreeMap::new();
-                        let Ok((parts, _)) = self.expand(&body, 0, 0, &mut scratch) else {
-                            return true;
-                        };
-                        if parts.iter().any(|p| self.has_write(p, depth + 1)) {
+                        let wrote = self.with_shell_c_pos_scope(&ws, |this| {
+                            let mut scratch = BTreeMap::new();
+                            let Ok((parts, _)) = this.expand(&body, 0, 0, &mut scratch) else {
+                                return true;
+                            };
+                            parts.iter().any(|p| this.has_write(p, depth + 1))
+                        });
+                        if wrote {
                             return true;
                         }
                     }
@@ -10270,18 +10675,32 @@ fn reader_kind(ws: &[String]) -> Option<&'static str> {
     }
 }
 
-/// Decode a single backslash escape at `chars[i] == '\\'`. Returns `(emitted_opt, next_index, stop)`
-/// where `code == 0` emits `None` (matching Bash/dash stripping NUL bytes from stdin/scripts).
-fn decode_one_escape(chars: &[char], i: usize, percent_b: bool) -> (Option<String>, usize, bool) {
+/// Decode a single backslash escape at `chars[i] == '\\'`.
+/// Returns `(emitted_opt, next_index, stop, is_gnu_esc)` where `code == 0` emits `None`
+/// (matching Bash/dash stripping NUL bytes from stdin/scripts) and `is_gnu_esc` flags
+/// GNU-only extensions (`\e`, `\E`, `\x`, `\u`, `\U`) that POSIX `/bin/dash` leaves literal.
+fn decode_one_escape(
+    chars: &[char],
+    i: usize,
+    percent_b: bool,
+    gnu_escapes: bool,
+) -> (Option<String>, usize, bool, bool) {
     let n = chars.len();
     if i + 1 >= n {
-        return (Some("\\".to_string()), n, false);
+        return (Some("\\".to_string()), n, false, false);
     }
     let nxt = chars[i + 1];
+    if matches!(nxt, 'e' | 'E') {
+        let out = if gnu_escapes {
+            "\x1b".to_string()
+        } else {
+            format!("\\{nxt}")
+        };
+        return (Some(out), i + 2, false, true);
+    }
     let simple = match nxt {
         'a' => Some('\x07'),
         'b' => Some('\x08'),
-        'e' | 'E' => Some('\x1b'),
         'f' => Some('\x0c'),
         'n' => Some('\n'),
         'r' => Some('\r'),
@@ -10294,7 +10713,7 @@ fn decode_one_escape(chars: &[char], i: usize, percent_b: bool) -> (Option<Strin
         _ => None,
     };
     if let Some(c) = simple {
-        return (Some(c.to_string()), i + 2, false);
+        return (Some(c.to_string()), i + 2, false, false);
     }
     if ('0'..='7').contains(&nxt) {
         let max_digits = if percent_b && nxt == '0' { 4 } else { 3 };
@@ -10315,7 +10734,7 @@ fn decode_one_escape(chars: &[char], i: usize, percent_b: bool) -> (Option<Strin
         } else {
             Some(char::from_u32(code).unwrap_or('?').to_string())
         };
-        return (emitted, end, false);
+        return (emitted, end, false, false);
     }
     if matches!(nxt, 'x' | 'u' | 'U') {
         let max_len = match nxt {
@@ -10328,6 +10747,9 @@ fn decode_one_escape(chars: &[char], i: usize, percent_b: bool) -> (Option<Strin
             end += 1;
         }
         if end > i + 2 {
+            if !gnu_escapes {
+                return (Some(format!("\\{nxt}")), i + 2, false, true);
+            }
             let digits: String = chars[i + 2..end].iter().collect();
             let code = u32::from_str_radix(&digits, 16).unwrap_or(0x110000);
             let emitted = if code == 0 {
@@ -10335,21 +10757,30 @@ fn decode_one_escape(chars: &[char], i: usize, percent_b: bool) -> (Option<Strin
             } else {
                 Some(char::from_u32(code).unwrap_or('?').to_string())
             };
-            return (emitted, end, false);
+            return (emitted, end, false, true);
         }
-        return (Some(format!("\\{nxt}")), i + 2, false);
+        return (Some(format!("\\{nxt}")), i + 2, false, false);
     }
     if nxt == 'c' && percent_b {
-        return (None, n, true);
+        return (None, n, true, false);
     }
-    (Some(format!("\\{nxt}")), i + 2, false)
+    (Some(format!("\\{nxt}")), i + 2, false, false)
 }
 
-fn decode_escapes_info(text: &str, percent_b: bool) -> (String, bool) {
+struct EscapeInfo {
+    text: String,
+    had_nul: bool,
+    stopped: bool,
+    had_gnu_esc: bool,
+}
+
+fn decode_escapes_info(text: &str, percent_b: bool, gnu_escapes: bool) -> EscapeInfo {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(text.len());
     let mut had_nul = false;
+    let mut stopped = false;
+    let mut had_gnu_esc = false;
     let mut i = 0;
 
     while i < n {
@@ -10363,23 +10794,81 @@ fn decode_escapes_info(text: &str, percent_b: bool) -> (String, bool) {
             i += 1;
             continue;
         }
-        let (emitted, next_i, stop) = decode_one_escape(&chars, i, percent_b);
+        let (emitted, next_i, stop, is_gnu) = decode_one_escape(&chars, i, percent_b, gnu_escapes);
+        had_gnu_esc |= is_gnu;
         if let Some(s) = emitted {
             out.push_str(&s);
         } else if !stop {
             had_nul = true;
         }
         if stop {
+            stopped = true;
             break;
         }
         i = next_i;
     }
 
-    (out, had_nul)
+    EscapeInfo {
+        text: out,
+        had_nul,
+        stopped,
+        had_gnu_esc,
+    }
 }
 
 fn decode_escapes(text: &str, percent_b: bool) -> String {
-    decode_escapes_info(text, percent_b).0
+    decode_escapes_info(text, percent_b, true).text
+}
+
+/// Decode Bash `${var@E}` ANSI-C escapes: supports `\cX` control characters and truncates at the
+/// first NUL byte (`\0`, `\x00`, `\u0000`, `\c@`), matching GNU Bash `${var@E}`.
+fn decode_ansi_c_e(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '\0' {
+            break;
+        }
+        if ch != '\\' {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if i + 1 < n && chars[i + 1] == 'c' {
+            if i + 2 >= n {
+                out.push_str("\\c");
+                break;
+            }
+            let (ctrl, next_i) = if chars[i + 2] == '\\' && i + 3 < n && chars[i + 3] == '\\' {
+                ('\\', i + 4)
+            } else {
+                (chars[i + 2], i + 3)
+            };
+            if !ctrl.is_ascii() {
+                return None;
+            }
+            let code = (ctrl as u8) & 0x1f;
+            if code == 0 {
+                break;
+            }
+            out.push(code as char);
+            i = next_i;
+            continue;
+        }
+        let (emitted, next_i, stop, _) = decode_one_escape(&chars, i, false, true);
+        if stop {
+            break;
+        }
+        match emitted {
+            Some(s) => out.push_str(&s),
+            None => break, // Truncate at first NUL byte.
+        }
+        i = next_i;
+    }
+    Some(out)
 }
 
 fn find_literal_cmd_sub(s: &str, from: usize) -> Option<(usize, usize, String)> {
@@ -10560,49 +11049,610 @@ fn balanced_braced_param_end(s: &str, open_brace: usize, in_posix_dq: bool) -> O
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    Unquoted,
+    Single,
+    Double,
+}
+
+fn quote_state_at(s: &str, pos: usize) -> QuoteState {
+    let bytes = s.as_bytes();
+    let limit = pos.min(bytes.len());
+    let mut i = 0usize;
+    let mut state = QuoteState::Unquoted;
+    let mut in_ansic = false;
+    while i < limit {
+        let b = bytes[i];
+        if in_ansic {
+            if b == b'\\' && i + 1 < limit {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_ansic = false;
+                state = QuoteState::Unquoted;
+            }
+            i += 1;
+            continue;
+        }
+        match state {
+            QuoteState::Single => {
+                if b == b'\'' {
+                    state = QuoteState::Unquoted;
+                }
+                i += 1;
+            }
+            QuoteState::Double => {
+                if b == b'\\' && i + 1 < limit {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    state = QuoteState::Unquoted;
+                }
+                i += 1;
+            }
+            QuoteState::Unquoted => {
+                if b == b'\\' && i + 1 < limit {
+                    i += 2;
+                    continue;
+                }
+                if b == b'$' && i + 1 < limit && bytes[i + 1] == b'\'' {
+                    state = QuoteState::Single;
+                    in_ansic = true;
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    state = QuoteState::Single;
+                } else if b == b'"' {
+                    state = QuoteState::Double;
+                }
+                i += 1;
+            }
+        }
+    }
+    state
+}
+
 fn is_inside_dq(s: &str, pos: usize) -> bool {
-    let Some(prefix) = s.get(..pos) else {
+    quote_state_at(s, pos) == QuoteState::Double
+}
+
+fn is_inside_sq(s: &str, pos: usize) -> bool {
+    quote_state_at(s, pos) == QuoteState::Single
+}
+
+fn is_escaped_at(s: &str, pos: usize) -> bool {
+    if pos == 0 || pos > s.len() || is_inside_sq(s, pos) {
         return false;
-    };
+    }
+    let bytes = s.as_bytes();
+    let mut backslashes = 0usize;
+    let mut i = pos;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+const MAX_POS_STATES: usize = 16;
+
+struct SubshellSnapshot {
+    pos_states: Vec<(Vec<String>, bool)>,
+    assigned: BTreeMap<String, BTreeSet<String>>,
+    cond_depth: usize,
+    case_depth: usize,
+    cond_braces: Vec<bool>,
+}
+
+#[derive(Default)]
+struct SegControlShape {
+    open_subshells: usize,
+    close_subshells: usize,
+    cond_opens: usize,
+    cond_closes: usize,
+    case_opens: usize,
+    case_closes: usize,
+    open_braces: usize,
+    close_braces: usize,
+    is_clause_or_func: bool,
+}
+
+fn scan_seg_control_shape(seg: &str, in_case_start: usize, raw_ws: &[String]) -> SegControlShape {
+    let mut shape = SegControlShape::default();
+    if func_def_name(raw_ws).is_some() || raw_ws.first().is_some_and(|w| w.as_str() == "function") {
+        shape.is_clause_or_func = true;
+    }
+    let bytes = seg.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
     let mut in_sq = false;
+    let mut in_ansic = false;
     let mut in_dq = false;
-    let mut in_sq_dq = false;
-    let mut escaped = false;
-    for ch in prefix.chars() {
-        if escaped {
-            escaped = false;
+    let mut in_bt = false;
+    let mut sub_paren_depth = 0usize;
+    let mut in_case = in_case_start;
+    let mut word_start: Option<usize> = None;
+
+    let flush_word = |start_opt: &mut Option<usize>,
+                      end: usize,
+                      shape: &mut SegControlShape,
+                      in_case: &mut usize| {
+        if let Some(st) = start_opt.take() {
+            let w = &seg[st..end];
+            match w {
+                "if" | "while" | "until" | "for" | "select" => shape.cond_opens += 1,
+                "case" => {
+                    shape.cond_opens += 1;
+                    shape.case_opens += 1;
+                    *in_case += 1;
+                }
+                "fi" | "done" => shape.cond_closes += 1,
+                "esac" => {
+                    shape.cond_closes += 1;
+                    shape.case_closes += 1;
+                    *in_case = in_case.saturating_sub(1);
+                }
+                "then" | "else" | "elif" | "do" | "function" => shape.is_clause_or_func = true,
+                "{" => shape.open_braces += 1,
+                "}" => shape.close_braces += 1,
+                _ => {}
+            }
+        }
+    };
+
+    while i < n {
+        let b = bytes[i];
+        if in_ansic {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_ansic = false;
+                in_sq = false;
+            }
+            i += 1;
             continue;
         }
         if in_sq {
-            if ch == '\'' {
+            if b == b'\'' {
                 in_sq = false;
-                in_sq_dq = false;
-            } else if ch == '"' {
-                in_sq_dq = !in_sq_dq;
-            } else if ch == '\\' && in_sq_dq {
-                escaped = true;
             }
+            i += 1;
             continue;
         }
         if in_dq {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_dq = false,
-                _ => {}
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bt {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < n {
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'#' && word_start.is_none() {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
             }
             continue;
         }
-        match ch {
-            '\\' => escaped = true,
-            '\'' => {
-                in_sq = true;
-                in_sq_dq = false;
+        if b == b'$' && i + 1 < n && bytes[i + 1] == b'\'' {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            in_sq = true;
+            in_ansic = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            in_bt = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            if let Some(end) = balanced_braced_param_end(seg, i + 1, false) {
+                i = end;
+                continue;
             }
-            '"' => in_dq = true,
-            _ => {}
+        }
+        if b == b'(' {
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+            let attached_non_sub = prev.is_some_and(|p| {
+                matches!(
+                    p,
+                    b'$' | b'<' | b'>' | b'=' | b'@' | b'*' | b'+' | b'?' | b'!'
+                ) || p.is_ascii_alphanumeric()
+                    || p == b'_'
+            });
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            // Skip empty `()` / `( )` pairs (function header `f () { ... }`, never a subshell).
+            let mut look = i + 1;
+            while look < n && matches!(bytes[look], b' ' | b'\t') {
+                look += 1;
+            }
+            if look < n && bytes[look] == b')' {
+                if !attached_non_sub {
+                    shape.is_clause_or_func = true;
+                }
+                i = look + 1;
+                continue;
+            }
+            if sub_paren_depth > 0 || attached_non_sub {
+                sub_paren_depth += 1;
+            } else if in_case == 0 {
+                shape.open_subshells += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            if sub_paren_depth > 0 {
+                sub_paren_depth -= 1;
+            } else if in_case > 0 {
+                shape.is_clause_or_func = true;
+            } else {
+                shape.close_subshells += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|') {
+            flush_word(&mut word_start, i, &mut shape, &mut in_case);
+            i += 1;
+            continue;
+        }
+        if word_start.is_none() {
+            word_start = Some(i);
+        }
+        i += 1;
+    }
+    flush_word(&mut word_start, n, &mut shape, &mut in_case);
+    shape
+}
+
+fn strip_subshell_parens(seg: &str) -> &str {
+    let mut s = seg.trim();
+    if s.starts_with("((") && s.ends_with("))") {
+        return s;
+    }
+    while let Some(rest) = s.strip_prefix('(') {
+        s = rest.trim_start();
+    }
+    while s.ends_with(')')
+        && !s.ends_with("()")
+        && quote_state_at(s, s.len() - 1) == QuoteState::Unquoted
+        && !is_escaped_at(s, s.len() - 1)
+    {
+        s = s[..s.len() - 1].trim_end();
+    }
+    s
+}
+
+fn peel_leading_kw(ws: &[String]) -> &[String] {
+    let mut i = 0usize;
+    while i < ws.len() {
+        if matches!(
+            ws[i].as_str(),
+            "then" | "do" | "else" | "elif" | "!" | "time" | "{" | "("
+        ) {
+            i += 1;
+            continue;
+        }
+        if ws[i] == "function" && i + 1 < ws.len() {
+            i += 2;
+            if i < ws.len() && ws[i] == "{" {
+                i += 1;
+            }
+            continue;
+        }
+        if ws[i].ends_with("()") && ws[i].len() > 2 && i + 1 < ws.len() && ws[i + 1] == "{" {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    &ws[i..]
+}
+
+fn parse_set_pos_args(ws: &[String]) -> Option<Vec<String>> {
+    if ws.first().map(|w| basename(w)) != Some("set") {
+        return None;
+    }
+    let mut idx = 1usize;
+    let mut saw_opts_end = false;
+    while idx < ws.len() {
+        let w = ws[idx].as_str();
+        if matches!(w, "--" | "-") {
+            idx += 1;
+            saw_opts_end = true;
+            break;
+        }
+        if matches!(w, "-o" | "+o") {
+            idx += 2;
+            continue;
+        }
+        if (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
+            let o_count = w[1..].bytes().filter(|&b| b == b'o').count();
+            idx += 1 + o_count;
+            continue;
+        }
+        break;
+    }
+    if saw_opts_end || idx < ws.len() {
+        Some(ws[idx..].iter().map(|v| v.replace(QNL, "\n")).collect())
+    } else {
+        None
+    }
+}
+
+/// Extract variable assignments `(name, is_append, value)`, whether the segment is a bare
+/// assignment (no trailing command), and `unset` targets from a segment — covering plain `k=v`,
+/// `export`/`declare`/`typeset`/`local`/`readonly k=v`, `printf -v k [--] fmt args...`,
+/// and `read ... IFS`.
+fn extract_seg_assigns(seg: &str) -> (Vec<(String, bool, String)>, bool, Vec<String>) {
+    let mut out: Vec<(String, bool, String)> = Vec::new();
+    let mut unsets: Vec<String> = Vec::new();
+    let cleaned = strip_subshell_parens(seg);
+    let Ok((args, _)) = try_tokenize_seg(cleaned) else {
+        return (out, false, unsets);
+    };
+    let Ok((assigns, raw_ws)) = try_command_words_with_assigns(&args) else {
+        return (out, false, unsets);
+    };
+    let push_kv = |out: &mut Vec<(String, bool, String)>, tok: &str| {
+        if let Some(eq) = tok.find('=') {
+            let raw_k = &tok[..eq];
+            let (k, append) = if let Some(stripped) = raw_k.strip_suffix('+') {
+                (stripped, true)
+            } else {
+                (raw_k, false)
+            };
+            if is_ident(k) {
+                out.push((k.to_string(), append, tok[eq + 1..].replace(QNL, "\n")));
+            }
+        }
+    };
+    for a in &assigns {
+        push_kv(&mut out, a);
+    }
+    let mut ws = peel_leading_kw(&raw_ws);
+    while !ws.is_empty() && is_env_assign(&ws[0]) {
+        push_kv(&mut out, &ws[0]);
+        ws = &ws[1..];
+    }
+    if ws.is_empty() {
+        return (out, true, unsets);
+    }
+    let head = basename(&ws[0]);
+    if DECLARERS.contains(&head) {
+        let mut i = 1usize;
+        let mut after_dd = false;
+        while i < ws.len() {
+            let w = ws[i].as_str();
+            if !after_dd && w == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if !after_dd && (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
+                i += 1;
+                continue;
+            }
+            push_kv(&mut out, w);
+            i += 1;
+        }
+        return (out, true, unsets);
+    }
+    if head == "printf" {
+        let mut target_opt: Option<&str> = None;
+        let mut k = 1usize;
+        while k < ws.len() {
+            let w = ws[k].as_str();
+            if w == "--" {
+                k += 1;
+                break;
+            }
+            if w == "-v" && k + 1 < ws.len() {
+                target_opt = Some(ws[k + 1].as_str());
+                k += 2;
+                continue;
+            }
+            if let Some(t) = w.strip_prefix("-v") {
+                if !t.is_empty() {
+                    target_opt = Some(t);
+                    k += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if let (Some(target), true) = (target_opt, k < ws.len()) {
+            let base = target.split('[').next().unwrap_or(target);
+            if is_ident(base) {
+                if is_pure_numeric_strftime_fmt(&ws[k]) {
+                    out.push((base.to_string(), false, UNRESOLVED_NUM.to_string()));
+                } else {
+                    let (whole, unread) = printf_render(&ws[k], &ws[k + 1..], false);
+                    out.push((base.to_string(), false, whole));
+                    if unread {
+                        let alt = printf_render(&ws[k], &ws[k + 1..], true).0;
+                        out.push((base.to_string(), false, alt));
+                    }
+                }
+                return (out, true, unsets);
+            }
         }
     }
-    in_dq || in_sq_dq
+    if head == "unset" {
+        for w in &ws[1..] {
+            if w.starts_with('-') {
+                continue;
+            }
+            if is_ident(w) {
+                unsets.push(w.clone());
+            }
+        }
+        return (out, true, unsets);
+    }
+    if head == "read" {
+        for name in parse_read_targets(ws) {
+            let base = name.split('[').next().unwrap_or(&name);
+            if base == "IFS" {
+                // `read IFS` modifies IFS at runtime; record a sentinel unless resolved via `<<<`.
+                if let Ok((_, rds)) = redirs(cleaned) {
+                    let mut got_hs = false;
+                    for (_, op, tgt) in rds {
+                        if op == "<<<" {
+                            out.push((
+                                "IFS".to_string(),
+                                false,
+                                tgt.replace(QNL, "\n")
+                                    .split('\n')
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            ));
+                            got_hs = true;
+                        }
+                    }
+                    if !got_hs {
+                        out.push(("IFS".to_string(), false, UNRESOLVED.to_string()));
+                    }
+                } else {
+                    out.push(("IFS".to_string(), false, UNRESOLVED.to_string()));
+                }
+            }
+        }
+    }
+    (out, false, unsets)
+}
+
+fn apply_pos_mutation(
+    pos_states: &mut Vec<(Vec<String>, bool)>,
+    state_variants: &[String],
+    is_conditional: bool,
+) -> Result<(), String> {
+    let mut mutated_any = false;
+    let mut next_states: Vec<(Vec<String>, bool)> = Vec::new();
+    let push_state = |list: &mut Vec<(Vec<String>, bool)>, st: (Vec<String>, bool)| {
+        if !list.contains(&st) {
+            list.push(st);
+        }
+    };
+    for sv in state_variants {
+        let cleaned = strip_subshell_parens(sv);
+        let Ok((args, _)) = try_tokenize_seg(cleaned) else {
+            continue;
+        };
+        let Ok((_, raw_ws)) = try_command_words_with_assigns(&args) else {
+            continue;
+        };
+        let ws = peel_leading_kw(&raw_ws);
+        let Some(head) = ws.first().map(|w| basename(w)) else {
+            continue;
+        };
+        if let Some(new_pargs) = parse_set_pos_args(ws) {
+            mutated_any = true;
+            if pos_states.is_empty() {
+                let mut pv = vec!["sh".to_string()];
+                pv.extend(new_pargs);
+                push_state(&mut next_states, (pv, false));
+            } else {
+                for (pv, _) in pos_states.iter() {
+                    let arg0 = pv.first().cloned().unwrap_or_else(|| "sh".to_string());
+                    let mut npv = vec![arg0];
+                    npv.extend(new_pargs.iter().cloned());
+                    push_state(&mut next_states, (npv, false));
+                }
+            }
+        } else if head == "shift" && !pos_states.is_empty() {
+            mutated_any = true;
+            if ws.len() == 1 {
+                for (pv, sd) in pos_states.iter() {
+                    let mut npv = pv.clone();
+                    if npv.len() > 1 {
+                        npv.remove(1);
+                    }
+                    push_state(&mut next_states, (npv, *sd));
+                }
+            } else if let Ok(n) = ws[1].parse::<usize>() {
+                for (pv, sd) in pos_states.iter() {
+                    let mut npv = pv.clone();
+                    if npv.len() > 1 {
+                        let drop_n = n.min(npv.len() - 1);
+                        npv.drain(1..1 + drop_n);
+                    }
+                    push_state(&mut next_states, (npv, *sd));
+                }
+            } else {
+                for (pv, _) in pos_states.iter() {
+                    push_state(&mut next_states, (pv.clone(), true));
+                }
+            }
+        }
+    }
+    if !mutated_any {
+        return Ok(());
+    }
+    if !is_conditional && state_variants.len() == 1 {
+        *pos_states = next_states;
+    } else {
+        for st in next_states {
+            if !pos_states.contains(&st) {
+                pos_states.push(st);
+            }
+        }
+    }
+    if pos_states.len() > MAX_POS_STATES {
+        return Err("positional parameter state tracking exceeded hook limit".to_string());
+    }
+    Ok(())
+}
+
+fn ifs_is_unresolved(ifs_vals: Option<&BTreeSet<String>>) -> bool {
+    ifs_vals.is_some_and(|vals| {
+        vals.iter().any(|v| {
+            v.contains('$') || v.contains('`') || v.contains(SUB_MARK) || v.contains(UNRESOLVED)
+        })
+    })
 }
 
 fn split_slice_off_len(rest: &str) -> Option<(&str, Option<&str>)> {
@@ -10855,6 +11905,7 @@ fn resolve_mod_vars(ms: &str, assigned: &BTreeMap<String, BTreeSet<String>>) -> 
     let mut out = String::with_capacity(n + 16);
     let mut i = 0usize;
     let mut in_sq = false;
+    let mut in_dq = false;
     let mut escaped = false;
     while i < n {
         let ch = ms[i..].chars().next()?;
@@ -10879,8 +11930,14 @@ fn resolve_mod_vars(ms: &str, assigned: &BTreeMap<String, BTreeSet<String>>) -> 
             i += clen;
             continue;
         }
-        if ch == '\'' {
+        if !in_dq && ch == '\'' {
             in_sq = true;
+            out.push(ch);
+            i += clen;
+            continue;
+        }
+        if ch == '"' {
+            in_dq = !in_dq;
             out.push(ch);
             i += clen;
             continue;
@@ -10924,7 +11981,21 @@ fn resolve_mod_vars(ms: &str, assigned: &BTreeMap<String, BTreeSet<String>>) -> 
             if only.contains('$') || only.contains('`') || only.contains(SUB_MARK) {
                 return None;
             }
-            out.push_str(only);
+            if in_dq {
+                for vc in only.chars() {
+                    if matches!(vc, '"' | '\\') {
+                        out.push('\\');
+                    }
+                    out.push(vc);
+                }
+            } else {
+                for vc in only.chars() {
+                    if matches!(vc, '"' | '\'') {
+                        out.push('\\');
+                    }
+                    out.push(vc);
+                }
+            }
             i = j;
             continue;
         }
@@ -11236,6 +12307,9 @@ fn run_bash_pattern_dp(
                 for j in 0..rem {
                     if dp[j] {
                         let c = chars[start + j];
+                        if !classes.is_empty() && !c.is_ascii() {
+                            return None;
+                        }
                         let matched = ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi)
                             || classes.iter().any(|pc| pc.matches(c));
                         if matched != *negated {
@@ -11284,8 +12358,11 @@ fn split_bash_subst(rest: &str) -> (&str, &str) {
     (rest, "")
 }
 
-fn expand_bash_subst_rep(rep: &str) -> Option<String> {
-    if rep.len() > 256 || rep.contains('$') || rep.contains('`') || rep.contains(SUB_MARK) {
+fn expand_bash_subst_rep(
+    rep: &str,
+    assigned: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    if rep.len() > 256 || rep.contains("$(") || rep.contains('`') || rep.contains(SUB_MARK) {
         return None;
     }
     let chars: Vec<char> = rep.chars().collect();
@@ -11322,6 +12399,15 @@ fn expand_bash_subst_rep(rep: &str) -> Option<String> {
                     continue;
                 }
             }
+            if ch == '$' {
+                let (val, next_i) = expand_single_assigned_var_chars(&chars, i, assigned)?;
+                if val.contains('&') {
+                    return None;
+                }
+                out.push_str(&val);
+                i = next_i;
+                continue;
+            }
             if ch == '&' {
                 return None;
             }
@@ -11336,6 +12422,14 @@ fn expand_bash_subst_rep(rep: &str) -> Option<String> {
                 }
                 out.push(chars[i + 1]);
                 i += 2;
+            }
+            '$' => {
+                let (val, next_i) = expand_single_assigned_var_chars(&chars, i, assigned)?;
+                if val.contains('&') {
+                    return None;
+                }
+                out.push_str(&val);
+                i = next_i;
             }
             '&' => return None,
             '\'' => {
@@ -11352,10 +12446,65 @@ fn expand_bash_subst_rep(rep: &str) -> Option<String> {
             }
         }
     }
-    if in_sq || in_dq {
+    if in_sq || in_dq || out.len() > 512 {
         return None;
     }
     Some(out)
+}
+
+fn expand_single_assigned_var_chars(
+    chars: &[char],
+    dollar_pos: usize,
+    assigned: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<(String, usize)> {
+    let n = chars.len();
+    let mut j = dollar_pos + 1;
+    let braced = j < n && chars[j] == '{';
+    if braced {
+        j += 1;
+    }
+    let start = j;
+    if j < n && (chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+        j += 1;
+        while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+    } else if j < n && chars[j].is_ascii_digit() {
+        if braced {
+            while j < n && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+        } else {
+            j += 1;
+        }
+    } else {
+        return None;
+    }
+    let name: String = chars[start..j].iter().collect();
+    if braced {
+        if j < n && chars[j] == '}' {
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    let vals = assigned.get(&name)?;
+    if vals.len() != 1 {
+        return None;
+    }
+    let only = vals.iter().next()?;
+    if only.contains('$') || only.contains('`') || only.contains(SUB_MARK) {
+        return None;
+    }
+    Some((only.clone(), j))
+}
+
+fn compile_resolved_bash_pattern(
+    pat: &str,
+    assigned: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<Vec<BashPatAtom>> {
+    let resolved = resolve_mod_vars(pat, assigned)?;
+    compile_bash_pattern(&resolved)
 }
 
 fn toggle_case_char(c: char) -> String {
@@ -11373,22 +12522,22 @@ fn apply_bash_str_mod(
     ms: &str,
     assigned: &BTreeMap<String, BTreeSet<String>>,
     allow_substring: bool,
+    steps: &mut usize,
 ) -> Option<String> {
     if val.len() > 512 {
         return None;
     }
     let chars: Vec<char> = val.chars().collect();
     let n = chars.len();
-    let mut steps = 0usize;
 
     if let Some(pat) = ms.strip_prefix("##") {
         if pat.is_empty() {
             return Some(val.to_string());
         }
-        let atoms = compile_bash_pattern(pat)?;
+        let atoms = compile_resolved_bash_pattern(pat, assigned)?;
         let mut dp = vec![false; n + 1];
         let mut next = vec![false; n + 1];
-        run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, &mut steps)?;
+        run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, steps)?;
         if let Some(len) = (0..=n).rev().find(|&l| dp[l]) {
             return Some(chars[len..].iter().collect());
         }
@@ -11398,10 +12547,10 @@ fn apply_bash_str_mod(
         if pat.is_empty() {
             return Some(val.to_string());
         }
-        let atoms = compile_bash_pattern(pat)?;
+        let atoms = compile_resolved_bash_pattern(pat, assigned)?;
         let mut dp = vec![false; n + 1];
         let mut next = vec![false; n + 1];
-        run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, &mut steps)?;
+        run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, steps)?;
         if let Some(len) = (0..=n).find(|&l| dp[l]) {
             return Some(chars[len..].iter().collect());
         }
@@ -11411,11 +12560,11 @@ fn apply_bash_str_mod(
         if pat.is_empty() {
             return Some(val.to_string());
         }
-        let atoms = compile_bash_pattern(pat)?;
+        let atoms = compile_resolved_bash_pattern(pat, assigned)?;
         let mut dp = vec![false; n + 1];
         let mut next = vec![false; n + 1];
         for i in 0..=n {
-            run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, &mut steps)?;
+            run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, steps)?;
             if dp[n - i] {
                 return Some(chars[..i].iter().collect());
             }
@@ -11426,11 +12575,11 @@ fn apply_bash_str_mod(
         if pat.is_empty() {
             return Some(val.to_string());
         }
-        let atoms = compile_bash_pattern(pat)?;
+        let atoms = compile_resolved_bash_pattern(pat, assigned)?;
         let mut dp = vec![false; n + 1];
         let mut next = vec![false; n + 1];
         for i in (0..=n).rev() {
-            run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, &mut steps)?;
+            run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, steps)?;
             if dp[n - i] {
                 return Some(chars[..i].iter().collect());
             }
@@ -11447,21 +12596,22 @@ fn apply_bash_str_mod(
         } else {
             ("first", after_slash)
         };
-        let (pat, raw_rep) = split_bash_subst(rest);
-        let rep = expand_bash_subst_rep(raw_rep)?;
-        if pat.is_empty() {
+        let (raw_pat, raw_rep) = split_bash_subst(rest);
+        let rep = expand_bash_subst_rep(raw_rep, assigned)?;
+        let resolved_pat = resolve_mod_vars(raw_pat, assigned)?;
+        if resolved_pat.is_empty() {
             return match mode {
                 "prefix" => Some(format!("{rep}{val}")),
                 "suffix" => Some(format!("{val}{rep}")),
                 _ => Some(val.to_string()),
             };
         }
-        let atoms = compile_bash_pattern(pat)?;
+        let atoms = compile_bash_pattern(&resolved_pat)?;
         let mut dp = vec![false; n + 1];
         let mut next = vec![false; n + 1];
         match mode {
             "prefix" => {
-                run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, &mut steps)?;
+                run_bash_pattern_dp(&chars, 0, &atoms, &mut dp, &mut next, steps)?;
                 if let Some(len) = (0..=n).rev().find(|&l| dp[l]) {
                     let tail: String = chars[len..].iter().collect();
                     return Some(format!("{rep}{tail}"));
@@ -11470,7 +12620,7 @@ fn apply_bash_str_mod(
             }
             "suffix" => {
                 for i in 0..=n {
-                    run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, &mut steps)?;
+                    run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, steps)?;
                     if dp[n - i] {
                         let head: String = chars[..i].iter().collect();
                         return Some(format!("{head}{rep}"));
@@ -11480,7 +12630,7 @@ fn apply_bash_str_mod(
             }
             "first" => {
                 for i in 0..=n {
-                    run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, &mut steps)?;
+                    run_bash_pattern_dp(&chars, i, &atoms, &mut dp, &mut next, steps)?;
                     let rem = n - i;
                     if let Some(len) = (0..=rem).rev().find(|&l| dp[l]) {
                         let head: String = chars[..i].iter().collect();
@@ -11499,7 +12649,7 @@ fn apply_bash_str_mod(
                     if safety > 1024 || out.len() > 4096 {
                         return None;
                     }
-                    run_bash_pattern_dp(&chars, pos, &atoms, &mut dp, &mut next, &mut steps)?;
+                    run_bash_pattern_dp(&chars, pos, &atoms, &mut dp, &mut next, steps)?;
                     let rem = n - pos;
                     if let Some(len) = (1..=rem).rev().find(|&l| dp[l]) {
                         out.push_str(&rep);
@@ -11513,25 +12663,25 @@ fn apply_bash_str_mod(
             }
         }
     }
-    let char_matches = |c: char, atoms: Option<&[BashPatAtom]>| -> bool {
+    let mut char_matches = |c: char, atoms: Option<&[BashPatAtom]>| -> Option<bool> {
         let Some(at) = atoms else {
-            return true;
+            return Some(true);
         };
         let one = [c];
         let mut dp = [false; 2];
         let mut next = [false; 2];
-        let mut st = 0usize;
-        run_bash_pattern_dp(&one, 0, at, &mut dp, &mut next, &mut st).is_some() && dp[1]
+        run_bash_pattern_dp(&one, 0, at, &mut dp, &mut next, steps)?;
+        Some(dp[1])
     };
     if let Some(pat) = ms.strip_prefix("^^") {
         let atoms = if pat.is_empty() {
             None
         } else {
-            Some(compile_bash_pattern(pat)?)
+            Some(compile_resolved_bash_pattern(pat, assigned)?)
         };
         let mut out = String::with_capacity(val.len());
         for &c in &chars {
-            if char_matches(c, atoms.as_deref()) {
+            if char_matches(c, atoms.as_deref())? {
                 out.extend(c.to_uppercase());
             } else {
                 out.push(c);
@@ -11546,10 +12696,10 @@ fn apply_bash_str_mod(
         let atoms = if pat.is_empty() {
             None
         } else {
-            Some(compile_bash_pattern(pat)?)
+            Some(compile_resolved_bash_pattern(pat, assigned)?)
         };
         let mut out = String::with_capacity(val.len());
-        if char_matches(first, atoms.as_deref()) {
+        if char_matches(first, atoms.as_deref())? {
             out.extend(first.to_uppercase());
         } else {
             out.push(first);
@@ -11561,11 +12711,11 @@ fn apply_bash_str_mod(
         let atoms = if pat.is_empty() {
             None
         } else {
-            Some(compile_bash_pattern(pat)?)
+            Some(compile_resolved_bash_pattern(pat, assigned)?)
         };
         let mut out = String::with_capacity(val.len());
         for &c in &chars {
-            if char_matches(c, atoms.as_deref()) {
+            if char_matches(c, atoms.as_deref())? {
                 out.extend(c.to_lowercase());
             } else {
                 out.push(c);
@@ -11580,10 +12730,10 @@ fn apply_bash_str_mod(
         let atoms = if pat.is_empty() {
             None
         } else {
-            Some(compile_bash_pattern(pat)?)
+            Some(compile_resolved_bash_pattern(pat, assigned)?)
         };
         let mut out = String::with_capacity(val.len());
-        if char_matches(first, atoms.as_deref()) {
+        if char_matches(first, atoms.as_deref())? {
             out.extend(first.to_lowercase());
         } else {
             out.push(first);
@@ -11595,11 +12745,11 @@ fn apply_bash_str_mod(
         let atoms = if pat.is_empty() {
             None
         } else {
-            Some(compile_bash_pattern(pat)?)
+            Some(compile_resolved_bash_pattern(pat, assigned)?)
         };
         let mut out = String::with_capacity(val.len());
         for &c in &chars {
-            if char_matches(c, atoms.as_deref()) {
+            if char_matches(c, atoms.as_deref())? {
                 out.push_str(&toggle_case_char(c));
             } else {
                 out.push(c);
@@ -11614,10 +12764,10 @@ fn apply_bash_str_mod(
         let atoms = if pat.is_empty() {
             None
         } else {
-            Some(compile_bash_pattern(pat)?)
+            Some(compile_resolved_bash_pattern(pat, assigned)?)
         };
         let mut out = String::with_capacity(val.len());
-        if char_matches(first, atoms.as_deref()) {
+        if char_matches(first, atoms.as_deref())? {
             out.push_str(&toggle_case_char(first));
         } else {
             out.push(first);
@@ -11626,7 +12776,7 @@ fn apply_bash_str_mod(
         return Some(out);
     }
     match ms {
-        "@E" => return Some(decode_escapes(val, false)),
+        "@E" => return decode_ansi_c_e(val),
         "@L" => return Some(val.to_lowercase()),
         "@U" => return Some(val.to_uppercase()),
         "@u" => {
@@ -11638,7 +12788,7 @@ fn apply_bash_str_mod(
             out.extend(chars[1..].iter());
             return Some(out);
         }
-        "@Q" => return Some(bash_printf_q(val)),
+        "@Q" => return Some(bash_param_q(val)),
         _ => {}
     }
     if allow_substring && ms.starts_with(':') {
@@ -11682,7 +12832,7 @@ fn printf_int_base0(text: &str) -> Option<i128> {
     let mut raw_chs = text.chars();
     if let (Some(first), Some(second)) = (raw_chs.next(), raw_chs.next()) {
         if first == SQ || first == DQ {
-            return Some(second as i128);
+            return second.is_ascii().then_some(second as i128);
         }
     }
     let t = trim_c_ws(text);
@@ -11777,10 +12927,9 @@ fn printf_star_kind(text: &str) -> PrintfStarVal {
     PrintfStarVal::Unread
 }
 
-/// Render a Bash `%(...)T` strftime format string: pure-numeric directives (`%s`, `%Y`, `%m`, ...)
-/// render as `"0"` without marking `unsure`, whereas empty `%()T` (defaults to locale `%X`) and
-/// locale-dependent or unknown `%` directives mark `unsure` so dynamic strftime text cannot hide
-/// commands.
+/// Render a Bash `%(...)T` strftime format string. Only constant directives (`%%`, `%n`, `%t`)
+/// and literal text are deterministic everywhere; every time-dependent directive (`%s`, `%Y`, ...)
+/// returns `unsure = true` so heredoc delimiters or shell code fed via `printf` fail closed.
 fn render_strftime_fmt(time_fmt: &str) -> (String, bool) {
     if time_fmt.is_empty() {
         return (String::new(), true);
@@ -11817,6 +12966,7 @@ fn render_strftime_fmt(time_fmt: &str) -> (String, bool) {
             's' | 'Y' | 'm' | 'd' | 'H' | 'M' | 'S' | 'j' | 'u' | 'w' | 'W' | 'U' | 'C' | 'y'
             | 'e' | 'k' | 'l' | 'g' | 'G' | 'V' | 'z' | 'F' | 'T' | 'R' | 'D' | 'I' => {
                 out.push('0');
+                unsure = true;
             }
             _ => {
                 unsure = true;
@@ -11825,6 +12975,92 @@ fn render_strftime_fmt(time_fmt: &str) -> (String, bool) {
         i = j + 1;
     }
     (out, unsure)
+}
+
+/// True iff `fmt` is a standalone pure-digit Bash `%(...)T` timestamp format (e.g. `%(%s)T`,
+/// `%(%Y%m%d)T`) with no width/precision or surrounding text. Variables bound via `printf -v` with
+/// such formats are guaranteed numeric-only (safe inside `((now > 0))` arithmetic), while still
+/// carrying `UNRESOLVED_NUM` so using them in `eval`/`bash -c` heredocs fails closed.
+fn is_pure_numeric_strftime_fmt(fmt: &str) -> bool {
+    let t = trim_c_ws(fmt);
+    let Some(inner) = t.strip_prefix("%(").and_then(|r| r.strip_suffix(")T")) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = inner.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut saw_dir = false;
+    while i < n {
+        if chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        if chars[i] != '%' {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < n && matches!(chars[j], '-' | '_' | '0') {
+            j += 1;
+        }
+        while j < n && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j >= n {
+            return false;
+        }
+        if !matches!(
+            chars[j],
+            's' | 'Y'
+                | 'm'
+                | 'd'
+                | 'H'
+                | 'M'
+                | 'S'
+                | 'j'
+                | 'u'
+                | 'w'
+                | 'W'
+                | 'U'
+                | 'C'
+                | 'y'
+                | 'g'
+                | 'G'
+                | 'V'
+                | 'I'
+        ) {
+            return false;
+        }
+        saw_dir = true;
+        i = j + 1;
+    }
+    saw_dir
+}
+
+fn ansi_c_quote(s: &str) -> String {
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x1b' => out.push_str("\\E"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn bash_printf_q(raw: &str) -> String {
@@ -11840,22 +13076,7 @@ fn bash_printf_q(raw: &str) -> String {
         return s;
     }
     if s.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
-        let mut out = String::from("$'");
-        for c in s.chars() {
-            match c {
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\'' => out.push_str("\\'"),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 || c == '\x7f' => {
-                    out.push_str(&format!("\\x{:02x}", c as u32));
-                }
-                _ => out.push(c),
-            }
-        }
-        out.push('\'');
-        return out;
+        return ansi_c_quote(&s);
     }
     let mut out = String::with_capacity(s.len() * 2);
     for c in s.chars() {
@@ -11865,6 +13086,16 @@ fn bash_printf_q(raw: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Bash `${var@Q}` quoting: emits `$'...'` when control characters are present and single-quoted
+/// `'...'` (with `'` escaped as `'\''`) otherwise — matching GNU Bash `${var@Q}` verbatim.
+fn bash_param_q(raw: &str) -> String {
+    let s = raw.replace('\0', "");
+    if s.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
+        return ansi_c_quote(&s);
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
@@ -11891,7 +13122,12 @@ enum PrintfPass {
     AltMark,
 }
 
-fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, bool) {
+fn printf_render_pass(
+    fmt: &str,
+    args: &[String],
+    pass: PrintfPass,
+    flag_gnu_esc: bool,
+) -> (String, bool) {
     let fchars: Vec<char> = fmt.chars().collect();
     let mut byte_offsets: Vec<usize> = fmt.char_indices().map(|(b, _)| b).collect();
     byte_offsets.push(fmt.len());
@@ -11910,7 +13146,18 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
             if ch == '\\' {
                 // Decode backslash escapes in the SAME pass as `%` specifiers so `\x25.0s` /
                 // `\045.0s` / `\u0025.0s` emit a literal `%` and NEVER consume arguments.
-                let (emitted, next_pos, _) = decode_one_escape(&fchars, pos, false);
+                // GNU-only escapes (`\x`, `\u`, `\U`, `\e`, `\E`) diverge across Bash and POSIX
+                // `/bin/dash` (e.g. `\x41` is `A` in Bash vs literal `\x41` in dash): when
+                // `flag_gnu_esc` is true (stdout fed to shell), fail closed on `AltMark`.
+                let (emitted, next_pos, _, is_gnu) = decode_one_escape(&fchars, pos, false, true);
+                if is_gnu && flag_gnu_esc {
+                    need_alt = true;
+                    if pass == PrintfPass::AltMark {
+                        out.push_str(UNRESOLVED);
+                        pos = next_pos;
+                        continue;
+                    }
+                }
                 if let Some(s) = emitted {
                     out.push_str(&s);
                 }
@@ -12063,15 +13310,23 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
                 let arg = take();
                 match conv {
                     's' | 'b' | 'c' | 'q' => {
-                        let (mut t, had_nul) = if conv == 'b' {
-                            decode_escapes_info(&arg, true)
+                        let (mut t, had_nul, b_stopped, had_gnu_esc) = if conv == 'b' {
+                            let info = decode_escapes_info(&arg, true, true);
+                            (info.text, info.had_nul, info.stopped, info.had_gnu_esc)
                         } else if conv == 'q' {
-                            (bash_printf_q(&arg), arg.contains('\0'))
+                            (bash_printf_q(&arg), arg.contains('\0'), false, false)
                         } else {
-                            (arg.replace('\0', ""), arg.contains('\0'))
+                            (arg.replace('\0', ""), arg.contains('\0'), false, false)
                         };
                         let sized = cut.is_some() || has_width;
-                        let q_sized_ambig = conv == 'q' && sized && t != arg;
+                        // `%q` quoting varies across shells/locales for control and non-ASCII
+                        // chars even without width/precision (`$'\x07'` vs `$'\a'`), and varies
+                        // for any quoted char when width/precision is applied.
+                        let q_ambig = conv == 'q'
+                            && ((sized && t != arg)
+                                || arg
+                                    .chars()
+                                    .any(|c| (c as u32) < 0x20 || c == '\x7f' || !c.is_ascii()));
                         let nul_or_c_ambig = sized
                             && (had_nul
                                 || (conv == 'c'
@@ -12081,11 +13336,13 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
                                 || arg.contains('$')
                                 || arg.contains('`')
                                 || arg.contains(SUB_MARK));
+                        let gnu_esc_ambig = had_gnu_esc && flag_gnu_esc;
                         if unread_prec
                             || unread_width
-                            || q_sized_ambig
+                            || q_ambig
                             || nul_or_c_ambig
                             || dyn_sized_ambig
+                            || gnu_esc_ambig
                         {
                             need_alt = true;
                             if pass == PrintfPass::AltMark {
@@ -12109,6 +13366,27 @@ fn printf_render_pass(fmt: &str, args: &[String], pass: PrintfPass) -> (String, 
                                 }
                                 t = trunc;
                             }
+                        }
+                        if b_stopped {
+                            // `%b` `\c` halts ALL further `printf` output immediately (both the
+                            // rest of this format string and any subsequent argument-reuse loops).
+                            let byte_len = t.len();
+                            if byte_len >= pad {
+                                out.push_str(&t);
+                            } else {
+                                let spaces = " ".repeat(pad - byte_len);
+                                if left_align {
+                                    out.push_str(&t);
+                                    out.push_str(&spaces);
+                                } else {
+                                    out.push_str(&spaces);
+                                    out.push_str(&t);
+                                }
+                            }
+                            if has_unrecognized_percent && pass == PrintfPass::AltMark {
+                                return (UNRESOLVED.to_string(), true);
+                            }
+                            return (out, need_alt);
                         }
                         t
                     }
@@ -12256,15 +13534,16 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
         } else {
             PrintfPass::Base0Cut
         },
+        false,
     )
 }
 
 fn printf_text(fmt: &str, args: &[String]) -> String {
-    let (primary, need_alt) = printf_render_pass(fmt, args, PrintfPass::Base0Cut);
+    let (primary, need_alt) = printf_render_pass(fmt, args, PrintfPass::Base0Cut, true);
     if !need_alt {
         primary
     } else {
-        let alt = printf_render_pass(fmt, args, PrintfPass::AltMark).0;
+        let alt = printf_render_pass(fmt, args, PrintfPass::AltMark, true).0;
         if alt == primary {
             primary
         } else {

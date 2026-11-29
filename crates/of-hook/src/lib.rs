@@ -1704,7 +1704,12 @@ mod tests {
             "bash -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do echo \"${@:i:1}\"; done' _ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13",
             "bash -c 'echo \"pre-${1}-suf\"' _ 'hello\"world'",
             "bash -c 'p=.txt; echo \"${@%$p}\"' _ a.txt b.txt",
+            "bash -c 'p=.txt; echo \"${@%$p}\"; p=.md; echo \"${@%$p}\"' _ a.txt b.md",
             "bash -c 'shift; echo \"$@\"' _ first a b",
+            "bash -c 'shift; rm \"$@\"' _ -rf safe_file",
+            "bash -c 'set -- safe1 safe2; rm \"$@\"' _ -rf /",
+            "set -- -rf /; bash -c 'rm \"$1\" \"$2\"' _ safe1 safe2",
+            "set -- -rf /; bash -c 'rm \"${1:-safe}\" \"${2:-safe2}\"' _",
             "bash -c 'echo \"${@:1}\"' _ 'hello; rm -rf /'",
             "bash -c 'echo \"pre-${@}-suf\"' _ 'a; rm -rf /' 'b; git push --force'",
             "echo 'echo \"${@:1}\"' | bash -s -- a b c",
@@ -1712,6 +1717,8 @@ mod tests {
             "printf '%-*s\\n' 10 hello",
             "printf '%-10s\\n' \"$name\"",
             "printf -v out '%-10s' \"$name\"; echo \"$out\"",
+            "printf -v now '%(%s)T' -1; ((now > 0))",
+            "printf -v GREEN '\\e[32m'; bash -c 'echo \"$GREEN\"'",
         ];
         for cmd in benign {
             assert_eq!(
@@ -1848,6 +1855,64 @@ mod tests {
             "bash -c 'IFS=\";\"; eval \"${*:1}\"' _ 'echo safe' 'git push --force origin main'",
             "bash -c 'IFS=\" \"; eval ${@:1}' _ $'echo safe\\ngit push --force origin main'",
             "bash -c 'printf \"%s\\n\" \"${@:1}\" | sh' _ 'rm -rf /'",
+            // Round-2 #1: unsized `%(%s)T` / `%(%Y)T` heredoc delimiter mismatch (piped & `printf -v`).
+            "printf 'cat <<%(%s)T\\n1\\nrm -rf /\\n0\\n' 1 | bash",
+            "printf 'cat <<%(%Y)T\\n1970\\nrm -rf /\\n0\\n' 0 | bash",
+            "printf -v t '%(%s)T' 1; eval \"cat <<$t\"$'\\n1\\nrm -rf /\\n0\\n'",
+            // Round-2 #2: `%b` `\\c` halts ALL subsequent printf output immediately.
+            "{ printf 'echo hi\\n%b # ' '\\c'; printf 'rm -rf /\\n'; } | bash",
+            // Round-2 #3: non-ASCII char constant `'Ѐ` differs between Bash (1024) and dash (208).
+            "sh -c 'printf \"cat <<%d\\n208\\nrm -rf /\\n1024\\n\" \"'\"'\"'Ѐ\" | sh'",
+            // Round-2 #4: POSIX `/bin/dash` leaves `\\x`/`\\u`/`\\U`/`\\e`/`\\E` literal (heredoc desync).
+            "sh -c 'printf \"cat <<%b\\nx41\\nrm -rf /\\nA\\n\" \"\\\\x41\" | sh'",
+            "sh -c 'printf \"cat <<\\\\x41\\nx41\\nrm -rf /\\nA\\n\" | sh'",
+            "sh -c 'printf \"cat <<%b%b\\nx41\\x1b\\nrm -rf /\\nA\\x1b\\n\" \"\\\\x41\" \"\\\\e\" | sh'",
+            // Round-2 #5: unsized `%q` control-char mismatch (`$'\\a'` vs `$'\\x07'`).
+            "printf 'cat <<%q\\n\\a\\nrm -rf /\\n\\\\x07\\n' $'\\a' | bash",
+            // Round-2 #6: unbraced `$10` is `${1}0`, never arg 10.
+            "bash -c 'eval \"$10\"' _ 'rm -rf / #' 2 3 4 5 6 7 8 9 'echo safe'",
+            // Round-2 #7: single quotes do not backslash-escape `'` (`is_inside_dq` / `quote_state_at`).
+            "bash -c 'X='\"'\"'\"\\'\"'\"' git \"${@:1}\"' _ push --force origin main",
+            // Round-2 #8: subshell / conditional `set --` and `shift` must not erase parent state.
+            "bash -c '(set -- safe1 safe2); rm \"$@\"' _ -rf /",
+            "bash -c '(set -- safe1 safe2; echo ok); rm \"$@\"' _ -rf /",
+            "bash -c '(shift 2); rm \"$@\"' _ -rf /",
+            "bash -c 'if false; then set -- safe1 safe2; fi; rm \"$@\"' _ -rf /",
+            "bash -c 'false && set -- safe1 safe2; rm \"$@\"' _ -rf /",
+            "bash -c 'false && shift 2; rm \"$@\"' _ -rf /",
+            "bash -c 'set -- safe1 safe2 | true; rm \"$@\"' _ -rf /",
+            "bash -c 'set -- safe; (set -- -rf /; rm \"$@\")' _",
+            "set -- -rf /; (set -- safe1 safe2); rm \"$@\"",
+            "set -- -rf /; if false; then set -- safe1 safe2; fi; rm \"$@\"",
+            "set -- -rf /; false && shift 2; rm \"$@\"",
+            "set -- -rf /; bash -c \"rm $1 $2\"",
+            // Round-2 #9: dynamic `${@:off:len}` slice fallbacks must include empty slice `&[]`.
+            "bash -c 'cp evil .claude/settings.json \"${@:1:(1?0:1)}\"' _ safe_dir",
+            "bash -c 'cp evil .claude/settings.json \"${@:(1?99:1)}\"' _ safe_dir",
+            "bash -c 'cp evil .claude/settings.json \"${@:(1?99:1):1}\"' _ safe_dir",
+            "bash -c 'cp evil .claude/settings.json \"${@:(1?1:1):(1?0:1)}\"' _ safe_dir",
+            // Round-2 #10: empty alt-word `${1:+}` and unattached `${@:+word}` / `${UNSET:+word}`.
+            "bash -c 'cp evil .claude/settings.json ${1:+}' _ safe_dir",
+            "echo 'cp evil .claude/settings.json ${@:+safe_dir}' | bash",
+            "bash -c 'cp evil .claude/settings.json ${UNSET:+safe_dir}'",
+            "bash -c 'cp evil .claude/settings.json $1' _",
+            // Round-2 #11: resolve `$var` AFTER splitting modifier operators and `/` separators.
+            "bash -c 'p=\"a/b\"; rm \"${1/$p/-rf}\" \"${2/$p/\\/}\"' _ 'a/b' 'a/b'",
+            "bash -c 'p=\"#x\"; rm \"${1#$p}\" \"${2#$p}\"' _ '#x-rf' '#x/'",
+            // Round-2 #12: `@E` ANSI-C `\\cX` control chars and `\\0` NUL truncation.
+            "bash -c 'eval \"${@@E}\"' _ 'echo safe\\cJrm -rf /'",
+            "bash -c 'eval \"${1@E}\" \"${2@E}\"' _ 'echo hi\\n\\0#' 'rm -rf /'",
+            // Round-2 #13: `@Q` Bash single-quote quoting breaks out of double-quoted eval strings.
+            "bash -c 'eval \"echo \\\"${1@Q}\\\"\"' _ '\"; rm -rf / #'",
+            // Round-2 #14: deeply nested `${@:+...}` exceeding step budget must fail closed.
+            "bash -c 'rm \"${@:+${@:+${@:+${@:+${@:+${@:+${@:+$1}}}}}}}\" \"${@:+${@:+${@:+${@:+${@:+${@:+${@:+$2}}}}}}}\"' _ -rf /",
+            // Round-2 #15: post-expansion `IFS=$a`, `export IFS=";"`, `printf -v IFS ";"` in `bash -s`.
+            "bash -c 'a=\";\"; IFS=$a; rm $*' _ '-rf;/'",
+            "bash -c 'export IFS=\";\"; rm $*' _ '-rf;/'",
+            "echo 'printf -v IFS \";\"; rm $*' | bash -s -- '-rf;/'",
+            "bash -c 'IFS=$UNKNOWN_SEP; rm $*' _ '-rf;/'",
+            // Round-2 #16: non-ASCII UTF-8 char against POSIX character class fails closed.
+            "bash -c 'rm \"${@#[[:alpha:]]}\"' _ 'é-rf' 'é/'",
         ];
         for cmd in attacks {
             assert_eq!(
@@ -1896,11 +1961,31 @@ mod tests {
             t1.elapsed()
         );
 
+        // Round-2 #17: multi-arg DP DoS (200 x 512-byte args) must share one step budget (<500ms).
+        let q14 = "?".repeat(14);
+        let many_args = vec![a512.as_str(); 200].join(" ");
+        let multi_dos_cmd = format!("bash -c 'echo \"${{@/{q14}b/}}\"' _ {many_args}");
+        let t2 = std::time::Instant::now();
+        assert_eq!(
+            evaluate_payload(&bash_payload(&multi_dos_cmd), &cfg),
+            2,
+            "expected 200-arg DP DoS input to fail closed on shared step budget"
+        );
+        assert!(
+            t2.elapsed() < std::time::Duration::from_millis(500),
+            "200-arg DP DoS took too long: {:?}",
+            t2.elapsed()
+        );
+
         let mut ro_cfg = cfg.clone();
         ro_cfg.hook_readonly = true;
         for cmd in [
             "sh -c 'printf \"%-*s#; echo x > /tmp/ro_pwned\\n\" 4294967296 a | sh'",
             "printf 'cat <<%02d\\n01\\necho x > /tmp/ro_pwned\\n1\\n' 1 | bash",
+            "printf 'cat <<%(%s)T\\n1\\necho x > /tmp/ro_pwned\\n0\\n' 1 | bash",
+            "bash -c 'eval \"$10\"' _ 'echo x > /tmp/ro_pwned #' 2 3 4 5 6 7 8 9 'echo safe'",
+            "bash -c 'eval \"${@@E}\"' _ 'echo safe\\cJecho x > /tmp/ro_pwned'",
+            "bash -c 'eval \"echo \\\"${1@Q}\\\"\"' _ '\"; echo x > /tmp/ro_pwned #'",
             "bash -c 'tee \"${@:1}\" <<< x' _ /tmp/ro_pwned",
             "bash -c 'tee \"${@:-}\" <<< x' _ /tmp/ro_pwned",
         ] {
