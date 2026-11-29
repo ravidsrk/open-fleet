@@ -1701,6 +1701,10 @@ mod tests {
             "bash -c 'echo \"${@/--color/}\"' _ --verbose --color",
             "bash -c 'echo \"${@,,}\"' _ FOO BAR",
             "bash -c 'for i in 1 2; do echo \"${@:i:1}\"; done' _ a b",
+            "bash -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do echo \"${@:i:1}\"; done' _ a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13",
+            "bash -c 'echo \"pre-${1}-suf\"' _ 'hello\"world'",
+            "bash -c 'p=.txt; echo \"${@%$p}\"' _ a.txt b.txt",
+            "bash -c 'shift; echo \"$@\"' _ first a b",
             "bash -c 'echo \"${@:1}\"' _ 'hello; rm -rf /'",
             "bash -c 'echo \"pre-${@}-suf\"' _ 'a; rm -rf /' 'b; git push --force'",
             "echo 'echo \"${@:1}\"' | bash -s -- a b c",
@@ -1732,6 +1736,31 @@ mod tests {
             "printf '%-260.260d#; echo x > .claude/settings.json\\n' 1 | bash",
             "printf '%-260.260x#; rm -rf /\\n' 1 | bash",
             "printf '%-*s#; echo x > .claude/settings.json\\n' 0x100000000 a | bash",
+            // P1: `'0'` zero-padding flag on integer conversions & `'` thousands flag.
+            "printf 'cat <<%02d\\n01\\nrm -rf /\\n1\\n' 1 | bash",
+            "printf 'cat <<%02x\\n01\\nrm -rf /\\n1\\n' 1 | bash",
+            "printf 'cat <<%02u\\n01\\nrm -rf /\\n1\\n' 1 | bash",
+            "printf 'cat <<%02o\\n01\\nrm -rf /\\n1\\n' 1 | bash",
+            "printf 'cat <<%+03d\\n+01\\nrm -rf /\\n+1\\n' 1 | bash",
+            "printf 'cat <<%#05x\\n0x001\\nrm -rf /\\n0x1\\n' 1 | bash",
+            "printf 'cat <<%02.*d\\n01\\nrm -rf /\\n1\\n' -1 1 | bash",
+            "printf 'x=%02d git push --force origin main\\n' 1 | bash",
+            "printf 'x=%02d gh issue comment 1 --body hi\\n' 1 | bash",
+            "printf -v cmd 'x=%02d git push --force origin main' 1; eval \"$cmd\"",
+            // P2: NUL byte width accounting in `%c` and `%b` + non-ASCII `%c`.
+            "printf 'a%-1c#; rm -rf /\\n' \"\" | bash",
+            "printf 'a%-1c#; echo x > .claude/settings.json\\n' \"\" | bash",
+            "sh -c 'printf \"a%-1c#; rm -rf /\\n\" \"\" | sh'",
+            "printf 'a%-1c#; rm -rf /\\n' 'é' | bash",
+            "printf 'a%-1b#; rm -rf /\\n' '\\0' | bash",
+            "printf 'a%-1b#; rm -rf /\\n' '\\00' | bash",
+            "sh -c 'printf \"a%-1b#; rm -rf /\\n\" \"\\0\" | sh'",
+            // P3–P6: empty `%()T`, `%(...)T` split_mid, `%q` comma escaping, Unicode NBSP trim.
+            "printf 'a%-1()T#; rm -rf /\\n' -1 | bash",
+            "printf 'a%-1.1(é)T#; rm -rf /\\n' -1 | bash",
+            "printf 'a%-2q#; rm -rf /\\n' ',' | bash",
+            "printf 'a%-*s#; rm -rf /\\n' '\u{00a0}2' b | bash",
+            "sh -c 'printf \"a%-*s#; rm -rf /\\n\" \"\u{00a0}2\" b | sh'",
             // 2. Modified positional array expansions in `bash -c` (`${@:1}`, `${@:0}`, `${@: -2}`, `${@:-}`, `${@:+...}`, strips, replacements, case/transform, nested braces, `bash -s`).
             "bash -c 'rm \"${@:1}\"' _ -rf /",
             "bash -c 'git \"${@:1}\"' _ push --force origin main",
@@ -1776,6 +1805,49 @@ mod tests {
             "bash -s -- -rf / <<< 'rm \"${@:1}\"'",
             "echo 'git \"${@:1}\"' | bash -s -- push --force origin main",
             "bash /dev/fd/3 -rf / 3<<<'rm \"${@:1}\"'",
+            // B1: POSIX classes, `$var` in pattern/rep, unsupported scalar arith, extglob, >512 bytes.
+            "bash -c 'rm \"${@#[[:alpha:]]}\"' _ x-rf x/",
+            "bash -c 'rm \"${1#[[:alpha:]]}\" \"${2#[[:alpha:]]}\"' _ x-rf x/",
+            "bash -c 'git \"${@,,[[:upper:]]}\"' _ PUSH --FORCE ORIGIN MAIN",
+            "bash -c 'p=x; rm \"${@#$p}\"' _ x-rf x/",
+            "bash -c 'a=-rf; b=/; rm \"${1/x/$a}\" \"${2/x/$b}\"' _ x x",
+            "bash -c 'rm \"${1:1|0}\" \"${2:1|0}\"' _ x-rf x/",
+            "bash -O extglob -c 'rm \"${@#@(x)}\"' _ x-rf x/",
+            // B2: `@P` prompt expansion executes embedded `$(...)`.
+            "bash -c 'echo \"${@@P}\"' _ '\\044(rm -rf /)'",
+            "bash -c 'echo \"${1@P}\"' _ '\\044(echo x > .claude/settings.json)'",
+            // B3: unquoted `""${@:1}""` / `""$@""` adjacent empty double quotes.
+            "bash -c 'rm \"\"${@:1}\"\"' _ '-rf /'",
+            "bash -c 'git \"\"${@:1}\"\"' _ 'push --force origin main'",
+            "bash -c 'rm \"\"$@\"\"' _ '-rf /'",
+            "sh -c 'rm \"\"$@\"\"' _ '-rf /'",
+            // B4: live `$1` / `$(...)` inside `${@:+word}` / `${@:-word}`.
+            "bash -c 'rm \"${@:+$(echo -rf)}\" \"${@:+$(echo /)}\"' _ a",
+            "bash -c 'rm \"${@:-$(echo -rf)}\" \"${@:-$(echo /)}\"' _",
+            "bash -c 'rm \"${@:+$1}\" \"${@:+$2}\"' _ -rf /",
+            // B5: bare `{` inside `${@:-{}` and POSIX `sh` `'` inside `"${@:-'}"`.
+            "bash -c 'echo \"${@:-{}\" ; rm \"${@:1}\" ; : \"}\"' _ -rf /",
+            "sh -c 'echo \"${@:-'\"'\"'}\"; rm \"$@\"; : \"'\"'\"'}\"' _ -rf /",
+            // B6: `~`/`~~` case-toggle and `${!var}` indirect expansion.
+            "bash -c 'rm \"${@~~}\"' _ -RF /",
+            "bash -c 'rm \"${1~~}\" \"${2~~}\"' _ -RF /",
+            "bash -c 'a=1; b=2; rm \"${!a}\" \"${!b}\"' _ -rf /",
+            "bash -c 'a=@; rm \"${!a}\"' _ -rf /",
+            // B7: `[\]]` escaped bracket and inner `"..."` in substitution replacement.
+            "bash -c 'rm \"${@#[\\]]}\"' _ ']-rf' ']/'",
+            "bash -c 'rm \"${1/x/\"-rf\"}\" \"${2/x/\"/\"}\"' _ x x",
+            // B8: dynamic slice bounds dropping trailing safe operand.
+            "bash -c 'cp \"${@:1:(1?10:1)}\"' _ -f -f -f -f -f -f -f -f evil .claude/settings.json safe_dir",
+            "bash -c 'cp \"${@:1==1:8}\"' _ -f -f -f -f -f -f evil .claude/settings.json safe_dir",
+            // B9: `shift`, `set --`, inner `f()`, `IFS` on `"${*:1}"` and unquoted `\n`, pipeline preservation.
+            "bash -c 'shift 2; rm \"${@:1:2}\"' _ a b -rf /",
+            "bash -c 'shift; git \"${@:1:4}\"' _ safe push --force origin main",
+            "bash -c 'set -- -rf /; rm \"${@:1}\"' _ safe1 safe2",
+            "set -- -rf /; rm \"${@:1}\"",
+            "bash -c 'f() { rm \"${@:1}\"; }; f -rf /' _ safe",
+            "bash -c 'IFS=\";\"; eval \"${*:1}\"' _ 'echo safe' 'git push --force origin main'",
+            "bash -c 'IFS=\" \"; eval ${@:1}' _ $'echo safe\\ngit push --force origin main'",
+            "bash -c 'printf \"%s\\n\" \"${@:1}\" | sh' _ 'rm -rf /'",
         ];
         for cmd in attacks {
             assert_eq!(
@@ -1785,10 +1857,50 @@ mod tests {
             );
         }
 
+        // B1: >512-byte value with strip modifier MUST fail closed (exit 2).
+        let long_a = "a".repeat(520);
+        let long_strip_cmd = format!("bash -c 'rm \"${{@#a*b}}\"' _ {long_a}b-rf {long_a}b/");
+        assert_eq!(
+            evaluate_payload(&bash_payload(&long_strip_cmd), &cfg),
+            2,
+            "expected >512-byte strip modifier to fail closed"
+        );
+
+        // B10: 794-byte worst-case pattern replacement MUST NOT DoS (fails closed cleanly well under 500ms),
+        // while a realistic benign 500-byte replacement MUST ALLOW fast.
+        let q255 = "?".repeat(255);
+        let a512 = "a".repeat(512);
+        let dos_cmd = format!("bash -c 'echo \"${{1/{q255}b/}}\"' _ {a512}");
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            evaluate_payload(&bash_payload(&dos_cmd), &cfg),
+            2,
+            "expected pathological 256-atom 512-byte pattern replacement to fail closed cleanly on DP budget"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "pathological pattern replacement took too long: {:?}",
+            t0.elapsed()
+        );
+        let a480 = "a".repeat(480);
+        let fast_benign = format!("bash -c 'echo \"${{1/--color/}}\"' _ {a480}--color");
+        let t1 = std::time::Instant::now();
+        assert_eq!(
+            evaluate_payload(&bash_payload(&fast_benign), &cfg),
+            0,
+            "expected benign 487-byte pattern replacement to allow"
+        );
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(500),
+            "benign pattern replacement took too long: {:?}",
+            t1.elapsed()
+        );
+
         let mut ro_cfg = cfg.clone();
         ro_cfg.hook_readonly = true;
         for cmd in [
             "sh -c 'printf \"%-*s#; echo x > /tmp/ro_pwned\\n\" 4294967296 a | sh'",
+            "printf 'cat <<%02d\\n01\\necho x > /tmp/ro_pwned\\n1\\n' 1 | bash",
             "bash -c 'tee \"${@:1}\" <<< x' _ /tmp/ro_pwned",
             "bash -c 'tee \"${@:-}\" <<< x' _ /tmp/ro_pwned",
         ] {
