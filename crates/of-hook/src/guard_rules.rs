@@ -1781,6 +1781,51 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
                     .iter()
                     .map(|&g| (g.to_string(), true))
                     .collect();
+            } else if matches!(first, "checkout" | "restore") {
+                let mut git_c_dir: Option<String> = None;
+                let mut gi = 0usize;
+                while gi < rest.len() && rest[gi].starts_with('-') && rest[gi] != "-" {
+                    if rest[gi] == "-C" && gi + 1 < rest.len() {
+                        let d = &rest[gi + 1];
+                        git_c_dir = Some(match git_c_dir {
+                            Some(prev) if !d.starts_with('/') => format!("{prev}/{d}"),
+                            _ => d.clone(),
+                        });
+                        gi += 2;
+                        continue;
+                    }
+                    if let Some(d) = rest[gi].strip_prefix("-C") {
+                        if !d.is_empty() && !rest[gi].starts_with("--") {
+                            git_c_dir = Some(match git_c_dir {
+                                Some(prev) if !d.starts_with('/') => format!("{prev}/{d}"),
+                                _ => d.to_string(),
+                            });
+                            gi += 1;
+                            continue;
+                        }
+                    }
+                    gi += if GIT_GLOBAL_ARG.contains(&rest[gi].as_str()) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                let sub_args = &sub[1..];
+                let pathspecs: Vec<&String> =
+                    if let Some(dd) = sub_args.iter().position(|w| w == "--") {
+                        sub_args[dd + 1..].iter().collect()
+                    } else if first == "restore" {
+                        sub_args.iter().filter(|w| !w.starts_with('-')).collect()
+                    } else {
+                        Vec::new()
+                    };
+                for sp in pathspecs {
+                    let target = match &git_c_dir {
+                        Some(base) if !sp.starts_with('/') => format!("{base}/{sp}"),
+                        _ => sp.clone(),
+                    };
+                    out.push((target, false));
+                }
             }
         }
     }
@@ -2467,10 +2512,13 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
             dest_of(&rest, "Cd", DIR_LONGS)
         }
         "patch" => {
-            if rest
-                .iter()
-                .any(|w| w == "-o" || w == "--output" || w.starts_with("--output="))
-            {
+            if rest.iter().any(|w| {
+                w == "-o"
+                    || w == "--output"
+                    || w == "--dry-run"
+                    || w.starts_with("--output=")
+                    || (w.starts_with("-o") && w.len() > 2 && !w.starts_with("--"))
+            }) {
                 return None;
             }
             dest_of(&rest, "d", DIR_LONGS)
