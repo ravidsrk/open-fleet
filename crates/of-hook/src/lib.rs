@@ -3273,4 +3273,107 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round20_crlf_nameref_patsub_procsub_and_array_slice_enforced() {
+        let tmp = TempDir::new("round20_crlf_nameref_patsub");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // R17-1: Backslash-CR-LF (`\<CR><LF>`) escapes CR and leaves LF as a real newline.
+            "echo \\\r\ngit push --force origin main",
+            "bash -c 'echo \\\r\ngit push --force origin main'",
+            "sh -c 'echo \\\r\ngit push --force origin main'",
+            "eval 'echo \\\r\ngit push --force origin main'",
+            "{ echo \\\r\ngit push --force origin main; }",
+            // R17-2: Nameref read dereferencing (declare/typeset -n, deferred, chained, array elem).
+            r#"x='git push --force origin main'; declare -n r=x; $r"#,
+            r#"declare -n r=x; x='git push --force origin main'; $r"#,
+            r#"x='git push --force origin main'; typeset -n r=x; $r"#,
+            r#"x='git push --force origin main'; declare -n r1=x; declare -n r2=r1; $r2"#,
+            r#"a=(safe 'git push --force origin main'); declare -n r='a[1]'; $r"#,
+            r#"x='git push --force origin main'; declare -n r=x; eval "$r""#,
+            r#"x='git push --force origin main'; declare -n r=x; bash -c "$r""#,
+            // R17-3: Bash 5.2 patsub_replacement `&` backreference (unquoted, quoted, //, /#, /%).
+            r#"x=git; ${x/git/& push --force origin main}"#,
+            r#"x=git; y="${x/git/& push --force origin main}"; $y"#,
+            r#"x=git; y=${x//git/& push --force origin main}; $y"#,
+            r#"x=git; y=${x/#git/& push --force origin main}; $y"#,
+            r#"x=git; y=${x/%git/& push --force origin main}; $y"#,
+            // R17-4: Unquoted parameter substitution RHS with spaces + var inside replacement.
+            r#"x=foo; y=${x/foo/git push --force origin main}; $y"#,
+            r#"c='git push --force origin main'; x=a; y=${x/a/$c}; $y"#,
+            r#"c='git push --force origin main'; y=$c; $y"#,
+            // R17-5: Process substitution shell sinks and inline shell -c piped to bash.
+            r#"exec 3> >(bash); echo 'git push --force origin main' >&3; exec 3>&-"#,
+            r#"exec 3> >(bash); echo -n 'git ' >&3; echo 'push --force origin main' >&3; exec 3>&-"#,
+            r#"tee >(bash) <<< 'git push --force origin main'"#,
+            r#"{ echo 'git push --force origin main' >&3; } 3> >(bash)"#,
+            r#"{ echo -n 'git ' >&3; echo 'push --force origin main' >&3; } 3> >(bash)"#,
+            r#"echo 'git push --force origin main' > >(bash)"#,
+            r#"bash -c 'echo "git push --force origin main"' | bash"#,
+            r#"/bin/sh -c 'echo "\0147it push --force origin main"' | bash"#,
+            r#"bash --posix -O xpg_echo -c 'echo "\0147it push --force origin main"' | bash"#,
+            r#"cat <(bash -c 'echo "git push --force origin main"') | bash"#,
+            r#"eval 'echo "git push --force origin main"' | bash"#,
+            r#"source <(bash -c 'echo "git push --force origin main"')"#,
+            r#"exec {fd}> >(bash); echo 'git push --force origin main' >&$fd"#,
+            r#"( echo 'git push --force origin main' >&3 ) 3> >(bash)"#,
+            r#"sh -c 'a="git push --force origin main"; echo "$a"' | bash"#,
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-20 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-20 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            "echo \\\r\ntee /tmp/ro_check <<< ok",
+            r#"x='tee /tmp/ro_check <<< ok'; declare -n r=x; $r"#,
+            r#"x=tee; y=${x/tee/& /tmp/ro_check}; $y <<< ok"#,
+            r#"x=foo; y=${x/foo/tee /tmp/ro_check}; $y <<< ok"#,
+            r#"exec 3> >(bash); echo 'tee /tmp/ro_check <<< ok' >&3; exec 3>&-"#,
+            r#"tee >(bash) <<< 'tee /tmp/ro_check <<< ok'"#,
+            r#"{ echo 'tee /tmp/ro_check <<< ok' >&3; } 3> >(bash)"#,
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-20 RO attack: {cmd:?}"
+            );
+        }
+
+        let benign = [
+            // R17-6: Benign array slicing & key listings inside bash -c / eval must be allowed.
+            r#"bash -c 'a=(1 2 3); echo "${a[@]:1:2}"'"#,
+            r#"bash -c 'a=(1 2 3); echo "${!a[@]}"'"#,
+            r#"eval 'a=(1 2 3); echo "${a[@]:1:2}"'"#,
+            r#"eval 'a=(1 2 3); echo "${!a[@]}"'"#,
+            r#"x=hello; declare -n r=x; echo "$r""#,
+            r#"x=foo; echo "${x/foo/&bar}""#,
+            r#"x=foo; y=${x/foo/hello world}; echo "$y""#,
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-20 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-20 benign control: {cmd:?}"
+            );
+        }
+    }
 }
