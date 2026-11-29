@@ -168,7 +168,8 @@ const WHOLE_TREE: &[&str] = &[".", "./", "./*", "*", ":/", ":/*", ":(top)", ":(t
 const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh",
     "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh", "awk",
-    "gawk", "mawk", "nawk",
+    "gawk", "mawk", "nawk", "tclsh", "wish", "expect", "guile", "racket", "Rscript", "julia",
+    "octave", "gnuplot", "dc", "lua", "luajit",
 ];
 
 const DIR_LONGS: &[&str] = &["--directory", "--cd", "--chdir"];
@@ -1014,6 +1015,140 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
 // Self-guard (G)
 // -----------------------------------------------------------------------------
 
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[']) || s.contains("@(") || s.contains("+(") || s.contains("!(")
+}
+
+/// Convert a Bash glob/extglob pattern segment into a case-insensitive regex matching a target
+/// segment, supporting `nocaseglob` (`.CLAU[D]E`) and `extglob` (`@(a|b)`, `+(...)`, `*(...)`,
+/// `?(...)`, `!(...)`). Negated `!(...)` is conservatively matched as `.*` so guard names are
+/// never bypassed.
+fn extglob_segment_to_regex(pat: &str, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    let bytes = pat.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n * 2);
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if matches!(b, b'@' | b'+' | b'*' | b'?' | b'!') && i + 1 < n && bytes[i + 1] == b'(' {
+            let mut depth_p = 1usize;
+            let mut j = i + 2;
+            while j < n && depth_p > 0 {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'(' {
+                    depth_p += 1;
+                } else if bytes[j] == b')' {
+                    depth_p -= 1;
+                }
+                j += 1;
+            }
+            if depth_p == 0 {
+                let inner = &pat[i + 2..j - 1];
+                if b == b'!' {
+                    out.push_str(".*");
+                } else {
+                    let mut alts = Vec::new();
+                    let mut start = 0usize;
+                    let mut pd = 0usize;
+                    let ib = inner.as_bytes();
+                    for (k, &c) in ib.iter().enumerate() {
+                        if c == b'(' {
+                            pd += 1;
+                        } else if c == b')' {
+                            pd = pd.saturating_sub(1);
+                        } else if c == b'|' && pd == 0 {
+                            alts.push(&inner[start..k]);
+                            start = k + 1;
+                        }
+                    }
+                    alts.push(&inner[start..]);
+                    out.push_str("(?:");
+                    for (ai, alt) in alts.iter().enumerate() {
+                        if ai > 0 {
+                            out.push('|');
+                        }
+                        out.push_str(&extglob_segment_to_regex(alt, depth + 1)?);
+                    }
+                    out.push(')');
+                    match b {
+                        b'+' => out.push('+'),
+                        b'*' => out.push('*'),
+                        b'?' => out.push('?'),
+                        _ => {}
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        match b {
+            b'*' => out.push_str(".*"),
+            b'?' => out.push('.'),
+            b'[' => {
+                let mut j = i + 1;
+                if j < n && matches!(bytes[j], b'!' | b'^') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b']' {
+                    j += 1;
+                }
+                while j < n && bytes[j] != b']' {
+                    j += 1;
+                }
+                if j < n {
+                    let cls = &pat[i + 1..j];
+                    out.push('[');
+                    if let Some(rest) = cls.strip_prefix('!') {
+                        out.push('^');
+                        out.push_str(rest);
+                    } else {
+                        out.push_str(cls);
+                    }
+                    out.push(']');
+                    i = j + 1;
+                    continue;
+                }
+                out.push_str("\\[");
+            }
+            _ => {
+                let ch = pat[i..].chars().next()?;
+                out.push_str(&regex::escape(&ch.to_string()));
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn segment_glob_matches(sample: &str, pat: &str) -> bool {
+    if shlex_util::fnmatchcase(sample, pat) {
+        return true;
+    }
+    let s_lc = sample.to_ascii_lowercase();
+    let p_lc = pat.to_ascii_lowercase();
+    if shlex_util::fnmatchcase(&s_lc, &p_lc) {
+        return true;
+    }
+    if p_lc.contains('(') {
+        if let Some(rx_body) = extglob_segment_to_regex(&p_lc, 0) {
+            if let Ok(rx) = Regex::new(&format!("^{rx_body}$")) {
+                if rx.is_match(&s_lc) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool) -> bool {
     if op_segs.len() > sample_segs.len() || (!prefix_ok && op_segs.len() != sample_segs.len()) {
         return false;
@@ -1022,7 +1157,7 @@ fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool) -> boo
         if g.starts_with('.') && !o.starts_with('.') {
             return false;
         }
-        if !shlex_util::fnmatchcase(g, o) {
+        if !segment_glob_matches(g, o) {
             return false;
         }
     }
@@ -1115,7 +1250,7 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
             if deleting && root.starts_with(&cand_prefix) && Path::new(root).exists() {
                 return true;
             }
-            if cand.contains(['*', '?', '[']) {
+            if has_glob_meta(cand) {
                 let c_segs: Vec<&str> = cand.split('/').filter(|x| !x.is_empty()).collect();
                 let r_segs: Vec<&str> = root.split('/').filter(|x| !x.is_empty()).collect();
                 if !r_segs.is_empty() && !c_segs.is_empty() {
@@ -1139,7 +1274,7 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
                 return true;
             }
             let segs: Vec<&str> = rel.split('/').filter(|x| !x.is_empty()).collect();
-            if deleting || rel.contains(['*', '?', '[']) {
+            if deleting || has_glob_meta(rel) {
                 for sample in GUARD_SAMPLES {
                     let sample_segs: Vec<&str> = sample.split('/').collect();
                     if glob_segments(&segs, &sample_segs, deleting) {
@@ -1149,7 +1284,7 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
             }
         } else if re.guard_any.is_match(cand) || (deleting && re.orca_dir.is_match(cand)) {
             return true;
-        } else if cand.contains(['*', '?', '[']) {
+        } else if has_glob_meta(cand) {
             let c_segs: Vec<&str> = cand.split('/').filter(|x| !x.is_empty()).collect();
             for sample in GUARD_SAMPLES {
                 let s_segs: Vec<&str> = sample.split('/').collect();

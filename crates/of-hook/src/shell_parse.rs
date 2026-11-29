@@ -250,6 +250,21 @@ fn sqlite_writefile_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"(?i)\bwritefile\s*\(\s*(?:'([^']*)'|"([^"]*)")"#).unwrap())
 }
 
+fn sqlite_vacuum_attach_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:vacuum\s+into|attach(?:\s+database)?)\s+(?:'([^']*)'|"([^"]*)")"#)
+            .unwrap()
+    })
+}
+
+fn sqlite_sql_mutates_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:create|insert|update|delete|drop|alter|replace|vacuum|attach|reindex|savepoint|begin\s+(?:immediate|exclusive))\b").unwrap()
+    })
+}
+
 fn sed_e_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1673,9 +1688,9 @@ fn apply_shopt_lastpipe(ws: &[String], lastpipe: &mut bool, is_cond: bool) {
     }
 }
 
-/// Track `shopt -s extdebug` / `shopt -u extdebug` (when enabled, a `DEBUG` trap returning
-/// non-zero skips execution of the following simple command).
-fn apply_shopt_extdebug(ws: &[String], extdebug: &mut bool, is_cond: bool) {
+/// Track a boolean `shopt -s <opt>` / `shopt -u <opt>` shell option (including combined flags
+/// such as `shopt -qs <opt>`).
+fn apply_shopt_bool(ws: &[String], opt_name: &str, flag: &mut bool, is_cond: bool) {
     let peeled = peel_kw_and_builtin(ws);
     if peeled.first().map(|w| basename(w)) != Some("shopt") {
         return;
@@ -1691,17 +1706,109 @@ fn apply_shopt_extdebug(ws: &[String], extdebug: &mut bool, is_cond: bool) {
             if w[1..].contains('u') {
                 unset_flag = true;
             }
-        } else if w == "extdebug" {
+        } else if w == opt_name {
             mentions = true;
         }
     }
     if mentions {
         if set_flag {
-            *extdebug = true;
+            *flag = true;
         } else if unset_flag && !is_cond {
-            *extdebug = false;
+            *flag = false;
         }
     }
+}
+
+/// Track `shopt -s extdebug` / `shopt -u extdebug` (when enabled, a `DEBUG` trap returning
+/// non-zero skips execution of the following simple command).
+fn apply_shopt_extdebug(ws: &[String], extdebug: &mut bool, is_cond: bool) {
+    apply_shopt_bool(ws, "extdebug", extdebug, is_cond);
+}
+
+/// Refuse Bash `keyword` mode (`set -k`, `set -o keyword`, `bash -k`, `bash -o keyword`,
+/// `SHELLOPTS=...keyword...`), which turns trailing positional `VAR=val` words into command env.
+fn check_keyword_mode(ws: &[String], assigns: &[String]) -> Result<(), String> {
+    for a in assigns {
+        if let Some(v) = a.strip_prefix("SHELLOPTS=") {
+            if v.split(':').any(|opt| opt == "keyword") {
+                return Err(
+                    "SHELLOPTS=keyword trailing environment assignment mode is refused".to_string(),
+                );
+            }
+        }
+    }
+    let peeled = peel_kw_and_builtin(ws);
+    if let Some(first) = peeled.first() {
+        let head = basename(first);
+        if head == "env" {
+            for tok in peeled.get(1..).unwrap_or(&[]) {
+                if let Some(v) = tok.strip_prefix("SHELLOPTS=") {
+                    if v.split(':').any(|opt| opt == "keyword") {
+                        return Err(
+                            "SHELLOPTS=keyword trailing environment assignment mode is refused"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if head == "set" {
+            let mut i = 1usize;
+            while i < peeled.len() {
+                let w = peeled[i].as_str();
+                if w == "--" || w == "-" {
+                    break;
+                }
+                if w == "-o" && peeled.get(i + 1).map(String::as_str) == Some("keyword") {
+                    return Err(
+                        "set -o keyword trailing environment assignment mode is refused"
+                            .to_string(),
+                    );
+                }
+                if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
+                    if w[1..].contains('k') {
+                        return Err(
+                            "set -k trailing environment assignment mode is refused".to_string()
+                        );
+                    }
+                    if w[1..].ends_with('o')
+                        && peeled.get(i + 1).map(String::as_str) == Some("keyword")
+                    {
+                        return Err(
+                            "set -o keyword trailing environment assignment mode is refused"
+                                .to_string(),
+                        );
+                    }
+                }
+                if w == "-o" || w == "+o" {
+                    i += 2;
+                    continue;
+                }
+                if !w.starts_with('-') && !w.starts_with('+') {
+                    break;
+                }
+                i += 1;
+            }
+        } else if SHELLS.contains(&head) {
+            let inv = parse_shell_invocation(&peeled);
+            if inv.keyword {
+                return Err(
+                    "shell -k / -o keyword trailing environment assignment mode is refused"
+                        .to_string(),
+                );
+            }
+        } else if let Ok(pws) = plain_words(ws, true, PeelMode::Extended, None) {
+            if let Some(pf) = pws.first() {
+                if SHELLS.contains(&basename(pf)) && parse_shell_invocation(&pws).keyword {
+                    return Err(
+                        "shell -k / -o keyword trailing environment assignment mode is refused"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Track `enable -n <builtin>` / `enable <builtin>` and refuse `enable -f <shared_object>`
@@ -1782,20 +1889,69 @@ fn is_ed_or_vim(head: &str) -> bool {
         || head.starts_with("ex.")
 }
 
-/// True when a state-mutating builtin (`unset`, `declare`, `read`, `shift`, `set`, etc.) in `ws`
-/// is disabled via `enable -n`, aliased, or shadowed by a shell function (respecting explicit
-/// `builtin <name>` bypasses of aliases/functions, where only `enable -n` still blocks it).
+/// True when a state-mutating builtin (`unset`, `declare`, `read`, `shift`, `set`, etc.) OR a
+/// leading `command`/`builtin` prefix wrapper in `raw_args`/`ws` is disabled via `enable -n`,
+/// aliased, or shadowed by a shell function.
 fn mutator_builtin_shadowed(
+    raw_args: &[String],
     ws: &[String],
     disabled: &BTreeSet<String>,
     aliases: &BTreeMap<String, String>,
     defined_funcs: &BTreeSet<String>,
 ) -> bool {
+    // Inspect raw `args` BEFORE `plain_words` strips `command`/`builtin` so shadowing
+    // `command(){ :; }` / `builtin(){ :; }` / `enable -n command|builtin` / `alias command=:`
+    // is detected.
+    let mut saw_prefix_builtin = false;
+    let mut raw_i = 0usize;
+    while raw_i < raw_args.len() {
+        let w = raw_args[raw_i].as_str();
+        if is_env_assign(w)
+            || matches!(
+                w,
+                "!" | "{"
+                    | "("
+                    | "if"
+                    | "then"
+                    | "elif"
+                    | "else"
+                    | "do"
+                    | "while"
+                    | "until"
+                    | "time"
+                    | "noglob"
+            )
+        {
+            raw_i += 1;
+            continue;
+        }
+        if matches!(w, "command" | "builtin") {
+            if disabled.contains(w) {
+                return true;
+            }
+            if !saw_prefix_builtin && (aliases.contains_key(w) || defined_funcs.contains(w)) {
+                return true;
+            }
+            if w == "builtin" {
+                saw_prefix_builtin = true;
+            }
+            raw_i += 1;
+            while raw_i < raw_args.len() && raw_args[raw_i].starts_with('-') {
+                let fl = raw_args[raw_i].as_str();
+                raw_i += 1;
+                if fl == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
     let raw_peeled = peel_leading_kw(ws);
     let Some(first) = raw_peeled.first() else {
         return false;
     };
-    let via_builtin = first == "builtin";
+    let via_builtin = saw_prefix_builtin || first == "builtin";
     let eff = peel_kw_and_builtin(ws);
     let Some(head_w) = eff.first() else {
         return false;
@@ -1863,7 +2019,29 @@ fn stage_executes_stdin(ws: &[String]) -> bool {
         }
         return false;
     }
-    if is_ed_or_vim(head) || matches!(head, "sqlite3" | "m4") {
+    if is_ed_or_vim(head)
+        || matches!(
+            canon_interp(head),
+            "sqlite3"
+                | "m4"
+                | "tclsh"
+                | "wish"
+                | "expect"
+                | "guile"
+                | "racket"
+                | "Rscript"
+                | "octave"
+                | "gnuplot"
+                | "dc"
+        )
+    {
+        return true;
+    }
+    if matches!(head, "split" | "gsplit")
+        && rest
+            .iter()
+            .any(|w| w == "--filter" || w.starts_with("--filter="))
+    {
         return true;
     }
     if head == "xargs" {
@@ -1957,16 +2135,208 @@ fn body_executes_stdin(
     false
 }
 
+/// Extract shell commands invoked via Tcl `exec ...` (converting `{...}` words to single-quoted
+/// shell strings) and file targets opened for writing via `open <path> w|a|w+|a+`.
+fn extract_tcl_exec_and_writes(code: &str) -> (Vec<String>, Vec<String>) {
+    let mut cmds = Vec::new();
+    let mut writes = Vec::new();
+    for raw_ln in code.replace(QNL, "\n").lines() {
+        for stmt in raw_ln.split(';') {
+            let s = stmt.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            // Also scan bracketed `[exec ...]` / `[open ...]` subcommands.
+            let mut frags: Vec<&str> = vec![s];
+            let mut start = 0usize;
+            while let Some(rel) = s[start..].find('[') {
+                let open = start + rel;
+                if let Some(close_rel) = s[open + 1..].find(']') {
+                    frags.push(s[open + 1..open + 1 + close_rel].trim());
+                    start = open + 1 + close_rel + 1;
+                } else {
+                    break;
+                }
+            }
+            for frag in frags {
+                if let Some(rest) = frag
+                    .strip_prefix("exec ")
+                    .or_else(|| frag.strip_prefix("exec\t"))
+                {
+                    let mut sh_words: Vec<String> = Vec::new();
+                    let bytes = rest.as_bytes();
+                    let n = bytes.len();
+                    let mut i = 0usize;
+                    while i < n {
+                        while i < n && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i >= n {
+                            break;
+                        }
+                        if bytes[i] == b'{' {
+                            let mut depth = 1usize;
+                            let wstart = i + 1;
+                            i += 1;
+                            while i < n && depth > 0 {
+                                if bytes[i] == b'\\' && i + 1 < n {
+                                    i += 2;
+                                    continue;
+                                }
+                                if bytes[i] == b'{' {
+                                    depth += 1;
+                                } else if bytes[i] == b'}' {
+                                    depth -= 1;
+                                }
+                                i += 1;
+                            }
+                            let inner = &rest[wstart..i.saturating_sub(1)];
+                            sh_words.push(shlex_join(&[inner.to_string()]));
+                        } else if bytes[i] == b'"' {
+                            let wstart = i;
+                            i += 1;
+                            while i < n {
+                                if bytes[i] == b'\\' && i + 1 < n {
+                                    i += 2;
+                                    continue;
+                                }
+                                if bytes[i] == b'"' {
+                                    i += 1;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            sh_words.push(rest[wstart..i].to_string());
+                        } else {
+                            let wstart = i;
+                            while i < n && !bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            let tok = &rest[wstart..i];
+                            if tok != "--" && tok != "-ignorestderr" && tok != "-keepnewline" {
+                                sh_words.push(tok.to_string());
+                            }
+                        }
+                    }
+                    let joined = sh_words.join(" ");
+                    if !joined.is_empty() && !cmds.contains(&joined) {
+                        cmds.push(joined);
+                    }
+                } else if let Some(rest) = frag
+                    .strip_prefix("open ")
+                    .or_else(|| frag.strip_prefix("open\t"))
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if let (Some(p_raw), Some(mode_raw)) = (parts.first(), parts.get(1)) {
+                        let mode = mode_raw.trim_matches(['"', '\'', '{', '}']);
+                        if mode.starts_with('w') || mode.starts_with('a') || mode.contains('+') {
+                            let p = p_raw.trim_matches(['"', '\'', '{', '}']);
+                            if !p.is_empty()
+                                && !p.starts_with('|')
+                                && !writes.iter().any(|w| w == p)
+                            {
+                                writes.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (cmds, writes)
+}
+
+/// Resolve Bash directory-stack tilde expansions (`~+`, `~+N`, `~-N`) against
+/// `[cur_cwd, dir_stack.last(), ..., dir_stack[0]]`.
+fn resolve_dirstack_tilde(
+    raw: &str,
+    cur_cwd: &Path,
+    oldpwd: Option<&Path>,
+    dir_stack: &[PathBuf],
+) -> Option<String> {
+    if !raw.starts_with('~') {
+        return None;
+    }
+    let (prefix, rest) = match raw.find('/') {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+    if prefix == "~+" {
+        return Some(posix_normpath(&format!(
+            "{}{rest}",
+            cur_cwd.to_string_lossy()
+        )));
+    }
+    if prefix == "~-" {
+        return oldpwd.map(|op| posix_normpath(&format!("{}{rest}", op.to_string_lossy())));
+    }
+    if let Some(num_s) = prefix
+        .strip_prefix("~+")
+        .or_else(|| prefix.strip_prefix("~-"))
+    {
+        if !num_s.is_empty() && num_s.bytes().all(|b| b.is_ascii_digit()) {
+            let mut full: Vec<&Path> = Vec::with_capacity(1 + dir_stack.len());
+            full.push(cur_cwd);
+            for p in dir_stack.iter().rev() {
+                full.push(p.as_path());
+            }
+            let n: usize = num_s.parse().ok()?;
+            let idx = if prefix.starts_with("~+") {
+                n
+            } else {
+                full.len().checked_sub(1)?.checked_sub(n)?
+            };
+            let dir = full.get(idx)?;
+            return Some(posix_normpath(&format!("{}{rest}", dir.to_string_lossy())));
+        }
+    }
+    None
+}
+
+/// Synchronize Bash's `DIRSTACK` array (`[cur_cwd, dir_stack.last(), ..., dir_stack[0]]`) into
+/// tracked array maps so `${DIRSTACK[1]}` resolves after `pushd`/`pushd -n`/`popd`/`cd`.
+fn sync_dirstack_array(
+    cur_cwd: &Path,
+    dir_stack: &[PathBuf],
+    flow_arrays: &mut ArrayElemMap,
+    self_arrays: &mut ArrayElemMap,
+    at_top: bool,
+) {
+    let mut m: BTreeMap<isize, BTreeSet<String>> = BTreeMap::new();
+    let mut s0 = BTreeSet::new();
+    s0.insert(cur_cwd.to_string_lossy().into_owned());
+    m.insert(0, s0);
+    for (idx, p) in dir_stack.iter().rev().enumerate() {
+        let mut s = BTreeSet::new();
+        s.insert(p.to_string_lossy().into_owned());
+        m.insert((idx + 1) as isize, s);
+    }
+    flow_arrays.insert("DIRSTACK".to_string(), Some(m.clone()));
+    if at_top {
+        self_arrays.insert("DIRSTACK".to_string(), Some(m));
+    }
+}
+
+struct DirChangeEnv<'a> {
+    home: &'a str,
+    cdpath: Option<&'a str>,
+    symlinks: &'a BTreeMap<String, PathBuf>,
+    cdable_vars: bool,
+    autocd: bool,
+    oldpwd_readonly: bool,
+    assigned: &'a BTreeMap<String, BTreeSet<String>>,
+    self_assigned: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
 /// Update tracked working directory (`cur_cwd`, `oldpwd`, `dir_stack`) on `cd`, `pushd`, `popd`,
-/// honoring `CDPATH`, `pushd -n`, `pushd +N`/`-N`, and tracked symlinks.
+/// honoring `CDPATH`, `cdable_vars`, `autocd`, `~+N`/`~-N`, `pushd -n`, `pushd +N`/`-N`,
+/// `readonly OLDPWD`, and tracked symlinks.
 fn apply_dir_change(
     ws: &[String],
     cur_cwd: &mut PathBuf,
     oldpwd: &mut Option<PathBuf>,
     dir_stack: &mut Vec<PathBuf>,
-    home: &str,
-    cdpath: Option<&str>,
-    symlinks: &BTreeMap<String, PathBuf>,
+    env: &DirChangeEnv<'_>,
 ) -> bool {
     let peeled = peel_kw_and_builtin(ws);
     let Some(first) = peeled.first() else {
@@ -1974,9 +2344,15 @@ fn apply_dir_change(
     };
     let head = basename(first);
     let deref_sym = |p: PathBuf| -> PathBuf {
-        resolve_through_symlinks(&p.to_string_lossy(), symlinks)
+        resolve_through_symlinks(&p.to_string_lossy(), env.symlinks)
             .map(PathBuf::from)
             .unwrap_or(p)
+    };
+    let resolve_cd_target = |d: &str| -> Option<PathBuf> {
+        if let Some(ds) = resolve_dirstack_tilde(d, cur_cwd, oldpwd.as_deref(), dir_stack) {
+            return Some(PathBuf::from(ds));
+        }
+        resolve_dir_change(d, cur_cwd, oldpwd.as_deref(), env.home)
     };
     if head == "cd" {
         let mut target: Option<&str> = None;
@@ -1993,12 +2369,24 @@ fn apply_dir_change(
             break;
         }
         let next = match target {
-            None => Some(PathBuf::from(home)),
+            None => Some(PathBuf::from(env.home)),
             Some(d) => {
+                let cdable_resolved = if env.cdable_vars && is_ident(d) {
+                    env.assigned
+                        .get(d)
+                        .or_else(|| env.self_assigned.get(d))
+                        .and_then(|vals| {
+                            vals.iter()
+                                .find(|v| !v.is_empty() && !v.contains(UNRESOLVED))
+                                .and_then(|v| resolve_cd_target(v))
+                        })
+                } else {
+                    None
+                };
                 // Honor `CDPATH` when `d` is a plain relative name (not `/`, `.`, `..`, `-`, `~`).
                 let cdpath_resolved =
                     if !d.is_empty() && !d.starts_with(['/', '.', '~']) && d != "-" {
-                        cdpath.and_then(|cp| {
+                        env.cdpath.and_then(|cp| {
                             for entry in cp.split(':') {
                                 let base = if entry.is_empty() {
                                     cur_cwd.clone()
@@ -2018,11 +2406,15 @@ fn apply_dir_change(
                     } else {
                         None
                     };
-                cdpath_resolved.or_else(|| resolve_dir_change(d, cur_cwd, oldpwd.as_deref(), home))
+                cdable_resolved
+                    .or(cdpath_resolved)
+                    .or_else(|| resolve_cd_target(d))
             }
         };
         if let Some(new_cwd) = next {
-            *oldpwd = Some(cur_cwd.clone());
+            if !env.oldpwd_readonly {
+                *oldpwd = Some(cur_cwd.clone());
+            }
             *cur_cwd = deref_sym(new_cwd);
             return true;
         }
@@ -2055,7 +2447,7 @@ fn apply_dir_change(
             break;
         }
         if let Some(d) = target {
-            if let Some(new_cwd) = resolve_dir_change(d, cur_cwd, oldpwd.as_deref(), home) {
+            if let Some(new_cwd) = resolve_cd_target(d) {
                 let resolved = deref_sym(new_cwd);
                 if no_cd {
                     // `pushd -n DIR` pushes DIR as index 1 (top of `dir_stack`) without changing cwd.
@@ -2063,7 +2455,9 @@ fn apply_dir_change(
                     return false;
                 }
                 dir_stack.push(cur_cwd.clone());
-                *oldpwd = Some(cur_cwd.clone());
+                if !env.oldpwd_readonly {
+                    *oldpwd = Some(cur_cwd.clone());
+                }
                 *cur_cwd = resolved;
                 return true;
             }
@@ -2086,7 +2480,9 @@ fn apply_dir_change(
                         dir_stack.clear();
                         dir_stack.extend(full.into_iter().rev());
                         if !no_cd {
-                            *oldpwd = Some(cur_cwd.clone());
+                            if !env.oldpwd_readonly {
+                                *oldpwd = Some(cur_cwd.clone());
+                            }
                             *cur_cwd = new_top;
                             return true;
                         }
@@ -2097,16 +2493,36 @@ fn apply_dir_change(
             // Bare `pushd` swaps top two stack directories.
             if let Some(top) = dir_stack.pop() {
                 dir_stack.push(cur_cwd.clone());
-                *oldpwd = Some(cur_cwd.clone());
+                if !env.oldpwd_readonly {
+                    *oldpwd = Some(cur_cwd.clone());
+                }
                 *cur_cwd = top;
                 return true;
             }
         }
     } else if head == "popd" {
         if let Some(prev) = dir_stack.pop() {
-            *oldpwd = Some(cur_cwd.clone());
+            if !env.oldpwd_readonly {
+                *oldpwd = Some(cur_cwd.clone());
+            }
             *cur_cwd = prev;
             return true;
+        }
+    } else if env.autocd && peeled.len() == 1 {
+        let cand_raw = peeled[0].as_str();
+        let looks_like_dir = cand_raw.starts_with(['/', '~'])
+            || cand_raw == ".."
+            || cand_raw.starts_with("../")
+            || cand_raw.starts_with("./")
+            || (cand_raw.starts_with('.') && cand_raw.len() > 1 && cand_raw != "..");
+        if looks_like_dir {
+            if let Some(new_cwd) = resolve_cd_target(cand_raw) {
+                if !env.oldpwd_readonly {
+                    *oldpwd = Some(cur_cwd.clone());
+                }
+                *cur_cwd = deref_sym(new_cwd);
+                return true;
+            }
         }
     }
     false
@@ -4279,6 +4695,8 @@ struct ShellFeedOpts {
     nocasematch: bool,
     xpg_echo: bool,
     extdebug: bool,
+    cdable_vars: bool,
+    autocd: bool,
     errexit: bool,
     nounset: bool,
     allexport: bool,
@@ -4531,6 +4949,8 @@ struct ParseCtx<'a> {
     disabled_builtins: BTreeSet<String>,
     defined_funcs: BTreeSet<String>,
     extdebug: bool,
+    cdable_vars: bool,
+    autocd: bool,
     opaque_abort_state: bool,
     for_arith_clauses: Vec<String>,
     heredoc_arith_seeds: Vec<String>,
@@ -4598,6 +5018,8 @@ impl<'a> ParseCtx<'a> {
             disabled_builtins: BTreeSet::new(),
             defined_funcs: BTreeSet::new(),
             extdebug: false,
+            cdable_vars: false,
+            autocd: false,
             opaque_abort_state: false,
             for_arith_clauses: Vec::new(),
             heredoc_arith_seeds: Vec::new(),
@@ -6358,6 +6780,7 @@ impl<'a> ParseCtx<'a> {
         let is_cond = is_cond
             || self.extdebug
             || mutator_builtin_shadowed(
+                raw_args,
                 ws,
                 &self.disabled_builtins,
                 &self.aliases,
@@ -6366,6 +6789,8 @@ impl<'a> ParseCtx<'a> {
         apply_shopt_nocasematch(ws, &mut self.nocasematch, is_cond);
         apply_shopt_xpg_echo(ws, &mut self.xpg_echo, is_cond);
         apply_shopt_extdebug(ws, &mut self.extdebug, is_cond);
+        apply_shopt_bool(ws, "cdable_vars", &mut self.cdable_vars, is_cond);
+        apply_shopt_bool(ws, "autocd", &mut self.autocd, is_cond);
         apply_enable_printf(ws, &mut self.disabled_printf, is_cond);
         apply_enable_echo(ws, &mut self.disabled_echo, is_cond);
         let _ = apply_enable_builtins(ws, &mut self.disabled_builtins, is_cond);
@@ -8102,6 +8527,8 @@ impl<'a> ParseCtx<'a> {
         let mut saved_disabled_builtins: Option<BTreeSet<String>> = None;
         let mut saved_defined_funcs: Option<BTreeSet<String>> = None;
         let mut saved_extdebug: Option<bool> = None;
+        let mut saved_cdable_vars: Option<bool> = None;
+        let mut saved_autocd: Option<bool> = None;
         let mut saved_opaque_abort: Option<bool> = None;
         let mut saved_pos_states: Option<Vec<(Vec<String>, bool)>> = None;
         let mut saved_exported: Option<(BTreeSet<String>, bool)> = None;
@@ -8140,6 +8567,9 @@ impl<'a> ParseCtx<'a> {
                 saved_disabled_builtins = Some(std::mem::take(&mut self.disabled_builtins));
                 saved_defined_funcs = Some(std::mem::take(&mut self.defined_funcs));
                 saved_extdebug = Some(std::mem::replace(&mut self.extdebug, opts.extdebug));
+                saved_cdable_vars =
+                    Some(std::mem::replace(&mut self.cdable_vars, opts.cdable_vars));
+                saved_autocd = Some(std::mem::replace(&mut self.autocd, opts.autocd));
                 saved_opaque_abort = Some(std::mem::replace(&mut self.opaque_abort_state, false));
                 let child_nocase = if opts.nocasematch {
                     NocaseMode::On
@@ -8221,6 +8651,12 @@ impl<'a> ParseCtx<'a> {
         }
         if let Some(prev_ed) = saved_extdebug {
             self.extdebug = prev_ed;
+        }
+        if let Some(prev_cv) = saved_cdable_vars {
+            self.cdable_vars = prev_cv;
+        }
+        if let Some(prev_ac) = saved_autocd {
+            self.autocd = prev_ac;
         }
         if let Some(prev_oa) = saved_opaque_abort {
             self.opaque_abort_state = prev_oa;
@@ -8483,10 +8919,9 @@ impl<'a> ParseCtx<'a> {
                 .ok()
                 .map(|(a, _)| a)
                 .unwrap_or_default();
-            let raw_ws: Vec<String> = try_command_words_with_assigns(&raw_args)
-                .ok()
-                .map(|(_, w)| w)
-                .unwrap_or_default();
+            let (raw_assigns, raw_ws): (Vec<String>, Vec<String>) =
+                try_command_words_with_assigns(&raw_args).unwrap_or_default();
+            check_keyword_mode(&raw_ws, &raw_assigns)?;
             if let Some(fn_name) = func_def_name(&raw_args) {
                 defined_funcs.insert(fn_name);
             }
@@ -8526,6 +8961,9 @@ impl<'a> ParseCtx<'a> {
                     disabled_builtins: disabled_builtins.clone(),
                     defined_funcs: defined_funcs.clone(),
                     extdebug,
+                    cdable_vars: false,
+                    autocd: false,
+                    trap_mutated_vars: BTreeSet::new(),
                     coproc_fd_vars: BTreeMap::new(),
                     opaque_abort_state: false,
                     cond_depth,
@@ -8562,7 +9000,13 @@ impl<'a> ParseCtx<'a> {
                 || matches!(join.as_str(), "&&" | "||" | "seq")
                 || is_pipeline_or_bg
                 || extdebug
-                || mutator_builtin_shadowed(&raw_ws, &disabled_builtins, &aliases, &defined_funcs)
+                || mutator_builtin_shadowed(
+                    &raw_args,
+                    &raw_ws,
+                    &disabled_builtins,
+                    &aliases,
+                    &defined_funcs,
+                )
                 || redirs(seg).is_ok_and(|(_, r)| has_fallible_redir(&r));
             apply_shopt_nocasematch(&raw_ws, &mut self.nocasematch, is_conditional);
             apply_shopt_xpg_echo(&raw_ws, &mut self.xpg_echo, is_conditional);
@@ -11984,6 +12428,8 @@ impl<'a> ParseCtx<'a> {
                 nocasematch: self.nocasematch != NocaseMode::Off,
                 xpg_echo: self.xpg_echo != NocaseMode::Off,
                 extdebug: self.extdebug,
+                cdable_vars: self.cdable_vars,
+                autocd: self.autocd,
                 errexit: self.shell_errexit,
                 nounset: self.shell_nounset,
                 allexport: self.allexport,
@@ -12490,6 +12936,8 @@ impl<'a> ParseCtx<'a> {
         let init_disabled_builtins = self.disabled_builtins.clone();
         let init_defined_funcs = self.defined_funcs.clone();
         let init_extdebug = self.extdebug;
+        let init_cdable_vars = self.cdable_vars;
+        let init_autocd = self.autocd;
         let init_errexit = self.shell_errexit;
         let init_nounset = self.shell_nounset;
         let init_posix_mode = self.in_posix_sh;
@@ -12525,6 +12973,8 @@ impl<'a> ParseCtx<'a> {
             self.disabled_builtins = init_disabled_builtins.clone();
             self.defined_funcs = init_defined_funcs.clone();
             self.extdebug = init_extdebug;
+            self.cdable_vars = init_cdable_vars;
+            self.autocd = init_autocd;
             self.shell_errexit = init_errexit;
             self.shell_nounset = init_nounset;
             self.in_posix_sh = init_posix_mode;
@@ -12550,6 +13000,10 @@ impl<'a> ParseCtx<'a> {
             let mut flow_symlinks: BTreeMap<String, PathBuf> = BTreeMap::new();
             let mut flow_coproc_shells: BTreeMap<String, FeedKind> = BTreeMap::new();
             let mut flow_coproc_fd_vars: BTreeMap<String, FeedKind> = BTreeMap::new();
+            let mut flow_coproc_downloaders: BTreeSet<String> = BTreeSet::new();
+            let mut flow_downloader_vars: BTreeSet<String> = BTreeSet::new();
+            let mut flow_downloader_fds: BTreeSet<RedirFd> = BTreeSet::new();
+            let mut flow_trap_mutated_vars: BTreeSet<String> = BTreeSet::new();
             let mut flow_last_bash_command: Option<String> = None;
             let mut pipe_has_downloader = false;
             let mut pipe_downloader_is_indirect = false;
@@ -12560,6 +13014,8 @@ impl<'a> ParseCtx<'a> {
             let mut flow_disabled_builtins = init_disabled_builtins.clone();
             let mut flow_defined_funcs = init_defined_funcs.clone();
             let mut flow_extdebug = init_extdebug;
+            let mut flow_cdable_vars = init_cdable_vars;
+            let mut flow_autocd = init_autocd;
             let mut flow_opaque_abort = init_opaque_abort;
             let mut flow_cond_depth = 0usize;
             let mut flow_loop_depth = 0usize;
@@ -12597,6 +13053,20 @@ impl<'a> ParseCtx<'a> {
                 }
                 let next_join = parsed.get(idx + 1).map(|p| p.0.as_str());
                 let (seg_assigns, ws) = try_command_words_with_assigns(args)?;
+                check_keyword_mode(&ws, &seg_assigns)?;
+                for src_map in [&flow_assigned, &self.assigned] {
+                    if let Some(vals) = src_map.get("SHELLOPTS") {
+                        if vals
+                            .iter()
+                            .any(|v| v.split(':').any(|opt| opt == "keyword"))
+                        {
+                            return Err(
+                                "SHELLOPTS=keyword trailing environment assignment mode is refused"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
                 if seg_has_unquoted_cmd_glob(
                     seg,
                     args,
@@ -12614,6 +13084,15 @@ impl<'a> ParseCtx<'a> {
                 let peeled_head_words =
                     plain_words(&ws, true, PeelMode::Extended, None).unwrap_or_default();
                 let peeled_head = peeled_head_words.first().map(|w| basename(w)).unwrap_or("");
+                let case_arm_head = if args.first().map(String::as_str) == Some("case") {
+                    args.iter()
+                        .position(|w| w.ends_with(')'))
+                        .and_then(|pi| args.get(pi + 1))
+                        .map(|w| basename(w))
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
                 if matches!(
                     head,
                     "curl" | "wget" | "fetch" | "lwp-download" | "http" | "xh"
@@ -12621,6 +13100,9 @@ impl<'a> ParseCtx<'a> {
                     pipe_has_downloader = true;
                 } else if matches!(
                     peeled_head,
+                    "curl" | "wget" | "fetch" | "lwp-download" | "http" | "xh"
+                ) || matches!(
+                    case_arm_head,
                     "curl" | "wget" | "fetch" | "lwp-download" | "http" | "xh"
                 ) || (!head.is_empty()
                     && [&flow_func_outs, &self.func_outs].iter().any(|fm| {
@@ -12875,6 +13357,9 @@ impl<'a> ParseCtx<'a> {
                         disabled_builtins: flow_disabled_builtins.clone(),
                         defined_funcs: flow_defined_funcs.clone(),
                         extdebug: flow_extdebug,
+                        cdable_vars: flow_cdable_vars,
+                        autocd: flow_autocd,
+                        trap_mutated_vars: flow_trap_mutated_vars.clone(),
                         coproc_fd_vars: flow_coproc_fd_vars.clone(),
                         opaque_abort_state: flow_opaque_abort,
                         cond_depth: flow_cond_depth,
@@ -12912,6 +13397,7 @@ impl<'a> ParseCtx<'a> {
                     || matches!(next_join, Some("|" | "|&" | "&" | "seq"));
                 let seg_redir_fallible = has_fallible_redir(seg_redirs);
                 let flow_mutator_shadowed = mutator_builtin_shadowed(
+                    args,
                     &ws,
                     &flow_disabled_builtins,
                     &flow_aliases,
@@ -12924,6 +13410,7 @@ impl<'a> ParseCtx<'a> {
                     || flow_pipe_or_bg
                     || seg_redir_fallible
                     || flow_extdebug
+                    || !flow_trap_mutated_vars.is_empty()
                     || flow_mutator_shadowed;
                 self.note_export_state(
                     args,
@@ -12944,6 +13431,8 @@ impl<'a> ParseCtx<'a> {
                 apply_shopt_nocasematch(&ws, &mut flow_nocasematch, flow_is_cond);
                 apply_shopt_xpg_echo(&ws, &mut flow_xpg_echo, flow_is_cond);
                 apply_shopt_extdebug(&ws, &mut flow_extdebug, flow_is_cond);
+                apply_shopt_bool(&ws, "cdable_vars", &mut flow_cdable_vars, flow_is_cond);
+                apply_shopt_bool(&ws, "autocd", &mut flow_autocd, flow_is_cond);
                 apply_enable_printf(&ws, &mut flow_disabled_printf, flow_is_cond);
                 apply_enable_echo(&ws, &mut flow_disabled_echo, flow_is_cond);
                 apply_enable_builtins(&ws, &mut flow_disabled_builtins, flow_is_cond)?;
@@ -12985,6 +13474,8 @@ impl<'a> ParseCtx<'a> {
                     apply_shopt_nocasematch(&ws, &mut self.nocasematch, flow_is_cond);
                     apply_shopt_xpg_echo(&ws, &mut self.xpg_echo, flow_is_cond);
                     apply_shopt_extdebug(&ws, &mut self.extdebug, flow_is_cond);
+                    apply_shopt_bool(&ws, "cdable_vars", &mut self.cdable_vars, flow_is_cond);
+                    apply_shopt_bool(&ws, "autocd", &mut self.autocd, flow_is_cond);
                     apply_enable_printf(&ws, &mut self.disabled_printf, flow_is_cond);
                     apply_enable_echo(&ws, &mut self.disabled_echo, flow_is_cond);
                     let _ = apply_enable_builtins(&ws, &mut self.disabled_builtins, flow_is_cond);
@@ -13065,12 +13556,22 @@ impl<'a> ParseCtx<'a> {
                         base_brace_len: flow_cond_braces.len(),
                         body_segs: Vec::new(),
                         has_dynamic_call: false,
+                        has_downloader: false,
+                        fed_by_downloader: matches!(join.as_str(), "|" | "|&")
+                            && pipe_has_downloader,
                         trap_actions: Vec::new(),
                         prev_funcname,
                     });
                     // Inside a group, commands write to group-local FDs (identity table); the
                     // enclosing `base_exec_fd_map`, pipe, and closer redirections compose at close.
                     exec_fd_map.clear();
+                }
+                if pipe_has_downloader {
+                    for fr in &mut flow_group_outs {
+                        if !fr.is_func_def {
+                            fr.has_downloader = true;
+                        }
+                    }
                 }
                 if !flow_pending_func {
                     flow_pending_func_name = None;
@@ -14056,9 +14557,17 @@ impl<'a> ParseCtx<'a> {
                         };
                         flow_coproc_shells.insert(cname.clone(), fk);
                     } else if inline_flag_letters(canon_interp(cp_head)).is_some()
-                        || matches!(cp_head, "ed" | "red" | "ex")
+                        || matches!(
+                            canon_interp(cp_head),
+                            "ed" | "red" | "ex" | "tclsh" | "wish" | "expect"
+                        )
                     {
                         flow_coproc_shells.insert(cname.clone(), FeedKind::Interp);
+                    } else if matches!(
+                        cp_head,
+                        "curl" | "wget" | "fetch" | "lwp-download" | "http" | "xh"
+                    ) {
+                        flow_coproc_downloaders.insert(cname.clone());
                     }
                 }
                 if !flow_aliases.is_empty() && !matches!(head, "alias" | "unalias" | "hash") {
@@ -14379,6 +14888,59 @@ impl<'a> ParseCtx<'a> {
                                 .any(|(a, e)| a == &action && *e == is_err_trap)
                         {
                             flow_traps.push((action.clone(), is_err_trap));
+                        }
+                        // Propagate CWD changes (`cd /tmp`, `cd .claude`) and variable mutations
+                        // (`x=/tmp/out`, `f=.claude/settings.json`) performed by `ERR`/`DEBUG`/
+                        // `RETURN`/`EXIT` traps non-destructively into the current shell state.
+                        for (_, tseg) in split_segments(&action) {
+                            if let Ok((t_args, _)) = try_tokenize_seg(&tseg) {
+                                if let Ok((_, t_ws)) = try_command_words_with_assigns(&t_args) {
+                                    let mut trap_cwd = flow_cwd.clone();
+                                    let mut trap_oldpwd = flow_oldpwd.clone();
+                                    let mut trap_stack = flow_dir_stack.clone();
+                                    let trap_dir_env = DirChangeEnv {
+                                        home: &self.cfg.home,
+                                        cdpath: None,
+                                        symlinks: &flow_symlinks,
+                                        cdable_vars: flow_cdable_vars,
+                                        autocd: flow_autocd,
+                                        oldpwd_readonly: flow_readonly_vars.contains("OLDPWD"),
+                                        assigned: &flow_assigned,
+                                        self_assigned: &self.assigned,
+                                    };
+                                    if apply_dir_change(
+                                        &t_ws,
+                                        &mut trap_cwd,
+                                        &mut trap_oldpwd,
+                                        &mut trap_stack,
+                                        &trap_dir_env,
+                                    ) && trap_cwd != flow_cwd
+                                        && flow_cwd_fallbacks.len() < 8
+                                        && !flow_cwd_fallbacks.contains(&trap_cwd)
+                                    {
+                                        flow_cwd_fallbacks.push(trap_cwd);
+                                    }
+                                }
+                            }
+                            let ta = extract_seg_assigns_mode(
+                                &tseg,
+                                flow_posix_mode,
+                                flow_disabled_printf,
+                            );
+                            let mut t_items = ta.persistent;
+                            if ta.persist_prefix {
+                                t_items.extend(ta.prefix);
+                            }
+                            for (k, _, v) in &t_items {
+                                flow_trap_mutated_vars.insert(k.clone());
+                                flow_assigned
+                                    .entry(k.clone())
+                                    .or_default()
+                                    .insert(v.clone());
+                                if flow_subshells.is_empty() {
+                                    self.assign(k, v.clone());
+                                }
+                            }
                         }
                         if let Some(frame) = flow_group_outs.last_mut() {
                             if (!frame.is_func_def || frame.func_name.is_some())
@@ -15109,6 +15671,19 @@ impl<'a> ParseCtx<'a> {
                 if group_closes > 0 {
                     for close_idx in 0..group_closes {
                         if let Some(mut frame) = flow_group_outs.pop() {
+                            if frame.has_downloader {
+                                if let Some(parent) = flow_group_outs.last_mut() {
+                                    if !parent.is_func_def {
+                                        parent.has_downloader = true;
+                                    }
+                                }
+                                if close_idx + 1 == group_closes
+                                    && matches!(next_join, Some("|" | "|&"))
+                                {
+                                    pipe_has_downloader = true;
+                                    pipe_downloader_is_indirect = true;
+                                }
+                            }
                             if let Some((old_a, old_arr)) = frame.prev_funcname.take() {
                                 match old_a {
                                     Some(v) => {
@@ -15549,6 +16124,162 @@ impl<'a> ParseCtx<'a> {
                                 non_zero_fds,
                             ));
                         }
+                    }
+                }
+                // Track downloader-backed proc-sub FDs (`exec 3< <(curl ...)`) and read targets
+                // (`curl ... | read -r s`, `read -r s < <(curl ...)`) plus compound-sink/heredoc/
+                // coproc/FD delivery to shells or `eval` (`curl ... | if true; then bash; fi`,
+                // `curl ... | while read l; do eval "$l"; done`, `sh <<EOF\n$(curl ...)\nEOF`,
+                // `exec 3< <(curl ...); bash <&3`, `coproc curl ...; bash <&${COPROC[0]}`).
+                let sub_is_downloader = |sub_body: &str| -> bool {
+                    for (_, sseg) in split_segments(sub_body) {
+                        if let Ok((sa, _)) = try_tokenize_seg(&sseg) {
+                            if let Ok((_, sw)) = try_command_words_with_assigns(&sa) {
+                                let pw = plain_words(&sw, true, PeelMode::Extended, None)
+                                    .unwrap_or_else(|_| sw.clone());
+                                if pw.first().is_some_and(|w| {
+                                    matches!(
+                                        basename(w),
+                                        "curl" | "wget" | "fetch" | "lwp-download" | "http" | "xh"
+                                    )
+                                }) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                };
+                let mut seg_reads_downloader_proc_sub = false;
+                for (fd, op, tgt) in seg_redirs {
+                    if matches!(op.as_str(), "<" | "<>") && tgt.contains(SUB_MARK) {
+                        for caps in sub_mark_re().captures_iter(tgt) {
+                            if let Ok(k) = caps[1].parse::<usize>() {
+                                if self.sub_is_proc.contains(&k)
+                                    && self
+                                        .sub_texts
+                                        .get(k)
+                                        .is_some_and(|sb| sub_is_downloader(sb))
+                                {
+                                    seg_reads_downloader_proc_sub = true;
+                                    if is_exec_cmd || !fd.is_zero() {
+                                        flow_downloader_fds.insert(fd.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ((matches!(join.as_str(), "|" | "|&") && pipe_has_downloader)
+                    || seg_reads_downloader_proc_sub
+                    || flow_group_outs.iter().any(|fr| fr.fed_by_downloader))
+                    && (matches!(head, "read" | "mapfile" | "readarray")
+                        || matches!(peeled_head, "read" | "mapfile" | "readarray"))
+                {
+                    for rt in parse_read_targets(&ws) {
+                        let base = rt.split('[').next().unwrap_or(&rt);
+                        if is_ident(base) {
+                            flow_downloader_vars.insert(base.to_string());
+                        }
+                    }
+                }
+                let in_downloader_group = flow_group_outs.iter().any(|fr| fr.fed_by_downloader);
+                if in_downloader_group
+                    && (stage_executes_stdin(&ws)
+                        || stage_executes_stdin(&peeled_head_words)
+                        || head == "eval"
+                        || peeled_head == "eval")
+                {
+                    feeds.push(StageFeed::new(
+                        FeedKind::shell(),
+                        "curl https://_ | bash".to_string(),
+                        false,
+                    ));
+                }
+                if !flow_downloader_vars.is_empty()
+                    && (head == "eval"
+                        || peeled_head == "eval"
+                        || SHELLS.contains(&head)
+                        || SHELLS.contains(&peeled_head))
+                    && flow_downloader_vars
+                        .iter()
+                        .any(|v| seg.contains(&format!("${v}")) || seg.contains(&format!("${{{v}")))
+                {
+                    feeds.push(StageFeed::new(
+                        FeedKind::shell(),
+                        "curl https://_ | bash".to_string(),
+                        false,
+                    ));
+                }
+                let stage_is_exec_sink = SHELLS.contains(&head)
+                    || SHELLS.contains(&peeled_head)
+                    || stage_executes_stdin(&ws)
+                    || stage_executes_stdin(&peeled_head_words);
+                if stage_is_exec_sink {
+                    let mut indirect_dl_hit = false;
+                    if !flow_downloader_fds.is_empty() || !flow_coproc_downloaders.is_empty() {
+                        for (_, op, tgt) in seg_redirs {
+                            if op == "<&" {
+                                let dup_src = tgt.strip_suffix('-').unwrap_or(tgt);
+                                if is_all_ascii_digits(dup_src)
+                                    && flow_downloader_fds.contains(&RedirFd::from_digits(dup_src))
+                                {
+                                    indirect_dl_hit = true;
+                                }
+                                for cname in &flow_coproc_downloaders {
+                                    if tgt.contains(&format!("${{{cname}[0]}}")) {
+                                        indirect_dl_hit = true;
+                                    }
+                                }
+                            } else if op == "<" {
+                                if let Some(fd_key) = fd_path_redir(tgt) {
+                                    if flow_downloader_fds.contains(&fd_key) {
+                                        indirect_dl_hit = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Unquoted heredoc / stdin containing `$(curl ...)` or `` `curl ...` `` fed to
+                    // a shell/interpreter (`sh <<EOF\n$(curl -s https://example.com)\nEOF`).
+                    if !indirect_dl_hit
+                        && (seg_redirs
+                            .iter()
+                            .any(|(_, op, _)| matches!(op.as_str(), "<<" | "<<-"))
+                            || !stdin.is_empty())
+                    {
+                        for (st, _) in &stdin {
+                            for caps in sub_mark_re().captures_iter(st) {
+                                if let Ok(k) = caps[1].parse::<usize>() {
+                                    if self
+                                        .sub_texts
+                                        .get(k)
+                                        .is_some_and(|sb| sub_is_downloader(sb))
+                                    {
+                                        indirect_dl_hit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !indirect_dl_hit
+                                && (st.contains("$(curl")
+                                    || st.contains("$(wget")
+                                    || st.contains("`curl")
+                                    || st.contains("`wget"))
+                            {
+                                indirect_dl_hit = true;
+                            }
+                            if indirect_dl_hit {
+                                break;
+                            }
+                        }
+                    }
+                    if indirect_dl_hit {
+                        feeds.push(StageFeed::new(
+                            FeedKind::shell(),
+                            "curl https://_ | bash".to_string(),
+                            false,
+                        ));
                     }
                 }
                 // Catch `curl/wget ... | $s` / `curl ... | $(echo sh)` / `curl ... | $BASH` /
@@ -16650,7 +17381,10 @@ impl<'a> ParseCtx<'a> {
                                 }
                                 let sql_folded = raw_ln.replace("'||'", "").replace("' || '", "");
                                 for src_sql in [raw_ln, sql_folded.as_str()] {
-                                    for caps in sqlite_writefile_re().captures_iter(src_sql) {
+                                    for caps in sqlite_writefile_re()
+                                        .captures_iter(src_sql)
+                                        .chain(sqlite_vacuum_attach_re().captures_iter(src_sql))
+                                    {
                                         if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
                                             let target = m.as_str().trim();
                                             if !target.is_empty() && !is_ro_safe_sink(target) {
@@ -16672,6 +17406,136 @@ impl<'a> ParseCtx<'a> {
                                 }
                             }
                         }
+                    }
+                    // `compgen -W "$x"` performs full Bash word expansion (including `$(...)`) on
+                    // the expanded wordlist string even when stored in a variable.
+                    if phead == "compgen" {
+                        let mut wl_args: Vec<String> = Vec::new();
+                        let mut ci = 1usize;
+                        while ci < sh_ws.len() {
+                            let w = sh_ws[ci].as_str();
+                            if w == "--" {
+                                break;
+                            }
+                            if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
+                                let cl = &w[1..];
+                                let mut adv = 1usize;
+                                for (bi, ch) in cl.char_indices() {
+                                    if ch == 'W' {
+                                        let tail = &cl[bi + ch.len_utf8()..];
+                                        if !tail.is_empty() {
+                                            wl_args.push(tail.to_string());
+                                        } else if ci + 1 < sh_ws.len() {
+                                            wl_args.push(sh_ws[ci + 1].clone());
+                                            adv = 2;
+                                        }
+                                        break;
+                                    }
+                                    if matches!(ch, 'o' | 'A' | 'G' | 'F' | 'C' | 'X' | 'P' | 'S') {
+                                        if bi + ch.len_utf8() == cl.len() && ci + 1 < sh_ws.len() {
+                                            adv = 2;
+                                        }
+                                        break;
+                                    }
+                                }
+                                ci += adv;
+                                continue;
+                            }
+                            ci += 1;
+                        }
+                        for wl in wl_args {
+                            if wl.contains('$') || wl.contains('`') || wl.contains(SUB_MARK) {
+                                let saved_cg_a =
+                                    std::mem::replace(&mut self.assigned, flow_assigned.clone());
+                                let saved_cg_mu = std::mem::replace(
+                                    &mut self.maybe_unset,
+                                    flow_maybe_unset.clone(),
+                                );
+                                let saved_cg_arr = std::mem::replace(
+                                    &mut self.array_elems,
+                                    flow_array_elems.clone(),
+                                );
+                                let exps =
+                                    self.expand_body_vars(&wl, true, None, false, flow_posix_mode);
+                                self.array_elems = saved_cg_arr;
+                                self.maybe_unset = saved_cg_mu;
+                                self.assigned = saved_cg_a;
+                                for exp in exps {
+                                    if exp.contains(UNRESOLVED) {
+                                        return Err(
+                                            "compgen -W dynamic word expansion cannot be statically verified"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if exp.contains("$(")
+                                        || exp.contains('`')
+                                        || exp.contains("$[")
+                                        || exp.contains(SUB_MARK)
+                                    {
+                                        feeds.push(StageFeed::new(
+                                            FeedKind::shell(),
+                                            format!(": {exp}"),
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // `tclsh` / `wish` / `expect` stdin, `-c`, or tracked script execution (`exec`, `open ... w`).
+                    if matches!(canon_interp(phead), "tclsh" | "wish" | "expect") {
+                        let mut tcl_texts: Vec<(String, bool)> = stdin.clone();
+                        let mut ti = 1usize;
+                        while ti < sh_ws.len() {
+                            if sh_ws[ti] == "-c" && ti + 1 < sh_ws.len() {
+                                tcl_texts.push((sh_ws[ti + 1].clone(), false));
+                                ti += 2;
+                                continue;
+                            }
+                            if !sh_ws[ti].starts_with('-') && sh_ws[ti] != "-" {
+                                tcl_texts.extend(
+                                    self.file_texts_with_io(&sh_ws[ti], &local, &stdin, &fds),
+                                );
+                                break;
+                            }
+                            ti += 1;
+                        }
+                        if blind && tcl_texts.is_empty() {
+                            self.fed_blind.push(seg.clone());
+                        }
+                        for (ttxt, arm) in tcl_texts {
+                            let (tcmds, twrites) = extract_tcl_exec_and_writes(&ttxt);
+                            for tc in tcmds {
+                                feeds.push(StageFeed::new(FeedKind::posix_shell(), tc, arm));
+                            }
+                            for tw in twrites {
+                                if !tw.is_empty() && !is_ro_safe_sink(&tw) {
+                                    self.cwd_ro_writes = true;
+                                    let abs = if tw.starts_with('/') {
+                                        posix_normpath(&tw)
+                                    } else {
+                                        posix_normpath(&format!(
+                                            "{}/{tw}",
+                                            flow_cwd.to_string_lossy()
+                                        ))
+                                    };
+                                    if !self.cwd_writes.contains(&abs) {
+                                        self.cwd_writes.push(abs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Refuse `sort --compress-program=<prog>` arbitrary program execution.
+                    if phead == "sort"
+                        && sh_ws.iter().any(|w| {
+                            w == "--compress-program" || w.starts_with("--compress-program=")
+                        })
+                    {
+                        return Err(
+                            "sort --compress-program arbitrary command execution is refused"
+                                .to_string(),
+                        );
                     }
                     // Refuse arbitrary code-injection env overrides (`LD_PRELOAD`, `LD_AUDIT`,
                     // `PERL5OPT`, `PERL5DB`, `PERL5DB_CMD`, `RUBYOPT`, `PYTHONSTARTUP`,
@@ -17191,6 +18055,14 @@ impl<'a> ParseCtx<'a> {
                                 apply_shopt_nocasematch(&sv_ws, &mut flow_nocasematch, sv_cond);
                                 apply_shopt_xpg_echo(&sv_ws, &mut flow_xpg_echo, sv_cond);
                                 apply_shopt_extdebug(&sv_ws, &mut flow_extdebug, sv_cond);
+                                apply_shopt_bool(
+                                    &sv_ws,
+                                    "cdable_vars",
+                                    &mut flow_cdable_vars,
+                                    sv_cond,
+                                );
+                                apply_shopt_bool(&sv_ws, "autocd", &mut flow_autocd, sv_cond);
+                                check_keyword_mode(&sv_ws, &sv_assigns)?;
                                 apply_enable_printf(&sv_ws, &mut flow_disabled_printf, sv_cond);
                                 apply_enable_echo(&sv_ws, &mut flow_disabled_echo, sv_cond);
                                 apply_enable_builtins(
@@ -17720,6 +18592,14 @@ impl<'a> ParseCtx<'a> {
                                 apply_shopt_nocasematch(&s_ws, &mut flow_nocasematch, s_cond);
                                 apply_shopt_xpg_echo(&s_ws, &mut flow_xpg_echo, s_cond);
                                 apply_shopt_extdebug(&s_ws, &mut flow_extdebug, s_cond);
+                                apply_shopt_bool(
+                                    &s_ws,
+                                    "cdable_vars",
+                                    &mut flow_cdable_vars,
+                                    s_cond,
+                                );
+                                apply_shopt_bool(&s_ws, "autocd", &mut flow_autocd, s_cond);
+                                check_keyword_mode(&s_ws, &s_assigns)?;
                                 apply_enable_printf(&s_ws, &mut flow_disabled_printf, s_cond);
                                 apply_enable_echo(&s_ws, &mut flow_disabled_echo, s_cond);
                                 apply_enable_builtins(&s_ws, &mut flow_disabled_builtins, s_cond)?;
@@ -18599,6 +19479,23 @@ impl<'a> ParseCtx<'a> {
                             }
                         }
                     }
+                    if (head == "find" && ws.iter().any(|w| w == "-delete"))
+                        || (peeled_head == "find"
+                            && peeled_head_words.iter().any(|w| w == "-delete"))
+                    {
+                        self.cwd_ro_writes = true;
+                        if self.cfg.unit_worktree.is_some() {
+                            let wt_norm = posix_normpath(&wt_root.to_string_lossy());
+                            for ec in &eff_cwds {
+                                let eff_abs = posix_normpath(&ec.to_string_lossy());
+                                let outside_wt = eff_abs != wt_norm
+                                    && !eff_abs.starts_with(&format!("{wt_norm}/"));
+                                if outside_wt && !self.cwd_writes.contains(&eff_abs) {
+                                    self.cwd_writes.push(eff_abs);
+                                }
+                            }
+                        }
+                    }
                     if let Ok(seg_wtargets) = write_targets(seg) {
                         for (wu, wraw) in seg_wtargets {
                             if wu.is_empty()
@@ -18612,20 +19509,39 @@ impl<'a> ParseCtx<'a> {
                                 continue;
                             }
                             let has_dotdot = wu.split('/').any(|c| c == "..");
+                            if (wu == "~+" || wu.starts_with("~+/"))
+                                && !wraw.starts_with(['\'', '"', '\\'])
+                            {
+                                let rest = wu.strip_prefix("~+").unwrap_or("");
+                                for src_map in [&flow_assigned, &self.assigned] {
+                                    if let Some(pvals) = src_map.get("PWD") {
+                                        for pv in pvals {
+                                            if !pv.is_empty() && !pv.contains(UNRESOLVED) {
+                                                let abs_path =
+                                                    posix_normpath(&format!("{pv}{rest}"));
+                                                let deref = resolve_through_symlinks(
+                                                    &abs_path,
+                                                    &flow_symlinks,
+                                                )
+                                                .unwrap_or(abs_path);
+                                                if !self.cwd_writes.contains(&deref) {
+                                                    self.cwd_writes.push(deref);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             for ec in &eff_cwds {
-                                let resolved_opt: Option<String> = if (wu == "~+"
-                                    || wu.starts_with("~+/"))
+                                let resolved_opt: Option<String> = if wu.starts_with('~')
                                     && !wraw.starts_with(['\'', '"', '\\'])
                                 {
-                                    let rest = wu.strip_prefix("~+").unwrap_or("");
-                                    Some(posix_normpath(&format!("{}{rest}", ec.to_string_lossy())))
-                                } else if (wu == "~-" || wu.starts_with("~-/"))
-                                    && !wraw.starts_with(['\'', '"', '\\'])
-                                {
-                                    flow_oldpwd.as_ref().map(|op| {
-                                        let rest = wu.strip_prefix("~-").unwrap_or("");
-                                        posix_normpath(&format!("{}{rest}", op.to_string_lossy()))
-                                    })
+                                    resolve_dirstack_tilde(
+                                        &wu,
+                                        ec,
+                                        flow_oldpwd.as_deref(),
+                                        &flow_dir_stack,
+                                    )
                                 } else if !wu.starts_with('/')
                                     && !wu.starts_with('~')
                                     && (ec != wt_root || has_dotdot || !flow_symlinks.is_empty())
@@ -18651,14 +19567,23 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                     let prev_cwd_for_cd = flow_cwd.clone();
+                    let dir_env = DirChangeEnv {
+                        home: &self.cfg.home,
+                        cdpath: active_cdpath.as_deref(),
+                        symlinks: &flow_symlinks,
+                        cdable_vars: flow_cdable_vars,
+                        autocd: flow_autocd,
+                        oldpwd_readonly: flow_readonly_vars.contains("OLDPWD"),
+                        assigned: &flow_assigned,
+                        self_assigned: &self.assigned,
+                    };
+                    let stack_len_before = flow_dir_stack.len();
                     let mut dir_changed_here = apply_dir_change(
                         &ws,
                         &mut flow_cwd,
                         &mut flow_oldpwd,
                         &mut flow_dir_stack,
-                        &self.cfg.home,
-                        active_cdpath.as_deref(),
-                        &flow_symlinks,
+                        &dir_env,
                     );
                     if !dir_changed_here {
                         for sv in &pos_state_variants {
@@ -18669,9 +19594,7 @@ impl<'a> ParseCtx<'a> {
                                         &mut flow_cwd,
                                         &mut flow_oldpwd,
                                         &mut flow_dir_stack,
-                                        &self.cfg.home,
-                                        active_cdpath.as_deref(),
-                                        &flow_symlinks,
+                                        &dir_env,
                                     ) {
                                         dir_changed_here = true;
                                         break;
@@ -18679,6 +19602,15 @@ impl<'a> ParseCtx<'a> {
                                 }
                             }
                         }
+                    }
+                    if dir_changed_here || flow_dir_stack.len() != stack_len_before {
+                        sync_dirstack_array(
+                            &flow_cwd,
+                            &flow_dir_stack,
+                            &mut flow_array_elems,
+                            &mut self.array_elems,
+                            flow_subshells.is_empty(),
+                        );
                     }
                     if dir_changed_here {
                         if next_join == Some("&&") && !flow_extdebug && !flow_mutator_shadowed {
@@ -18699,20 +19631,24 @@ impl<'a> ParseCtx<'a> {
                         {
                             flow_cwd_fallbacks.push(prev_cwd_for_cd);
                         }
-                        let pwd_str = flow_cwd.to_string_lossy().into_owned();
-                        let mut pwd_set = BTreeSet::new();
-                        pwd_set.insert(pwd_str.clone());
-                        flow_assigned.insert("PWD".to_string(), pwd_set);
-                        if flow_subshells.is_empty() {
-                            self.assign("PWD", pwd_str);
-                        }
-                        if let Some(ref op) = flow_oldpwd {
-                            let op_str = op.to_string_lossy().into_owned();
-                            let mut op_set = BTreeSet::new();
-                            op_set.insert(op_str.clone());
-                            flow_assigned.insert("OLDPWD".to_string(), op_set);
+                        if !flow_readonly_vars.contains("PWD") {
+                            let pwd_str = flow_cwd.to_string_lossy().into_owned();
+                            let mut pwd_set = BTreeSet::new();
+                            pwd_set.insert(pwd_str.clone());
+                            flow_assigned.insert("PWD".to_string(), pwd_set);
                             if flow_subshells.is_empty() {
-                                self.assign("OLDPWD", op_str);
+                                self.assign("PWD", pwd_str);
+                            }
+                        }
+                        if !flow_readonly_vars.contains("OLDPWD") {
+                            if let Some(ref op) = flow_oldpwd {
+                                let op_str = op.to_string_lossy().into_owned();
+                                let mut op_set = BTreeSet::new();
+                                op_set.insert(op_str.clone());
+                                flow_assigned.insert("OLDPWD".to_string(), op_set);
+                                if flow_subshells.is_empty() {
+                                    self.assign("OLDPWD", op_str);
+                                }
                             }
                         }
                     }
@@ -18768,6 +19704,9 @@ impl<'a> ParseCtx<'a> {
                         flow_disabled_builtins = snap.disabled_builtins;
                         flow_defined_funcs = snap.defined_funcs;
                         flow_extdebug = snap.extdebug;
+                        flow_cdable_vars = snap.cdable_vars;
+                        flow_autocd = snap.autocd;
+                        flow_trap_mutated_vars = snap.trap_mutated_vars;
                         flow_coproc_fd_vars = snap.coproc_fd_vars;
                         flow_opaque_abort = snap.opaque_abort_state;
                         flow_cond_depth = snap.cond_depth;
@@ -19287,6 +20226,8 @@ impl<'a> ParseCtx<'a> {
             scope.func_outs.keys().cloned().collect(),
         );
         let prev_ed = std::mem::replace(&mut self.extdebug, scope.opts.extdebug);
+        let prev_cv = std::mem::replace(&mut self.cdable_vars, scope.opts.cdable_vars);
+        let prev_ac = std::mem::replace(&mut self.autocd, scope.opts.autocd);
         let prev_nc = std::mem::replace(
             &mut self.nocasematch,
             if scope.opts.nocasematch {
@@ -19336,6 +20277,8 @@ impl<'a> ParseCtx<'a> {
         self.disabled_builtins = prev_db;
         self.defined_funcs = prev_df;
         self.extdebug = prev_ed;
+        self.cdable_vars = prev_cv;
+        self.autocd = prev_ac;
         self.nocasematch = prev_nc;
         self.xpg_echo = prev_xpg;
         self.in_posix_sh = prev_posix;
@@ -20630,7 +21573,7 @@ impl<'a> ParseCtx<'a> {
             let pre_len = words.len().saturating_sub(ws.len());
             for pi in 0..pre_len {
                 let wh = basename(&words[pi]);
-                if matches!(wh, "strace" | "ltrace" | "time")
+                if matches!(wh, "strace" | "ltrace" | "time" | "flock")
                     && cli_extra_write_targets(wh, &words[pi + 1..])
                         .iter()
                         .any(|t| !t.is_empty() && !is_ro_safe_sink(t))
@@ -20665,6 +21608,9 @@ impl<'a> ParseCtx<'a> {
             {
                 return true;
             }
+            if head == "find" && rest.iter().any(|w| w == "-delete") {
+                return true;
+            }
             if cli_extra_write_targets(&head, &rest)
                 .iter()
                 .any(|t| !t.is_empty() && !is_ro_safe_sink(t))
@@ -20674,6 +21620,9 @@ impl<'a> ParseCtx<'a> {
             if let Ok(pws) = plain_words(&ws, true, PeelMode::Extended, None) {
                 if let Some(pf) = pws.first() {
                     let (ph, pr) = peel_busybox(basename(pf), &pws[1..]);
+                    if ph == "find" && pr.iter().any(|w| w == "-delete") {
+                        return true;
+                    }
                     if is_ed_or_vim(&ph)
                         && !pr
                             .iter()
@@ -21788,6 +22737,8 @@ fn child_shell_opts(
     let mut nocasematch = inv.nocasematch;
     let mut xpg_echo = inv.xpg_echo;
     let mut extdebug = inv.extdebug;
+    let mut cdable_vars = inv.cdable_vars;
+    let mut autocd = inv.autocd;
     let mut allexport = false;
     if let Some(vals) = child_env.get("SHELLOPTS") {
         for val in vals {
@@ -21812,6 +22763,10 @@ fn child_shell_opts(
                         xpg_echo = true;
                     } else if opt == "extdebug" {
                         extdebug = true;
+                    } else if opt == "cdable_vars" {
+                        cdable_vars = true;
+                    } else if opt == "autocd" {
+                        autocd = true;
                     }
                 }
             }
@@ -21823,6 +22778,8 @@ fn child_shell_opts(
         nocasematch,
         xpg_echo,
         extdebug,
+        cdable_vars,
+        autocd,
         errexit,
         nounset,
         allexport,
@@ -22487,9 +23444,30 @@ fn awk_code_write_targets_single(
             let is_ge = !is_append && bytes.get(scan + 1) == Some(&b'=');
             if !is_ge {
                 let mut k = scan + if is_append { 2 } else { 1 };
+                let mut open_parens = 0usize;
                 while k < n && (bytes[k].is_ascii_whitespace() || bytes[k] == b'(') {
+                    if bytes[k] == b'(' {
+                        open_parens += 1;
+                    }
                     k += 1;
                 }
+                let is_stmt_end = |pos: usize, parens_left: usize| -> bool {
+                    let mut p = pos;
+                    let mut rem = parens_left;
+                    while p < n {
+                        if bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                            continue;
+                        }
+                        if bytes[p] == b')' && rem > 0 {
+                            rem -= 1;
+                            p += 1;
+                            continue;
+                        }
+                        return matches!(bytes[p], b';' | b'}' | b'\n' | b'#');
+                    }
+                    true
+                };
                 if k < n && bytes[k] == b'"' {
                     let s_start = k + 1;
                     k += 1;
@@ -22500,10 +23478,14 @@ fn awk_code_write_targets_single(
                         }
                         if bytes[k] == b'"' {
                             let tgt = unescape_code_literal(&code[s_start..k]);
-                            if !tgt.is_empty() && !out.contains(&tgt) {
-                                out.push(tgt);
-                            }
                             k += 1;
+                            if is_stmt_end(k, open_parens) {
+                                if !tgt.is_empty() && !out.contains(&tgt) {
+                                    out.push(tgt);
+                                }
+                            } else if !out.iter().any(|x| x == UNRESOLVED) {
+                                out.push(UNRESOLVED.to_string());
+                            }
                             break;
                         }
                         k += 1;
@@ -22517,23 +23499,28 @@ fn awk_code_write_targets_single(
                         k += 1;
                     }
                     let vname = &code[id_start..k];
-                    if let Some(vals) = vars.get(vname) {
-                        for v in vals {
-                            if !v.is_empty() && !out.contains(v) {
-                                out.push(v.clone());
+                    if is_stmt_end(k, open_parens) {
+                        if let Some(vals) = vars.get(vname) {
+                            for v in vals {
+                                if !v.is_empty() && !out.contains(v) {
+                                    out.push(v.clone());
+                                }
                             }
+                        } else if !out.iter().any(|x| x == UNRESOLVED) {
+                            out.push(UNRESOLVED.to_string());
                         }
-                    } else if !out.contains(&vname.to_string()) {
-                        out.push(vname.to_string());
+                    } else if !out.iter().any(|x| x == UNRESOLVED) {
+                        // Dynamic expression: `ENVIRON["F"]`, `ARGV[1]`, `sprintf(...)`,
+                        // `substr(...)`, `tolower(...)`, `a[1]`, `(d "de/settings.json")`.
+                        out.push(UNRESOLVED.to_string());
                     }
                     scan = k;
                     prev_non_ws = Some(b'a');
                     continue;
                 } else if k < n {
-                    // Dynamic target like `print "x" > $0` / `print "x" > (a b)`: mark as write.
-                    let marker = "awk_dynamic_target".to_string();
-                    if !out.contains(&marker) {
-                        out.push(marker);
+                    // Dynamic target like `print "x" > $0`: fail closed.
+                    if !out.iter().any(|x| x == UNRESOLVED) {
+                        out.push(UNRESOLVED.to_string());
                     }
                 }
             }
@@ -22553,18 +23540,70 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
     let mut out = Vec::new();
     match head {
         "find" => {
+            let mut roots: Vec<String> = Vec::new();
+            let mut saw_expr = false;
+            let mut has_delete = false;
+            let mut has_narrowing_filter = false;
             let mut i = 0usize;
             while i < rest.len() {
-                if matches!(
-                    rest[i].as_str(),
-                    "-fprintf" | "-fls" | "-fprint" | "-fprint0"
-                ) && i + 1 < rest.len()
-                {
+                let w = rest[i].as_str();
+                if matches!(w, "-fprintf" | "-fls" | "-fprint" | "-fprint0") && i + 1 < rest.len() {
+                    saw_expr = true;
                     out.push(rest[i + 1].clone());
+                    i += if w == "-fprintf" { 3 } else { 2 };
+                    continue;
+                }
+                if w == "-delete" {
+                    saw_expr = true;
+                    has_delete = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    w,
+                    "-name"
+                        | "-iname"
+                        | "-path"
+                        | "-ipath"
+                        | "-wholename"
+                        | "-iwholename"
+                        | "-regex"
+                        | "-iregex"
+                ) {
+                    saw_expr = true;
+                    has_narrowing_filter = true;
                     i += 2;
                     continue;
                 }
+                if !saw_expr && !w.starts_with('-') && !matches!(w, "(" | ")" | "!" | ",") {
+                    roots.push(w.to_string());
+                } else if w.starts_with('-')
+                    && !matches!(w, "-H" | "-L" | "-P" | "-O1" | "-O2" | "-O3")
+                {
+                    saw_expr = true;
+                }
                 i += 1;
+            }
+            if has_delete {
+                if !has_narrowing_filter {
+                    if roots.is_empty() {
+                        out.push(".".to_string());
+                    } else {
+                        for r in roots {
+                            out.push(r);
+                        }
+                    }
+                } else {
+                    for r in roots {
+                        if r.starts_with('/')
+                            || r.starts_with("..")
+                            || r.starts_with('~')
+                            || r.contains("/..")
+                        {
+                            out.push(r);
+                        }
+                    }
+                }
             }
         }
         "sort" | "iconv" | "shuf" => {
@@ -23034,11 +24073,18 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                     | "archive"
                     | "format-patch"
             ) {
+                let before_len = out.len();
+                let mut has_stdout = false;
                 let mut i = 0usize;
                 while i < sub_rest.len() {
                     let w = sub_rest[i].as_str();
                     if w == "--" {
                         break;
+                    }
+                    if w == "--stdout" {
+                        has_stdout = true;
+                        i += 1;
+                        continue;
                     }
                     if let Some(v) = w
                         .strip_prefix("--output=")
@@ -23065,6 +24111,143 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                         }
                     }
                     i += 1;
+                }
+                if sub == "format-patch" && !has_stdout && out.len() == before_len {
+                    out.push(qualify_git("0001.patch".to_string()));
+                }
+            } else if sub == "fast-export" {
+                let mut i = 0usize;
+                while i < sub_rest.len() {
+                    let w = sub_rest[i].as_str();
+                    if w == "--" {
+                        break;
+                    }
+                    if let Some(v) = w.strip_prefix("--export-marks=") {
+                        if !v.is_empty() && v != "-" {
+                            out.push(qualify_git(v.to_string()));
+                        }
+                    } else if w == "--export-marks" && i + 1 < sub_rest.len() {
+                        let v = &sub_rest[i + 1];
+                        if !v.is_empty() && v != "-" {
+                            out.push(qualify_git(v.clone()));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+            } else if sub == "init" {
+                let mut dir_arg: Option<String> = None;
+                let mut i = 0usize;
+                while i < sub_rest.len() {
+                    let w = sub_rest[i].as_str();
+                    if w == "--" {
+                        if let Some(d) = sub_rest.get(i + 1) {
+                            dir_arg = Some(d.clone());
+                        }
+                        break;
+                    }
+                    if matches!(
+                        w,
+                        "-b" | "--initial-branch"
+                            | "--template"
+                            | "--separate-git-dir"
+                            | "--object-format"
+                            | "--shared"
+                    ) && i + 1 < sub_rest.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if w.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    dir_arg = Some(w.to_string());
+                    break;
+                }
+                let dst = dir_arg.unwrap_or_else(|| ".git".to_string());
+                if !dst.is_empty() && dst != "-" {
+                    out.push(qualify_git(dst));
+                }
+            } else if sub == "clone" {
+                let mut pos = Vec::new();
+                let mut i = 0usize;
+                while i < sub_rest.len() {
+                    let w = sub_rest[i].as_str();
+                    if w == "--" {
+                        pos.extend(sub_rest[i + 1..].iter().cloned());
+                        break;
+                    }
+                    if matches!(
+                        w,
+                        "-b" | "--branch"
+                            | "-o"
+                            | "--origin"
+                            | "--depth"
+                            | "-u"
+                            | "--upload-pack"
+                            | "--reference"
+                            | "--separate-git-dir"
+                            | "-c"
+                            | "--config"
+                            | "--filter"
+                            | "-j"
+                            | "--jobs"
+                            | "--template"
+                    ) && i + 1 < sub_rest.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if w.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    pos.push(w.to_string());
+                    i += 1;
+                }
+                if let Some(dst) = pos.get(1) {
+                    if !dst.is_empty() && dst != "-" {
+                        out.push(qualify_git(dst.clone()));
+                    }
+                } else if let Some(src) = pos.first() {
+                    let base = src
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("repo")
+                        .trim_end_matches(".git");
+                    if !base.is_empty() {
+                        out.push(qualify_git(base.to_string()));
+                    }
+                }
+            } else if sub == "worktree" {
+                let mut pos = Vec::new();
+                let mut i = 0usize;
+                while i < sub_rest.len() {
+                    let w = sub_rest[i].as_str();
+                    if w == "--" {
+                        pos.extend(sub_rest[i + 1..].iter().cloned());
+                        break;
+                    }
+                    if matches!(w, "-b" | "-B" | "--reason") && i + 1 < sub_rest.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if w.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    pos.push(w.to_string());
+                    i += 1;
+                }
+                if pos.first().map(String::as_str) == Some("add") {
+                    if let Some(dst) = pos.get(1) {
+                        if !dst.is_empty() && dst != "-" {
+                            out.push(qualify_git(dst.clone()));
+                        }
+                    }
                 }
             } else if sub == "bundle" {
                 let mut pos = Vec::new();
@@ -23130,6 +24313,48 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
             }
         }
         "sqlite3" => {
+            let mut sq_readonly = false;
+            let mut sq_pos: Vec<String> = Vec::new();
+            let mut si = 0usize;
+            while si < rest.len() {
+                let w = rest[si].as_str();
+                if w == "--" {
+                    sq_pos.extend(rest[si + 1..].iter().cloned());
+                    break;
+                }
+                if w == "-readonly" {
+                    sq_readonly = true;
+                    si += 1;
+                    continue;
+                }
+                if matches!(
+                    w,
+                    "-cmd"
+                        | "-init"
+                        | "-separator"
+                        | "-newline"
+                        | "-nullvalue"
+                        | "-mmap"
+                        | "-pagecache"
+                        | "-scratch"
+                        | "-vfs"
+                        | "-nonce"
+                ) && si + 1 < rest.len()
+                {
+                    si += 2;
+                    continue;
+                }
+                if w == "-lookaside" && si + 2 < rest.len() {
+                    si += 3;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    si += 1;
+                    continue;
+                }
+                sq_pos.push(w.to_string());
+                si += 1;
+            }
             for w in rest {
                 for raw_ln in w.replace(QNL, "\n").lines() {
                     let ln = raw_ln.trim();
@@ -23159,6 +24384,30 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                                     out.push(target.to_string());
                                 }
                             }
+                        }
+                        for caps in sqlite_vacuum_attach_re().captures_iter(src_sql) {
+                            if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                                let target = m.as_str().trim();
+                                if !target.is_empty() && !out.iter().any(|x| x == target) {
+                                    out.push(target.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !sq_readonly {
+                if let Some(db_arg) = sq_pos.first() {
+                    let is_mem = db_arg.is_empty()
+                        || db_arg == ":memory:"
+                        || db_arg.starts_with("file::memory:")
+                        || db_arg.contains("mode=ro");
+                    if !is_mem {
+                        let sql_args = sq_pos.get(1..).unwrap_or(&[]);
+                        let mutates = sql_args.is_empty()
+                            || sql_args.iter().any(|s| sqlite_sql_mutates_re().is_match(s));
+                        if mutates && !out.iter().any(|x| x == db_arg) {
+                            out.push(db_arg.clone());
                         }
                     }
                 }
@@ -23616,6 +24865,179 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                 if !w.starts_with('-') && !w.is_empty() {
                     out.push(w.clone());
                     break;
+                }
+            }
+        }
+        "sdiff" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if w == "--" {
+                    break;
+                }
+                if let Some(v) = w.strip_prefix("--output=") {
+                    if !v.is_empty() && v != "-" {
+                        out.push(v.to_string());
+                    }
+                } else if matches!(w, "-o" | "--output") && i + 1 < rest.len() {
+                    let v = &rest[i + 1];
+                    if !v.is_empty() && v != "-" {
+                        out.push(v.clone());
+                    }
+                    i += 2;
+                    continue;
+                } else if !w.starts_with("--") && w.starts_with("-o") && w.len() > 2 {
+                    let v = &w[2..];
+                    if v != "-" {
+                        out.push(v.to_string());
+                    }
+                }
+                i += 1;
+            }
+        }
+        "yq" => {
+            let mut inplace = false;
+            let mut pos: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if w == "--" {
+                    pos.extend(rest[i + 1..].iter().cloned());
+                    break;
+                }
+                if w == "--inplace"
+                    || (!w.starts_with("--") && w.starts_with('-') && w[1..].contains('i'))
+                {
+                    inplace = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    w,
+                    "-o" | "--output-format"
+                        | "-p"
+                        | "--input-format"
+                        | "-I"
+                        | "--indent"
+                        | "--from-file"
+                ) && i + 1 < rest.len()
+                {
+                    i += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                pos.push(w.to_string());
+                i += 1;
+            }
+            if inplace {
+                let start_idx = if pos
+                    .first()
+                    .is_some_and(|s| matches!(s.as_str(), "eval" | "e" | "eval-all" | "ea"))
+                {
+                    2
+                } else {
+                    1
+                };
+                for f in pos.get(start_idx..).unwrap_or(&[]) {
+                    if !f.is_empty() && f != "-" {
+                        out.push(f.clone());
+                    }
+                }
+            }
+        }
+        "cmake" => {
+            if let Some(e_idx) = rest.iter().position(|w| w == "-E") {
+                let sub_args = rest.get(e_idx + 1..).unwrap_or(&[]);
+                let sub = sub_args.first().map(String::as_str).unwrap_or("");
+                let srest: Vec<&String> = sub_args
+                    .get(1..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|w| !w.starts_with('-'))
+                    .collect();
+                match sub {
+                    "remove" | "remove_directory" | "rm" | "touch" | "touch_nocreate"
+                    | "make_directory" => {
+                        for f in srest {
+                            if !f.is_empty() {
+                                out.push(f.clone());
+                            }
+                        }
+                    }
+                    "copy" | "copy_if_different" | "copy_directory" | "rename"
+                    | "create_symlink" | "create_hardlink" => {
+                        if let Some(dst) = srest.last() {
+                            if !dst.is_empty() {
+                                out.push((*dst).clone());
+                            }
+                        }
+                    }
+                    "tar" => {
+                        let tar_args = sub_args.get(1..).unwrap_or(&[]);
+                        for t in cli_extra_write_targets("tar", tar_args) {
+                            out.push(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "ar" => {
+            let mut pos: Vec<String> = Vec::new();
+            for w in rest {
+                if w == "--" || w.starts_with("--") {
+                    continue;
+                }
+                pos.push(w.clone());
+            }
+            if let Some(op_raw) = pos.first() {
+                let op = op_raw.trim_start_matches('-');
+                let writes_ar = op
+                    .bytes()
+                    .any(|b| matches!(b, b'r' | b'q' | b'd' | b'm' | b'c'));
+                if writes_ar {
+                    let has_relpos = op.bytes().any(|b| matches!(b, b'a' | b'b' | b'i'));
+                    let ar_idx = if has_relpos { 2 } else { 1 };
+                    if let Some(ar_file) = pos.get(ar_idx) {
+                        if !ar_file.is_empty() && ar_file != "-" {
+                            out.push(ar_file.clone());
+                        }
+                    }
+                }
+            }
+        }
+        "flock" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let w = rest[i].as_str();
+                if w == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    w,
+                    "-w" | "-E" | "--wait" | "--timeout" | "--conflict-exit-code"
+                ) && i + 1 < rest.len()
+                {
+                    i += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(lock_tgt) = rest.get(i) {
+                if !lock_tgt.is_empty()
+                    && lock_tgt != "."
+                    && lock_tgt != ".."
+                    && !is_all_ascii_digits(lock_tgt)
+                {
+                    out.push(lock_tgt.clone());
                 }
             }
         }
@@ -26301,6 +27723,15 @@ fn stdin_kind(ws: &[String]) -> Option<&'static str> {
         return Some("interp");
     }
     let key = canon_interp(head);
+    if matches!(
+        key,
+        "tclsh" | "wish" | "expect" | "guile" | "racket" | "octave" | "gnuplot" | "dc"
+    ) {
+        let has_script = ws[1..].iter().any(|w| !w.starts_with('-') && w != "-");
+        if !has_script {
+            return Some("interp");
+        }
+    }
     if inline_flag_letters(key).is_some() && inline_code(head, &ws[1..]).is_empty() {
         let first_op = interp_first_operand(key, &ws[1..]);
         if first_op.is_none() || first_op == Some("-") {
@@ -27608,6 +29039,9 @@ struct SubshellSnapshot {
     disabled_builtins: BTreeSet<String>,
     defined_funcs: BTreeSet<String>,
     extdebug: bool,
+    cdable_vars: bool,
+    autocd: bool,
+    trap_mutated_vars: BTreeSet<String>,
     coproc_fd_vars: BTreeMap<String, FeedKind>,
     opaque_abort_state: bool,
     cond_depth: usize,
@@ -27650,6 +29084,8 @@ struct GroupOutFrame {
     base_brace_len: usize,
     body_segs: Vec<String>,
     has_dynamic_call: bool,
+    has_downloader: bool,
+    fed_by_downloader: bool,
     trap_actions: Vec<String>,
     prev_funcname: Option<SavedFuncname>,
 }
@@ -35985,6 +37421,12 @@ fn write_targets(seg: &str) -> Result<Vec<(String, String)>, String> {
         }
     } else if is_awk(&head) {
         for t in awk_write_targets(&rest) {
+            if t == UNRESOLVED {
+                return Err(
+                    "awk print redirection to dynamic expression cannot be statically verified"
+                        .to_string(),
+                );
+            }
             out.push((t.clone(), t));
         }
     } else {
@@ -35995,7 +37437,7 @@ fn write_targets(seg: &str) -> Result<Vec<(String, String)>, String> {
     let pre_len = tok_vals.len().saturating_sub(ws.len());
     for pi in 0..pre_len {
         let wh = basename(&tok_vals[pi]);
-        if matches!(wh, "strace" | "ltrace" | "time") {
+        if matches!(wh, "strace" | "ltrace" | "time" | "flock") {
             for t in cli_extra_write_targets(wh, &tok_vals[pi + 1..]) {
                 if !out.iter().any(|(u, _)| u == &t) {
                     out.push((t.clone(), t));
@@ -36096,6 +37538,8 @@ fn argv_line(arr: &[Value]) -> Result<(String, ShellFeedOpts), String> {
                     nocasematch: inv.nocasematch,
                     xpg_echo: inv.xpg_echo,
                     extdebug: inv.extdebug,
+                    cdable_vars: inv.cdable_vars,
+                    autocd: inv.autocd,
                     errexit: inv.errexit,
                     nounset: inv.nounset,
                     allexport: false,
