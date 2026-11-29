@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "of-catalog"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "regex",
  "serde",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "of-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "clap",
  "hex",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "of-common"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "of-floor"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "of-common",
  "regex",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "of-hook"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "of-install"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "hex",
  "of-common",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "of-ledgers"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "of-mcp"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "of-catalog",
  "of-common",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "of-verify"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "ed25519-dalek",

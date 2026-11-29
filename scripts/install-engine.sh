@@ -10,7 +10,7 @@
 #   OPEN_FLEET_REPO         GitHub owner/repo (default: ravidsrk/open-fleet)
 set -eu
 
-DEFAULT_VERSION="1.1.0"
+DEFAULT_VERSION="1.1.1"
 VERSION="${OPEN_FLEET_VERSION:-$DEFAULT_VERSION}"
 REPO="${OPEN_FLEET_REPO:-ravidsrk/open-fleet}"
 if [ -n "${OPEN_FLEET_INSTALL_DIR:-}" ]; then
