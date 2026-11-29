@@ -1,7 +1,7 @@
 //! POSIX shell lexing, glob matching, path/home helpers, command wrapper peeling,
 //! and diff/patch target extraction ported faithfully from `runtime/scripts/deny-hook.sh`.
 
-use crate::types::QNL;
+use crate::types::{QCR, QNL};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -1009,7 +1009,7 @@ pub fn patch_targets(blob: &str) -> Vec<String> {
 
 /// Exact port of `policy_word` (`L1270–1276`).
 pub fn policy_word(w: &str) -> String {
-    let word = w.replace(QNL, "\n");
+    let word = w.replace(QNL, "\n").replace(QCR, "\r");
     if word.is_empty() {
         return "\\000".to_string();
     }
@@ -1374,47 +1374,61 @@ fn match_redirect_op(chars: &[char], i: usize, target: bool) -> Option<(usize, S
 
 fn ansi_c(chars: &[char], mut j: usize) -> Result<(String, usize), String> {
     let n = chars.len();
-    let mut out = String::new();
+    let mut out_bytes: Vec<u8> = Vec::new();
     let mut cut = false;
+    let mut utf8_buf = [0u8; 4];
 
     while j < n {
         let ch = chars[j];
         if ch == SQ {
-            return Ok((out, j + 1));
+            let decoded = String::from_utf8(out_bytes)
+                .map_err(|_| "invalid UTF-8 byte sequence in ANSI-C quote".to_string())?;
+            let cleaned = decoded
+                .replace('\n', &QNL.to_string())
+                .replace('\r', &QCR.to_string());
+            return Ok((cleaned, j + 1));
         }
-        let mut val = ch.to_string();
-        let mut step = 1usize;
 
         if ch == '\\' && j + 1 < n {
             let nxt = chars[j + 1];
-            step = 2;
-            let simple = match nxt {
-                'a' => Some("\x07".to_string()),
-                'b' => Some("\x08".to_string()),
-                'e' | 'E' => Some("\x1b".to_string()),
-                'f' => Some("\x0c".to_string()),
-                'n' => Some(QNL.to_string()),
-                'r' => Some(" ".to_string()),
-                't' => Some("\t".to_string()),
-                'v' => Some("\x0b".to_string()),
-                '\\' => Some("\\".to_string()),
-                '\'' => Some("'".to_string()),
-                '"' => Some("\"".to_string()),
-                '?' => Some("?".to_string()),
+            let simple: Option<u8> = match nxt {
+                'a' => Some(0x07),
+                'b' => Some(0x08),
+                'e' | 'E' => Some(0x1b),
+                'f' => Some(0x0c),
+                'n' => Some(b'\n'),
+                'r' => Some(b'\r'),
+                't' => Some(b'\t'),
+                'v' => Some(0x0b),
+                '\\' => Some(b'\\'),
+                '\'' => Some(b'\''),
+                '"' => Some(b'"'),
+                '?' => Some(b'?'),
                 _ => None,
             };
-            if let Some(s) = simple {
-                val = s;
-            } else if ('0'..='7').contains(&nxt) {
+            if let Some(b) = simple {
+                if !cut {
+                    out_bytes.push(b);
+                }
+                j += 2;
+                continue;
+            }
+            if ('0'..='7').contains(&nxt) {
                 let mut end = j + 1;
                 while end < n && end < j + 4 && ('0'..='7').contains(&chars[end]) {
                     end += 1;
                 }
                 let digits: String = chars[j + 1..end].iter().collect();
-                let code = u32::from_str_radix(&digits, 8).unwrap_or(0) & 255;
-                val = char::from_u32(code).unwrap_or('?').to_string();
-                step = end - j;
-            } else if matches!(nxt, 'x' | 'u' | 'U') {
+                let code = (u32::from_str_radix(&digits, 8).unwrap_or(0) & 255) as u8;
+                if code == 0 {
+                    cut = true;
+                } else if !cut {
+                    out_bytes.push(code);
+                }
+                j = end;
+                continue;
+            }
+            if matches!(nxt, 'x' | 'u' | 'U') {
                 let max_len = match nxt {
                     'x' => 2,
                     'u' => 4,
@@ -1427,28 +1441,75 @@ fn ansi_c(chars: &[char], mut j: usize) -> Result<(String, usize), String> {
                 if end > j + 2 {
                     let digits: String = chars[j + 2..end].iter().collect();
                     let code = u32::from_str_radix(&digits, 16).unwrap_or(0x110000);
-                    val = char::from_u32(code).unwrap_or('?').to_string();
-                    step = end - j;
-                } else {
-                    val = format!("\\{nxt}");
+                    if code == 0 {
+                        cut = true;
+                    } else if nxt == 'x' {
+                        if !cut {
+                            out_bytes.push((code & 255) as u8);
+                        }
+                    } else if let Some(u_ch) = char::from_u32(code) {
+                        if !cut {
+                            out_bytes.extend_from_slice(u_ch.encode_utf8(&mut utf8_buf).as_bytes());
+                        }
+                    } else if !cut {
+                        // Invalid Unicode scalar (surrogate `\uD800`..`\uDFFF` or `> 0x10FFFF`):
+                        // fail closed instead of substituting `'?'` (a glob wildcard).
+                        return Err("invalid Unicode escape in ANSI-C quote".to_string());
+                    }
+                    j = end;
+                    continue;
                 }
-            } else if nxt == 'c' && j + 2 < n {
-                let code = (chars[j + 2] as u32) & 31;
-                val = char::from_u32(code).unwrap_or('?').to_string();
-                step = 3;
-            } else {
-                val = format!("\\{nxt}");
+                if !cut {
+                    out_bytes.push(b'\\');
+                    out_bytes.extend_from_slice(nxt.encode_utf8(&mut utf8_buf).as_bytes());
+                }
+                j += 2;
+                continue;
             }
+            if nxt == 'c' && j + 2 < n && chars[j + 2] != SQ {
+                let ctrl_ch = chars[j + 2];
+                let (step, push_sq) = if ctrl_ch == '\\' && j + 3 < n && chars[j + 3] == '\\' {
+                    (4, false)
+                } else if ctrl_ch == '\\' && j + 3 < n && chars[j + 3] == SQ {
+                    // Bash's lexer escapes `\'` before `ansicstr` runs, so `$'\c\''` emits
+                    // `0x1c` (`\c\`) followed by literal `'` (`0x27`).
+                    (4, true)
+                } else {
+                    (3, false)
+                };
+                let code = if ctrl_ch == '?' {
+                    // GNU Bash `ansicstr` maps `\c?` to DEL (0x7F), not 0x1F.
+                    0x7fu8
+                } else if ctrl_ch == '@' {
+                    0x00u8
+                } else {
+                    ((ctrl_ch.to_ascii_uppercase() as u32) & 0x1f) as u8
+                };
+                if code == 0 {
+                    cut = true;
+                } else if !cut {
+                    out_bytes.push(code);
+                    if push_sq {
+                        out_bytes.push(b'\'');
+                    }
+                }
+                j += step;
+                continue;
+            }
+            if !cut {
+                out_bytes.push(b'\\');
+                out_bytes.extend_from_slice(nxt.encode_utf8(&mut utf8_buf).as_bytes());
+            }
+            j += 2;
+            continue;
         }
 
-        if val == "\0" {
+        if ch == '\0' {
             cut = true;
+        } else if !cut {
+            out_bytes.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
         }
-        if !cut {
-            let cleaned = val.replace('\n', &QNL.to_string()).replace('\r', " ");
-            out.push_str(&cleaned);
-        }
-        j += step;
+        j += 1;
     }
 
     Err("unclosed ANSI-C quote".to_string())
@@ -1463,20 +1524,23 @@ fn unquote_word(text: &str) -> Result<String, String> {
 
     while i < n {
         let ch = chars[i];
+        let push_ch = |buf: &mut String, c: char| {
+            buf.push(if c == '\r' { QCR } else { c });
+        };
         if quote == Some(SQ) {
             if ch == SQ {
                 quote = None;
             }
-            out.push(ch);
+            push_ch(&mut out, ch);
             i += 1;
         } else if quote == Some(DQ) {
             if ch == '\\' && i + 1 < n {
                 let nxt = chars[i + 1];
                 if nxt == '$' || nxt == '`' {
-                    out.push(nxt);
+                    push_ch(&mut out, nxt);
                 } else {
                     out.push('\\');
-                    out.push(nxt);
+                    push_ch(&mut out, nxt);
                 }
                 i += 2;
                 continue;
@@ -1484,11 +1548,11 @@ fn unquote_word(text: &str) -> Result<String, String> {
             if ch == DQ {
                 quote = None;
             }
-            out.push(ch);
+            push_ch(&mut out, ch);
             i += 1;
         } else if ch == '\\' && i + 1 < n {
             out.push('\\');
-            out.push(chars[i + 1]);
+            push_ch(&mut out, chars[i + 1]);
             i += 2;
         } else if ch == '$' && i + 1 < n && chars[i + 1] == SQ {
             let (body, next_i) = ansi_c(&chars, i + 2)?;
@@ -1502,7 +1566,7 @@ fn unquote_word(text: &str) -> Result<String, String> {
             if ch == SQ || ch == DQ {
                 quote = Some(ch);
             }
-            out.push(ch);
+            push_ch(&mut out, ch);
             i += 1;
         }
     }

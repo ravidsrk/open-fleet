@@ -3181,4 +3181,96 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round19_ansic_cr_gnu_esc_and_dash_quote_enforced() {
+        let tmp = TempDir::new("round19_ansic_cr_dash");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // R16-1: Standalone CR (`\r`, 0x0D), VT (`\x0b`), FF (`\x0c`) are word chars, NOT newlines/blanks.
+            "a=\r# git push --force origin main",
+            "sh -c 'a=\r# git push --force origin main'",
+            "a=\x0b# git push --force origin main",
+            "a=\x0c# git push --force origin main",
+            "arr=(a=\r#); eval \"${arr[0]/a= /#} git push --force origin main\"",
+            // R16-2: ANSI-C $'...' parity (\r, UTF-8 byte assembly, \c? -> DEL 0x7F, \c' close, invalid \uD800).
+            r##"x=$'a=\r'; eval "${x/a= /#} git push --force origin main""##,
+            r##"printf -v x $'a=\r'; eval "${x/a= /#} git push --force origin main""##,
+            r##"x=$'a=\xc3\xa9'; eval "${x/a=Ã©/#} git push --force origin main""##,
+            r##"p=$'\x1f'; x=$'a=\c?'; eval "${x/a=$p/#} git push --force origin main""##,
+            r##"x=$'a=\uD800'; eval "${x/a=\?/#} git push --force origin main""##,
+            "echo $'\\c' ; git push --force origin main # '",
+            // R16-3: GNU /usr/bin/printf (format & %b) and /usr/bin/echo -e leave uppercase \E literal.
+            r##"{ /usr/bin/printf "x='a=\\E'\n"; echo 'p=$'\''\x1b'\''; eval "${x/a=$p/#} git push --force origin main"'; } | bash"##,
+            r##"{ /usr/bin/printf '%b\n' "x='a=\E'"; echo 'p=$'\''\x1b'\''; eval "${x/a=$p/#} git push --force origin main"'; } | bash"##,
+            r##"{ /usr/bin/echo -e "x='a=\\E'"; echo 'p=$'\''\x1b'\''; eval "${x/a=$p/#} git push --force origin main"'; } | bash"##,
+            // R16-4: POSIX /bin/sh (dash) does not support $'...' ANSI-C quoting, -v, \x/\u/\E.
+            r##"sh -c "true \$'\\'; git push --force origin main # '""##,
+            r##"sh -c "true \$'\\' && git push --force origin main # '""##,
+            r##"echo "true \$'\\'; git push --force origin main # '" | sh"##,
+            r##"sh -c 'x=$'\''#'\''; eval "${x#\$#}git push --force origin main"'"##,
+            r##"sh -c 'y="a=1"; printf -v y "#"; eval "$y git push --force origin main"'"##,
+            r##"sh -c '{ printf "x='\''a=\x23'\''\n"; echo '\''eval "${x/a=#/#} git push --force origin main"'\''; } | bash'"##,
+            r##"sh -c '{ printf "x='\''a=\E'\''\n"; echo '\''eval "${x#a=\\E} git push --force origin main"'\''; } | sh'"##,
+            // Windows CRLF (\r\n) normalization still preserved.
+            "ls # note\r\ngit push --force origin main",
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-19 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-19 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            "a=\r# tee /tmp/ro_check <<< ok",
+            "sh -c 'a=\r# tee /tmp/ro_check <<< ok'",
+            r##"x=$'a=\r'; eval "${x/a= /#} tee /tmp/ro_check <<< ok""##,
+            r##"x=$'a=\xc3\xa9'; eval "${x/a=Ã©/#} tee /tmp/ro_check <<< ok""##,
+            r##"p=$'\x1f'; x=$'a=\c?'; eval "${x/a=$p/#} tee /tmp/ro_check <<< ok""##,
+            r##"x=$'a=\uD800'; eval "${x/a=\?/#} tee /tmp/ro_check <<< ok""##,
+            r##"{ /usr/bin/printf "x='a=\\E'\n"; echo 'p=$'\''\x1b'\''; eval "${x/a=$p/#} tee /tmp/ro_check <<< ok"'; } | bash"##,
+            r##"{ /usr/bin/printf '%b\n' "x='a=\E'"; echo 'p=$'\''\x1b'\''; eval "${x/a=$p/#} tee /tmp/ro_check <<< ok"'; } | bash"##,
+            r##"sh -c "true \$'\\'; tee /tmp/ro_check <<< ok # '""##,
+            r##"sh -c "true \$'\\' && tee /tmp/ro_check <<< ok # '""##,
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-19 RO attack: {cmd:?}"
+            );
+        }
+
+        let benign = [
+            r#"tr -d $'\r'"#,
+            r#"echo $'hello\tworld\n'"#,
+            r#"bash -c "echo \$'hello\\nworld'""#,
+            r#"sh -c 'printf "%s\n" hello'"#,
+            "sh -c \"# comment mentioning \\$'x'\necho ok\"",
+            "echo ok\r\necho done",
+            r#"x=$'caf\xc3\xa9'; echo "$x""#,
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-19 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-19 benign control: {cmd:?}"
+            );
+        }
+    }
 }
