@@ -1265,6 +1265,7 @@ struct ParseCtx<'a> {
     exported_vars: BTreeSet<String>,
     allexport: bool,
     int_vars: BTreeSet<String>,
+    case_vars: BTreeMap<String, CaseAttr>,
     for_arith_clauses: Vec<String>,
     heredoc_arith_seeds: Vec<String>,
     heredoc_param_assigns: Vec<(String, String)>,
@@ -1297,6 +1298,7 @@ impl<'a> ParseCtx<'a> {
             exported_vars: BTreeSet::new(),
             allexport: false,
             int_vars: BTreeSet::new(),
+            case_vars: BTreeMap::new(),
             for_arith_clauses: Vec::new(),
             heredoc_arith_seeds: Vec::new(),
             heredoc_param_assigns: Vec::new(),
@@ -2994,7 +2996,12 @@ impl<'a> ParseCtx<'a> {
         })
     }
 
-    fn assign(&mut self, name: &str, value: String) {
+    fn assign(&mut self, name: &str, mut value: String) {
+        if let Some(&ca) = self.case_vars.get(name) {
+            if !value.contains(UNRESOLVED) {
+                value = apply_case_attr(&value, ca);
+            }
+        }
         let seen = self.assigned.entry(name.to_string()).or_default();
         if seen.contains(&value) {
             return;
@@ -3009,7 +3016,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn note_assigns(&mut self, assigns: &[String], ws: &[String]) {
+    fn note_assigns(&mut self, assigns: &[String], ws: &[String], is_cond: bool) {
         if stage_enables_xtrace(assigns, ws) {
             self.xtrace_active = true;
         }
@@ -3024,9 +3031,40 @@ impl<'a> ParseCtx<'a> {
                 }
             }
         }
+        if ws.first().is_some_and(|w| basename(w) == "unset") {
+            let mut unset_func = false;
+            let mut after_dd = false;
+            for w in &ws[1..] {
+                if !after_dd && w == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && w.starts_with('-') && w.len() > 1 {
+                    if w[1..].contains('f') {
+                        unset_func = true;
+                    }
+                    continue;
+                }
+                if !unset_func && is_ident(w) {
+                    if !is_cond {
+                        self.assigned.remove(w);
+                        self.array_elems.remove(w);
+                        self.case_vars.remove(w);
+                        self.int_vars.remove(w);
+                    } else if self.assigned.contains_key(w) {
+                        self.assigned
+                            .entry(w.clone())
+                            .or_default()
+                            .insert(String::new());
+                    }
+                }
+            }
+        }
         if ws.first().is_some_and(|w| DECLARERS.contains(&w.as_str())) {
             let is_export = ws.first().is_some_and(|w| basename(w) == "export");
             let mut is_arith_decl = false;
+            let mut case_attr: Option<CaseAttr> = None;
+            let mut rem_case = false;
             let mut past_opts = false;
             for w in &ws[1..] {
                 if !past_opts && w == "--" {
@@ -3034,20 +3072,34 @@ impl<'a> ParseCtx<'a> {
                     continue;
                 }
                 if !past_opts && (w.starts_with('-') || w.starts_with('+')) {
-                    // Track both integer (`-i`) and nameref (`-n`, except `export -n` which is
-                    // unexport) variables whose values are re-evaluated as arithmetic/subscript
-                    // expressions by Bash.
-                    if w.starts_with('-')
-                        && (w[1..].contains('i') || (!is_export && w[1..].contains('n')))
-                    {
-                        is_arith_decl = true;
+                    // Track integer (`-i`), nameref (`-n`), and case (`-l`/`-u`) attributes.
+                    if let Some(flags) = w.strip_prefix('-') {
+                        if flags.contains('i') || (!is_export && flags.contains('n')) {
+                            is_arith_decl = true;
+                        }
+                        if !is_export {
+                            for ch in flags.chars() {
+                                if ch == 'l' {
+                                    case_attr = Some(CaseAttr::Lower);
+                                } else if ch == 'u' {
+                                    case_attr = Some(CaseAttr::Upper);
+                                }
+                            }
+                        }
+                    } else if !is_export && (w[1..].contains('l') || w[1..].contains('u')) {
+                        rem_case = true;
                     }
                     continue;
                 }
-                if is_arith_decl {
-                    let base = w.split(['=', '[', '+']).next().unwrap_or("");
-                    if is_ident(base) {
+                let base = w.split(['=', '[', '+']).next().unwrap_or("");
+                if is_ident(base) {
+                    if is_arith_decl {
                         self.int_vars.insert(base.to_string());
+                    }
+                    if let Some(ca) = case_attr {
+                        self.case_vars.insert(base.to_string(), ca);
+                    } else if rem_case && !is_cond {
+                        self.case_vars.remove(base);
                     }
                 }
                 words.push(w.clone());
@@ -3260,6 +3312,9 @@ impl<'a> ParseCtx<'a> {
                 let lhs = w[..eq_idx].strip_suffix('+').unwrap_or(&w[..eq_idx]);
                 let base = lhs.split('[').next().unwrap_or(lhs);
                 if is_ident(base) {
+                    if is_cond && !self.assigned.contains_key(base) {
+                        self.assign(base, String::new());
+                    }
                     let val = w[eq_idx + 1..].replace(QNL, " ");
                     self.assign(base, val);
                 }
@@ -4305,6 +4360,7 @@ impl<'a> ParseCtx<'a> {
         let sh_head = sh_ws.first().map(|w| basename(w)).unwrap_or("");
         let mut saved_assigned: Option<BTreeMap<String, BTreeSet<String>>> = None;
         let mut saved_arrays: Option<ArrayElemMap> = None;
+        let mut saved_case_vars: Option<BTreeMap<String, CaseAttr>> = None;
         let mut saved_pos_states: Option<Vec<(Vec<String>, bool)>> = None;
         let mut saved_exported: Option<(BTreeSet<String>, bool)> = None;
         let mut saved_eu: Option<(bool, bool)> = None;
@@ -4323,6 +4379,7 @@ impl<'a> ParseCtx<'a> {
                 ));
                 saved_assigned = Some(std::mem::replace(&mut self.assigned, child_env));
                 saved_arrays = Some(std::mem::take(&mut self.array_elems));
+                saved_case_vars = Some(std::mem::take(&mut self.case_vars));
                 let inner_pos_nl: Vec<String> = if inv.operand_idx + 1 < sh_ws.len() {
                     sh_ws[inv.operand_idx + 1..]
                         .iter()
@@ -4358,6 +4415,9 @@ impl<'a> ParseCtx<'a> {
         }
         if let Some(prev_arrays) = saved_arrays {
             self.array_elems = prev_arrays;
+        }
+        if let Some(prev_case_vars) = saved_case_vars {
+            self.case_vars = prev_case_vars;
         }
         if let Some((prev_e, prev_u)) = saved_eu {
             self.shell_errexit = prev_e;
@@ -4413,9 +4473,11 @@ impl<'a> ParseCtx<'a> {
         let mut pending_func = false;
         let mut int_vars: BTreeSet<String> = BTreeSet::new();
         let mut assoc_vars: BTreeSet<String> = BTreeSet::new();
+        let mut case_vars: BTreeMap<String, CaseAttr> = BTreeMap::new();
         let mut nameref_targets: BTreeMap<String, String> = BTreeMap::new();
         let mut cond_brace_stack: Vec<bool> = Vec::new();
         let mut subshell_stack: Vec<SubshellSnapshot> = Vec::new();
+        let (brace_sub_opens, brace_sub_closes) = compute_brace_subshell_flags(&segs);
 
         let apply_assigns_to =
             |assigned: &mut BTreeMap<String, BTreeSet<String>>,
@@ -4423,7 +4485,8 @@ impl<'a> ParseCtx<'a> {
              unsets: &[String],
              overwrite: bool,
              tracked_ints: &BTreeSet<String>,
-             tracked_refs: &BTreeMap<String, String>| {
+             tracked_refs: &BTreeMap<String, String>,
+             tracked_case: &BTreeMap<String, CaseAttr>| {
                 // Group by variable name so multiple values from one segment (e.g. printf alt)
                 // union together even when `overwrite` replaces the previous value.
                 let mut cleared: BTreeSet<String> = BTreeSet::new();
@@ -4473,6 +4536,13 @@ impl<'a> ParseCtx<'a> {
                             UNRESOLVED.to_string()
                         };
                         &val_buf
+                    } else if let Some(&ca) = tracked_case.get(k) {
+                        if !raw_val.contains(UNRESOLVED) {
+                            val_buf = apply_case_attr(raw_val, ca);
+                            &val_buf
+                        } else {
+                            raw_val
+                        }
                     } else {
                         raw_val
                     };
@@ -4545,7 +4615,7 @@ impl<'a> ParseCtx<'a> {
             loop_depth += shape.loop_opens_before_sub;
             case_depth += shape.case_opens_before_sub;
             c_for_depth += shape.c_for_opens;
-            for _ in 0..shape.open_subshells {
+            for _ in 0..(shape.open_subshells + brace_sub_opens[seg_idx]) {
                 subshell_stack.push(SubshellSnapshot {
                     pos_states: pos_states.clone(),
                     assigned: self.assigned.clone(),
@@ -4555,6 +4625,7 @@ impl<'a> ParseCtx<'a> {
                     exec_fd_map: BTreeMap::new(),
                     int_vars: int_vars.clone(),
                     assoc_vars: assoc_vars.clone(),
+                    case_vars: case_vars.clone(),
                     shell_errexit: false,
                     shell_nounset: false,
                     cond_depth,
@@ -4615,6 +4686,9 @@ impl<'a> ParseCtx<'a> {
                 assoc_vars.insert(av.clone());
                 self.array_elems.insert(av.clone(), None);
             }
+            for &(ref cv, ca) in &pre.case_decls {
+                case_vars.insert(cv.clone(), ca);
+            }
             for (nr, tgt) in &pre.nameref_binds {
                 nameref_targets.insert(nr.clone(), tgt.clone());
             }
@@ -4622,9 +4696,13 @@ impl<'a> ParseCtx<'a> {
                 for iv in &pre.int_undecls {
                     int_vars.remove(iv);
                 }
+                for cv in &pre.case_undecls {
+                    case_vars.remove(cv);
+                }
                 for u in &pre.unsets {
                     int_vars.remove(u);
                     assoc_vars.remove(u);
+                    case_vars.remove(u);
                 }
             }
             let is_lit = |v: &str| {
@@ -4651,6 +4729,7 @@ impl<'a> ParseCtx<'a> {
                     pre.is_bare && !is_conditional,
                     &int_vars,
                     &nameref_targets,
+                    &case_vars,
                 );
                 let pre_lit_ops: Vec<(String, ArrayOp)> = pre
                     .array_ops
@@ -4689,6 +4768,7 @@ impl<'a> ParseCtx<'a> {
                     pre.is_bare && !is_conditional,
                     &int_vars,
                     &nameref_targets,
+                    &case_vars,
                 );
                 apply_array_ops(
                     &mut self.array_elems,
@@ -4766,6 +4846,9 @@ impl<'a> ParseCtx<'a> {
                     assoc_vars.insert(av.clone());
                     self.array_elems.insert(av.clone(), None);
                 }
+                for &(ref cv, ca) in &pa.case_decls {
+                    case_vars.insert(cv.clone(), ca);
+                }
                 if !pa.is_bare {
                     all_post_bare = false;
                 }
@@ -4808,6 +4891,7 @@ impl<'a> ParseCtx<'a> {
                     all_post_bare && post_overwrite,
                     &int_vars,
                     &nameref_targets,
+                    &case_vars,
                 );
                 apply_array_ops(
                     &mut self.array_elems,
@@ -4825,6 +4909,7 @@ impl<'a> ParseCtx<'a> {
                     all_post_bare && post_overwrite,
                     &int_vars,
                     &nameref_targets,
+                    &case_vars,
                 );
                 apply_array_ops(
                     &mut self.array_elems,
@@ -4899,6 +4984,13 @@ impl<'a> ParseCtx<'a> {
                                 for iv in &sa.int_decls {
                                     int_vars.insert(iv.clone());
                                 }
+                                for av in &sa.assoc_decls {
+                                    assoc_vars.insert(av.clone());
+                                    self.array_elems.insert(av.clone(), None);
+                                }
+                                for &(ref cv, ca) in &sa.case_decls {
+                                    case_vars.insert(cv.clone(), ca);
+                                }
                                 for (nr, tgt) in &sa.nameref_binds {
                                     nameref_targets.insert(nr.clone(), tgt.clone());
                                 }
@@ -4917,6 +5009,7 @@ impl<'a> ParseCtx<'a> {
                                         false,
                                         &int_vars,
                                         &nameref_targets,
+                                        &case_vars,
                                     );
                                     apply_array_ops(
                                         &mut self.array_elems,
@@ -4962,13 +5055,14 @@ impl<'a> ParseCtx<'a> {
             for _ in 0..shape.close_braces {
                 cond_brace_stack.pop();
             }
-            for _ in 0..shape.close_subshells {
+            for _ in 0..(shape.close_subshells + brace_sub_closes[seg_idx]) {
                 if let Some(snap) = subshell_stack.pop() {
                     pos_states = snap.pos_states;
                     self.assigned = snap.assigned;
                     self.array_elems = snap.array_elems;
                     int_vars = snap.int_vars;
                     assoc_vars = snap.assoc_vars;
+                    case_vars = snap.case_vars;
                     cond_depth = snap.cond_depth;
                     loop_depth = snap.loop_depth;
                     case_depth = snap.case_depth;
@@ -5977,6 +6071,7 @@ impl<'a> ParseCtx<'a> {
                     };
                     let mut array_ordered_lists: Option<Vec<Vec<String>>> = None;
                     let mut cands: Vec<String> = Vec::new();
+                    let mut is_exact_unset = false;
                     if pos_shifted_dyn && is_all_ascii_digits(lookup) && lookup != "0" {
                         if let Some(all_args) = pos_all {
                             if all_args.len() <= 17 {
@@ -6067,7 +6162,11 @@ impl<'a> ParseCtx<'a> {
                                                     }
                                                     cands.push(v.clone());
                                                 }
+                                            } else {
+                                                is_exact_unset = true;
                                             }
+                                        } else {
+                                            is_exact_unset = true;
                                         }
                                     } else {
                                         // Dynamic index into finite tracked array: union all values
@@ -6104,11 +6203,73 @@ impl<'a> ParseCtx<'a> {
                                 }
                             }
                         } else if let Some(vals) = self.assigned.get(lookup) {
-                            for v in vals {
-                                if step > 0 && self_ref(v) {
+                            // Bash treats a scalar variable `a="val"` as a 1-element array at
+                            // index 0 (`${a[0]}`, `${a[-1]}`, `${a[@]}`, `${a[*]}` == `"val"`,
+                            // while `${a[1]}` / `${a[-2]}` is UNSET!).
+                            if matches!(sub, "@" | "*") {
+                                for v in vals {
+                                    if step > 0 && self_ref(v) {
+                                        continue;
+                                    }
+                                    cands.push(v.clone());
+                                }
+                            } else if let Some(k) = eval_simple_int_arith(sub, &self.assigned, 0) {
+                                if k == 0 || k == -1 {
+                                    for v in vals {
+                                        if step > 0 && self_ref(v) {
+                                            continue;
+                                        }
+                                        cands.push(v.clone());
+                                    }
+                                } else {
+                                    is_exact_unset = true;
+                                }
+                            } else {
+                                for v in vals {
+                                    if step > 0 && self_ref(v) {
+                                        continue;
+                                    }
+                                    cands.push(v.clone());
+                                }
+                                if !cands.iter().any(|s| s.is_empty()) {
+                                    cands.push(String::new());
+                                }
+                            }
+                        }
+                    } else if let Some(arr_entry) = self.array_elems.get(lookup) {
+                        // In Bash, bare `$a` / `${a}` on an indexed array expands ONLY index 0
+                        // (`a=([1]="echo")` leaves `${a}` UNSET!).
+                        match arr_entry {
+                            None => {
+                                if mod_str.is_some() {
+                                    hit_cap = true;
+                                    any_expanded = true;
+                                    search_from = abs_end;
                                     continue;
                                 }
-                                cands.push(v.clone());
+                                if let Some(vals) = self.assigned.get(lookup) {
+                                    for v in vals {
+                                        if step > 0 && self_ref(v) {
+                                            continue;
+                                        }
+                                        cands.push(v.clone());
+                                    }
+                                }
+                                if !cands.iter().any(|s| s.is_empty()) {
+                                    cands.push(String::new());
+                                }
+                            }
+                            Some(idx_map) => {
+                                if let Some(vals) = idx_map.get(&0) {
+                                    for v in vals {
+                                        if step > 0 && self_ref(v) {
+                                            continue;
+                                        }
+                                        cands.push(v.clone());
+                                    }
+                                } else {
+                                    is_exact_unset = true;
+                                }
                             }
                         }
                     } else if let Some(vals) = self.assigned.get(lookup) {
@@ -6119,10 +6280,11 @@ impl<'a> ParseCtx<'a> {
                             cands.push(v.clone());
                         }
                     }
-                    let is_exact_pos = pos_all.is_some()
+                    let is_exact_pos = (pos_all.is_some()
                         && is_all_ascii_digits(lookup)
                         && lookup != "0"
-                        && !pos_shifted_dyn;
+                        && !pos_shifted_dyn)
+                        || is_exact_unset;
                     let mut raw_alt_words: Vec<String> = Vec::new();
                     let mut keep_cands = true;
                     if let Some(ms) = mod_str.as_deref() {
@@ -6764,21 +6926,30 @@ impl<'a> ParseCtx<'a> {
                     base_values.insert(tok.to_string());
                 }
             }
-            let split_fields: Vec<String> = if names.len() > 1 {
-                let mut fields = Vec::with_capacity(names.len());
-                let mut rem = first_line.trim_start();
-                for ti in 0..names.len() {
-                    if ti + 1 == names.len() {
-                        fields.push(rem.trim_end().to_string());
-                    } else if let Some(sp) = rem.find(|c: char| c.is_ascii_whitespace()) {
-                        fields.push(rem[..sp].to_string());
-                        rem = rem[sp..].trim_start();
-                    } else {
-                        fields.push(rem.to_string());
-                        rem = "";
+            let split_fields: Vec<BTreeSet<String>> = if names.len() > 1 {
+                let mut field_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); names.len()];
+                let effective_ifs: Vec<&str> = if ifs_vals.is_empty() {
+                    vec![" \t\n"]
+                } else {
+                    ifs_vals.iter().map(String::as_str).collect()
+                };
+                for ifs in effective_ifs {
+                    if ifs.contains(UNRESOLVED) {
+                        for fs in &mut field_sets {
+                            fs.insert(UNRESOLVED.to_string());
+                        }
+                        continue;
+                    }
+                    for (ti, fval) in split_read_fields(&first_line, ifs, names.len())
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if let Some(fs) = field_sets.get_mut(ti) {
+                            fs.insert(fval);
+                        }
                     }
                 }
-                fields
+                field_sets
             } else {
                 Vec::new()
             };
@@ -6786,9 +6957,11 @@ impl<'a> ParseCtx<'a> {
                 let base = name.split('[').next().unwrap_or(name);
                 if is_ident(base) {
                     let entry = recorded.entry(base.to_string()).or_default();
-                    if let Some(field) = split_fields.get(ti) {
-                        self.assign(base, field.clone());
-                        entry.insert(field.clone());
+                    if let Some(fields) = split_fields.get(ti) {
+                        for field in fields {
+                            self.assign(base, field.clone());
+                            entry.insert(field.clone());
+                        }
                     } else {
                         for val in &base_values {
                             self.assign(base, val.clone());
@@ -6869,6 +7042,12 @@ impl<'a> ParseCtx<'a> {
         let mut pipes: Vec<(String, Vec<Stage>)> = Vec::new();
         let mut local: BTreeMap<String, Vec<String>> = written.clone();
         let pipe_amp_flags = pipe_amp_after_segments(surface);
+        let parsed_seg_pairs: Vec<(String, String)> = parsed
+            .iter()
+            .map(|(j, s, _, _)| (j.clone(), s.clone()))
+            .collect();
+        let (flow_brace_sub_opens, flow_brace_sub_closes) =
+            compute_brace_subshell_flags(&parsed_seg_pairs);
         let init_pos_states = self.pos_states.clone();
         let init_flow_assigned = self.assigned.clone();
         let init_flow_arrays = self.array_elems.clone();
@@ -6900,6 +7079,7 @@ impl<'a> ParseCtx<'a> {
             let mut flow_pending_func = false;
             let mut flow_int_vars: BTreeSet<String> = BTreeSet::new();
             let mut flow_assoc_vars: BTreeSet<String> = BTreeSet::new();
+            let mut flow_case_vars: BTreeMap<String, CaseAttr> = BTreeMap::new();
             let mut flow_nameref_targets: BTreeMap<String, String> = BTreeMap::new();
             let mut pipe_started_cond = false;
             let mut flow_cond_braces: Vec<bool> = Vec::new();
@@ -7076,7 +7256,7 @@ impl<'a> ParseCtx<'a> {
                 flow_loop_depth += flow_shape.loop_opens_before_sub;
                 flow_case_depth += flow_shape.case_opens_before_sub;
                 flow_c_for_depth += flow_shape.c_for_opens;
-                for _ in 0..flow_shape.open_subshells {
+                for _ in 0..(flow_shape.open_subshells + flow_brace_sub_opens[idx]) {
                     flow_subshells.push(SubshellSnapshot {
                         pos_states: self.pos_states.clone(),
                         assigned: flow_assigned.clone(),
@@ -7086,6 +7266,7 @@ impl<'a> ParseCtx<'a> {
                         exec_fd_map: exec_fd_map.clone(),
                         int_vars: flow_int_vars.clone(),
                         assoc_vars: flow_assoc_vars.clone(),
+                        case_vars: flow_case_vars.clone(),
                         shell_errexit: flow_errexit,
                         shell_nounset: flow_nounset,
                         cond_depth: flow_cond_depth,
@@ -7147,6 +7328,9 @@ impl<'a> ParseCtx<'a> {
                         base_cond_depth: flow_cond_before + cond_delta,
                         base_brace_len: flow_cond_braces.len(),
                     });
+                    // Inside a group, commands write to group-local FDs (identity table); the
+                    // enclosing `base_exec_fd_map`, pipe, and closer redirections compose at close.
+                    exec_fd_map.clear();
                 }
 
                 let mut feeds: Vec<(&'static str, String, bool)> = Vec::new();
@@ -7156,7 +7340,8 @@ impl<'a> ParseCtx<'a> {
                      unsets: &[String],
                      overwrite: bool,
                      tracked_ints: &BTreeSet<String>,
-                     tracked_refs: &BTreeMap<String, String>| {
+                     tracked_refs: &BTreeMap<String, String>,
+                     tracked_case: &BTreeMap<String, CaseAttr>| {
                         let mut cleared: BTreeSet<String> = BTreeSet::new();
                         for (k, append, raw_val) in items {
                             let is_int = tracked_ints.contains(k);
@@ -7208,6 +7393,13 @@ impl<'a> ParseCtx<'a> {
                                     UNRESOLVED.to_string()
                                 };
                                 &val_buf
+                            } else if let Some(&ca) = tracked_case.get(k) {
+                                if !raw_val.contains(UNRESOLVED) {
+                                    val_buf = apply_case_attr(raw_val, ca);
+                                    &val_buf
+                                } else {
+                                    raw_val
+                                }
                             } else {
                                 raw_val
                             };
@@ -7288,6 +7480,12 @@ impl<'a> ParseCtx<'a> {
                     flow_array_elems.insert(av.clone(), None);
                     self.array_elems.insert(av.clone(), None);
                 }
+                for &(ref cv, ca) in &pre.case_decls {
+                    flow_case_vars.insert(cv.clone(), ca);
+                    if flow_subshells.is_empty() {
+                        self.case_vars.insert(cv.clone(), ca);
+                    }
+                }
                 for (nr, tgt) in &pre.nameref_binds {
                     flow_nameref_targets.insert(nr.clone(), tgt.clone());
                 }
@@ -7295,9 +7493,30 @@ impl<'a> ParseCtx<'a> {
                     for iv in &pre.int_undecls {
                         flow_int_vars.remove(iv);
                     }
+                    for cv in &pre.case_undecls {
+                        flow_case_vars.remove(cv);
+                        if flow_subshells.is_empty() {
+                            self.case_vars.remove(cv);
+                        }
+                    }
                     for u in &pre.unsets {
                         flow_int_vars.remove(u);
                         flow_assoc_vars.remove(u);
+                        flow_case_vars.remove(u);
+                        if flow_subshells.is_empty() {
+                            self.assigned.remove(u);
+                            self.array_elems.remove(u);
+                            self.case_vars.remove(u);
+                        }
+                    }
+                } else if flow_subshells.is_empty() {
+                    for u in &pre.unsets {
+                        if self.assigned.contains_key(u) {
+                            self.assigned
+                                .entry(u.clone())
+                                .or_default()
+                                .insert(String::new());
+                        }
                     }
                 }
                 let is_lit = |v: &str| {
@@ -7316,12 +7535,20 @@ impl<'a> ParseCtx<'a> {
                     .filter(|(_, _, v)| is_lit(v))
                     .cloned()
                     .collect();
-                for (k, _, val) in &lit_persistent {
-                    self.assign(k, val.clone());
-                }
-                if pre.persist_prefix {
-                    for (k, _, val) in &lit_prefix {
+                if flow_subshells.is_empty() {
+                    for (k, _, val) in &lit_persistent {
+                        if flow_is_cond && !flow_assigned.contains_key(k) {
+                            self.assign(k, String::new());
+                        }
                         self.assign(k, val.clone());
+                    }
+                    if pre.persist_prefix {
+                        for (k, _, val) in &lit_prefix {
+                            if flow_is_cond && !flow_assigned.contains_key(k) {
+                                self.assign(k, String::new());
+                            }
+                            self.assign(k, val.clone());
+                        }
                     }
                 }
                 if !lit_persistent.is_empty() || !pre.unsets.is_empty() || !pre.array_ops.is_empty()
@@ -7333,6 +7560,7 @@ impl<'a> ParseCtx<'a> {
                         pre.is_bare && !flow_is_cond,
                         &flow_int_vars,
                         &flow_nameref_targets,
+                        &flow_case_vars,
                     );
                     let pre_lit_ops: Vec<(String, ArrayOp)> = pre
                         .array_ops
@@ -7357,13 +7585,15 @@ impl<'a> ParseCtx<'a> {
                         &pre.unsets,
                         pre.is_bare && !flow_is_cond,
                     );
-                    apply_array_ops(
-                        &mut self.array_elems,
-                        &pre_lit_ops,
-                        &lit_persistent,
-                        &pre.unsets,
-                        false,
-                    );
+                    if flow_subshells.is_empty() {
+                        apply_array_ops(
+                            &mut self.array_elems,
+                            &pre_lit_ops,
+                            &lit_persistent,
+                            &pre.unsets,
+                            false,
+                        );
+                    }
                 }
                 let saved_prefix_flow_assigned = if !pre.persist_prefix && !lit_prefix.is_empty() {
                     Some((flow_assigned.clone(), flow_array_elems.clone()))
@@ -7378,6 +7608,7 @@ impl<'a> ParseCtx<'a> {
                         pre.is_bare && !flow_is_cond,
                         &flow_int_vars,
                         &flow_nameref_targets,
+                        &flow_case_vars,
                     );
                     apply_array_ops(
                         &mut flow_array_elems,
@@ -7407,9 +7638,9 @@ impl<'a> ParseCtx<'a> {
                 let seg_has_dyn_arith =
                     (seg.contains("((") || seg.contains("$[") || head == "let" || head == "[[")
                         && seg.contains('$');
-                let seg_has_scalar_mod = (!flow_assigned.is_empty()
-                    || !flow_array_elems.is_empty())
-                    && (seg_has_braced || seg_has_dyn_assign || seg_has_dyn_arith);
+                let seg_has_scalar_mod = seg_has_braced
+                    || ((!flow_assigned.is_empty() || !flow_array_elems.is_empty())
+                        && (seg_has_dyn_assign || seg_has_dyn_arith));
                 let mut pos_state_variants: Vec<String> = Vec::new();
                 let cleaned_head = try_tokenize_seg(strip_subshell_parens(seg))
                     .ok()
@@ -7469,8 +7700,9 @@ impl<'a> ParseCtx<'a> {
                     }
                 }
 
+                let is_ext_printf = head == "printf" && is_external_printf_call(args, &ws);
                 let (mut out, mut out_blind) = if let Some((mut outs, mut bld)) =
-                    echo_data_outputs(&ws)
+                    echo_data_outputs_ext(&ws, is_ext_printf)
                 {
                     if !pos_state_variants.is_empty() {
                         let mut exp_outs: Vec<(String, bool)> = Vec::new();
@@ -7478,7 +7710,10 @@ impl<'a> ParseCtx<'a> {
                         for sv in &pos_state_variants {
                             if let Ok((sv_args, _)) = redirs(sv) {
                                 if let Ok((_, sv_ws)) = try_command_words_with_assigns(&sv_args) {
-                                    if let Some((vo, vb)) = echo_data_outputs(&sv_ws) {
+                                    let sv_ext = sv_ws.first().map(|w| basename(w))
+                                        == Some("printf")
+                                        && is_external_printf_call(&sv_args, &sv_ws);
+                                    if let Some((vo, vb)) = echo_data_outputs_ext(&sv_ws, sv_ext) {
                                         exp_blind |= vb;
                                         for item in vo {
                                             if !exp_outs.contains(&item) {
@@ -7542,8 +7777,7 @@ impl<'a> ParseCtx<'a> {
                 let mut cmd_fd_map = exec_fd_map.clone();
                 let mut exec_diverts_stdout = false;
                 for (fd, op, target) in &inner_redirs {
-                    let is_input_op =
-                        matches!(op.as_str(), "<<" | "<<-" | "<<<" | "<" | "<>" | "<&");
+                    let is_input_op = matches!(op.as_str(), "<<" | "<<-" | "<<<" | "<");
                     if is_input_op {
                         continue;
                     }
@@ -7711,16 +7945,47 @@ impl<'a> ParseCtx<'a> {
                 if group_closes > 0 {
                     for close_idx in 0..group_closes {
                         if let Some(frame) = flow_group_outs.pop() {
-                            // Closer redirections (`} 2>&1 1>/dev/null`, `) 2>&1`) execute in the
-                            // enclosing FD environment captured when the group opened (`base_exec_fd_map`).
+                            let inner_exec_fd_map =
+                                std::mem::replace(&mut exec_fd_map, frame.base_exec_fd_map.clone());
+                            // Closer redirections (`} 2>&1 1>/dev/null`, `) 2>&1`, `} >&3`) execute
+                            // in the enclosing FD environment captured at group entry, AFTER any
+                            // outgoing pipe binds FD 1 (and FD 2 on `|&`) to the pipe.
+                            let is_outermost_pipe = close_idx + 1 == group_closes && pipes_next;
+                            let pipe_merges_stderr = close_idx + 1 == group_closes
+                                && pipe_amp_flags.get(idx).copied().unwrap_or(false);
                             let mut closer_fd_map = frame.base_exec_fd_map.clone();
+                            if is_outermost_pipe {
+                                let mut p1 = BTreeSet::new();
+                                p1.insert(Some("1".to_string()));
+                                closer_fd_map.insert("1".to_string(), p1);
+                                if pipe_merges_stderr {
+                                    let mut p2 = BTreeSet::new();
+                                    p2.insert(Some("2".to_string()));
+                                    closer_fd_map.insert("2".to_string(), p2);
+                                }
+                            }
                             if let Some(c_redirs) = closer_redirs.get(close_idx) {
                                 for (fd, op, target) in c_redirs {
                                     apply_redir_to_fd_table(fd, op, target, &mut closer_fd_map);
                                 }
                             }
-                            let pipe_merges_stderr = close_idx + 1 == group_closes
-                                && pipe_amp_flags.get(idx).copied().unwrap_or(false);
+                            if !is_outermost_pipe && !inner_exec_fd_map.is_empty() {
+                                for (k, dests) in inner_exec_fd_map {
+                                    let mut composed = BTreeSet::new();
+                                    for d in dests {
+                                        match d {
+                                            None => {
+                                                composed.insert(None);
+                                            }
+                                            Some(fd_name) => {
+                                                composed
+                                                    .extend(fd_table_get(&closer_fd_map, &fd_name));
+                                            }
+                                        }
+                                    }
+                                    exec_fd_map.insert(k, composed);
+                                }
+                            }
                             let mut merged_to_stdout_fds: BTreeSet<String> = BTreeSet::new();
                             if fd_table_get(&closer_fd_map, "1").contains(&Some("1".to_string())) {
                                 merged_to_stdout_fds.insert("1".to_string());
@@ -8356,6 +8621,7 @@ impl<'a> ParseCtx<'a> {
                                 pre.is_bare && !flow_is_cond,
                                 &flow_int_vars,
                                 &flow_nameref_targets,
+                                &flow_case_vars,
                             );
                         }
                     }
@@ -8386,6 +8652,12 @@ impl<'a> ParseCtx<'a> {
                             flow_array_elems.insert(av.clone(), None);
                             self.array_elems.insert(av.clone(), None);
                         }
+                        for &(ref cv, ca) in &pa.case_decls {
+                            flow_case_vars.insert(cv.clone(), ca);
+                            if flow_subshells.is_empty() {
+                                self.case_vars.insert(cv.clone(), ca);
+                            }
+                        }
                         for (nr, tgt) in &pa.nameref_binds {
                             flow_nameref_targets.insert(nr.clone(), tgt.clone());
                         }
@@ -8399,7 +8671,9 @@ impl<'a> ParseCtx<'a> {
                             if is_lit(&val) {
                                 post_resolved_lit_keys.insert(k.clone());
                             }
-                            self.assign(&k, val.clone());
+                            if flow_subshells.is_empty() {
+                                self.assign(&k, val.clone());
+                            }
                             let item = (k, append, val);
                             if !post_persistent.contains(&item) {
                                 post_persistent.push(item);
@@ -8421,7 +8695,9 @@ impl<'a> ParseCtx<'a> {
                                 if is_lit(&val) {
                                     post_resolved_lit_keys.insert(k.clone());
                                 }
-                                self.assign(&k, val.clone());
+                                if flow_subshells.is_empty() {
+                                    self.assign(&k, val.clone());
+                                }
                             }
                             let item = (k, append, val);
                             if !post_prefix.contains(&item) {
@@ -8445,6 +8721,7 @@ impl<'a> ParseCtx<'a> {
                             all_post_bare && post_overwrite,
                             &flow_int_vars,
                             &flow_nameref_targets,
+                            &flow_case_vars,
                         );
                         apply_array_ops(
                             &mut flow_array_elems,
@@ -8453,13 +8730,15 @@ impl<'a> ParseCtx<'a> {
                             &post_unsets,
                             all_post_bare && post_overwrite,
                         );
-                        apply_array_ops(
-                            &mut self.array_elems,
-                            &post_array_ops,
-                            &post_persistent,
-                            &post_unsets,
-                            false,
-                        );
+                        if flow_subshells.is_empty() {
+                            apply_array_ops(
+                                &mut self.array_elems,
+                                &post_array_ops,
+                                &post_persistent,
+                                &post_unsets,
+                                false,
+                            );
+                        }
                     }
                     if all_post_persist_prefix && !post_prefix.is_empty() {
                         apply_flow_assigns(
@@ -8469,6 +8748,7 @@ impl<'a> ParseCtx<'a> {
                             all_post_bare && post_overwrite,
                             &flow_int_vars,
                             &flow_nameref_targets,
+                            &flow_case_vars,
                         );
                         apply_array_ops(
                             &mut flow_array_elems,
@@ -8552,6 +8832,12 @@ impl<'a> ParseCtx<'a> {
                             flow_array_elems.insert(av.clone(), None);
                             self.array_elems.insert(av.clone(), None);
                         }
+                        for &(ref cv, ca) in &sa.case_decls {
+                            flow_case_vars.insert(cv.clone(), ca);
+                            if flow_subshells.is_empty() {
+                                self.case_vars.insert(cv.clone(), ca);
+                            }
+                        }
                         for (nr, tgt) in &sa.nameref_binds {
                             flow_nameref_targets.insert(nr.clone(), tgt.clone());
                         }
@@ -8571,8 +8857,10 @@ impl<'a> ParseCtx<'a> {
                             s_items.extend(sa.prefix);
                         }
                         if !s_items.is_empty() || !sa.unsets.is_empty() || !s_array_ops.is_empty() {
-                            for (k, _, val) in &s_items {
-                                self.assign(k, val.clone());
+                            if flow_subshells.is_empty() {
+                                for (k, _, val) in &s_items {
+                                    self.assign(k, val.clone());
+                                }
                             }
                             apply_flow_assigns(
                                 &mut flow_assigned,
@@ -8581,6 +8869,7 @@ impl<'a> ParseCtx<'a> {
                                 false,
                                 &flow_int_vars,
                                 &flow_nameref_targets,
+                                &flow_case_vars,
                             );
                             apply_array_ops(
                                 &mut flow_array_elems,
@@ -8589,13 +8878,15 @@ impl<'a> ParseCtx<'a> {
                                 &sa.unsets,
                                 false,
                             );
-                            apply_array_ops(
-                                &mut self.array_elems,
-                                &s_array_ops,
-                                &s_items,
-                                &sa.unsets,
-                                false,
-                            );
+                            if flow_subshells.is_empty() {
+                                apply_array_ops(
+                                    &mut self.array_elems,
+                                    &s_array_ops,
+                                    &s_items,
+                                    &sa.unsets,
+                                    false,
+                                );
+                            }
                         }
                         apply_pos_mutation(
                             &mut self.pos_states,
@@ -8612,7 +8903,7 @@ impl<'a> ParseCtx<'a> {
                 for _ in 0..flow_shape.close_braces {
                     flow_cond_braces.pop();
                 }
-                for _ in 0..flow_shape.close_subshells {
+                for _ in 0..(flow_shape.close_subshells + flow_brace_sub_closes[idx]) {
                     if let Some(snap) = flow_subshells.pop() {
                         self.pos_states = snap.pos_states;
                         flow_assigned = snap.assigned;
@@ -8622,6 +8913,7 @@ impl<'a> ParseCtx<'a> {
                         exec_fd_map = snap.exec_fd_map;
                         flow_int_vars = snap.int_vars;
                         flow_assoc_vars = snap.assoc_vars;
+                        flow_case_vars = snap.case_vars;
                         flow_errexit = snap.shell_errexit;
                         flow_nounset = snap.shell_nounset;
                         flow_cond_depth = snap.cond_depth;
@@ -8663,6 +8955,23 @@ impl<'a> ParseCtx<'a> {
                             if is_ident(base) {
                                 if !flow_is_cond && !name.contains('[') {
                                     flow_assigned.remove(base);
+                                    if flow_subshells.is_empty() {
+                                        self.assigned
+                                            .entry(base.to_string())
+                                            .or_default()
+                                            .insert(String::new());
+                                    }
+                                } else {
+                                    flow_assigned
+                                        .entry(base.to_string())
+                                        .or_default()
+                                        .insert(String::new());
+                                    if flow_subshells.is_empty() {
+                                        self.assigned
+                                            .entry(base.to_string())
+                                            .or_default()
+                                            .insert(String::new());
+                                    }
                                 }
                                 if flow_array_elems.contains_key(base) || name.contains('[') {
                                     flow_array_elems.insert(base.to_string(), None);
@@ -8681,11 +8990,26 @@ impl<'a> ParseCtx<'a> {
                                 continue;
                             }
                             if let Some(vals) = read_vals.get(base) {
-                                let entry = flow_assigned.entry(base.to_string()).or_default();
-                                if !flow_is_cond && idx_opt.is_none() {
-                                    entry.clear();
+                                let read_items: Vec<(String, bool, String)> = vals
+                                    .iter()
+                                    .map(|v| (base.to_string(), false, v.clone()))
+                                    .collect();
+                                apply_flow_assigns(
+                                    &mut flow_assigned,
+                                    &read_items,
+                                    &[],
+                                    !flow_is_cond && idx_opt.is_none(),
+                                    &flow_int_vars,
+                                    &flow_nameref_targets,
+                                    &flow_case_vars,
+                                );
+                                if flow_subshells.is_empty() {
+                                    if let Some(eff_vals) = flow_assigned.get(base) {
+                                        for ev in eff_vals {
+                                            self.assign(base, ev.clone());
+                                        }
+                                    }
                                 }
-                                entry.extend(vals.iter().cloned());
                                 if read_special {
                                     flow_array_elems.insert(base.to_string(), None);
                                     self.array_elems.insert(base.to_string(), None);
@@ -9147,7 +9471,7 @@ impl<'a> ParseCtx<'a> {
         is_cond: bool,
     ) -> Result<ViewList, String> {
         let (assigns, ws) = try_command_words_with_assigns(args)?;
-        self.note_assigns(&assigns, &ws);
+        self.note_assigns(&assigns, &ws, is_cond);
         self.note_export_state(&assigns, &ws, is_cond);
         let mut out = vec![(assigns.clone(), ws.clone())];
         if depth < 3 {
@@ -13878,6 +14202,160 @@ const MAX_POS_STATES: usize = 16;
 
 type FdTable = BTreeMap<String, BTreeSet<Option<String>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseAttr {
+    Lower,
+    Upper,
+}
+
+fn apply_case_attr(s: &str, ca: CaseAttr) -> String {
+    match ca {
+        CaseAttr::Lower => s.to_lowercase(),
+        CaseAttr::Upper => s.to_uppercase(),
+    }
+}
+
+/// POSIX / Bash `read` field splitting for `n_vars >= 2` targets under a given `IFS` string.
+fn split_read_fields(line: &str, ifs: &str, n_vars: usize) -> Vec<String> {
+    let mut fields = Vec::with_capacity(n_vars);
+    if ifs.is_empty() {
+        fields.push(line.to_string());
+        while fields.len() < n_vars {
+            fields.push(String::new());
+        }
+        return fields;
+    }
+    let is_ifs = |c: char| ifs.contains(c);
+    let is_ifs_ws = |c: char| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c);
+    let mut rem = line.trim_start_matches(is_ifs_ws);
+    for ti in 0..n_vars {
+        if ti + 1 == n_vars {
+            let trimmed = rem.trim_end_matches(is_ifs_ws);
+            // Strip a single trailing non-whitespace IFS delimiter when no internal non-ws IFS
+            // delimiter remains (matching Bash `IFS=: read a b <<< "x:y:"` -> `b="y"`).
+            let last_val = if let Some(last_ch) = trimmed.chars().next_back() {
+                if !is_ifs_ws(last_ch) && is_ifs(last_ch) {
+                    let without_last = &trimmed[..trimmed.len() - last_ch.len_utf8()];
+                    if !without_last.chars().any(|c| is_ifs(c) && !is_ifs_ws(c)) {
+                        without_last.trim_end_matches(is_ifs_ws)
+                    } else {
+                        trimmed
+                    }
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            };
+            fields.push(last_val.to_string());
+            break;
+        }
+        if let Some(pos) = rem.find(is_ifs) {
+            fields.push(rem[..pos].to_string());
+            let mut rest = &rem[pos..];
+            rest = rest.trim_start_matches(is_ifs_ws);
+            if let Some(ch) = rest.chars().next() {
+                if is_ifs(ch) && !is_ifs_ws(ch) {
+                    rest = &rest[ch.len_utf8()..];
+                    rest = rest.trim_start_matches(is_ifs_ws);
+                }
+            }
+            rem = rest;
+        } else {
+            fields.push(rem.to_string());
+            rem = "";
+        }
+    }
+    fields
+}
+
+/// Identify brace groups `{ ...; }` that execute in a subshell because they appear inside a
+/// pipeline (`|`, `|&`) or background list (`&`), returning `(opens[idx], closes[idx])`.
+fn compute_brace_subshell_flags(segs: &[(String, String)]) -> (Vec<usize>, Vec<usize>) {
+    let n = segs.len();
+    let mut opens = vec![0usize; n];
+    let mut closes = vec![0usize; n];
+    let mut case_depth = 0usize;
+    let mut c_for_depth = 0usize;
+    let mut pending_func = false;
+    let mut brace_stack: Vec<(usize, bool)> = Vec::new();
+    for (idx, (join, seg)) in segs.iter().enumerate() {
+        let raw_ws: Vec<String> = try_tokenize_seg(seg)
+            .ok()
+            .and_then(|(a, _)| try_command_words_with_assigns(&a).ok())
+            .map(|(_, w)| w)
+            .unwrap_or_default();
+        let shape = scan_seg_control_shape(seg, case_depth, c_for_depth, pending_func, &raw_ws);
+        pending_func = shape.pending_func_end;
+        case_depth += shape.case_opens;
+        c_for_depth += shape.c_for_opens;
+        let open_is_piped = matches!(join.as_str(), "|" | "|&");
+        for _ in 0..shape.open_braces {
+            brace_stack.push((idx, open_is_piped));
+        }
+        let next_join = segs.get(idx + 1).map(|(j, _)| j.as_str());
+        let close_is_sub = matches!(next_join, Some("|" | "|&" | "&" | "seq"));
+        for _ in 0..shape.close_braces {
+            if let Some((open_idx, open_piped)) = brace_stack.pop() {
+                if open_piped || close_is_sub {
+                    opens[open_idx] += 1;
+                    closes[idx] += 1;
+                }
+            }
+        }
+        case_depth = case_depth.saturating_sub(shape.case_closes);
+        c_for_depth = c_for_depth.saturating_sub(shape.c_for_closes);
+    }
+    (opens, closes)
+}
+
+/// True when a `printf` command invokes the external binary (`/usr/bin/printf`, `env printf`,
+/// `command -p printf`, or a launcher wrapper) rather than the shell builtin `printf`.
+fn is_external_printf_call(raw_args: &[String], peeled_ws: &[String]) -> bool {
+    if peeled_ws.first().is_some_and(|w| w.contains('/')) {
+        return true;
+    }
+    let trim_len = raw_args
+        .iter()
+        .rposition(|w| !w.bytes().all(|b| b == b')'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let prefix_len = trim_len.saturating_sub(peeled_ws.len());
+    let mut saw_command = false;
+    for tok in &raw_args[..prefix_len] {
+        let clean = tok.trim_start_matches('(').trim_end_matches(')');
+        if is_env_assign(clean) {
+            continue;
+        }
+        let b = basename(clean);
+        if matches!(
+            b,
+            "env"
+                | "nice"
+                | "nohup"
+                | "timeout"
+                | "stdbuf"
+                | "setsid"
+                | "chrt"
+                | "taskset"
+                | "ionice"
+                | "xargs"
+                | "doas"
+                | "sudo"
+        ) {
+            return true;
+        }
+        if b == "command" {
+            saw_command = true;
+            continue;
+        }
+        if saw_command && clean.starts_with('-') && clean[1..].contains('p') {
+            return true;
+        }
+    }
+    false
+}
+
 struct SubshellSnapshot {
     pos_states: Vec<(Vec<String>, bool)>,
     assigned: BTreeMap<String, BTreeSet<String>>,
@@ -13887,6 +14365,7 @@ struct SubshellSnapshot {
     exec_fd_map: FdTable,
     int_vars: BTreeSet<String>,
     assoc_vars: BTreeSet<String>,
+    case_vars: BTreeMap<String, CaseAttr>,
     shell_errexit: bool,
     shell_nounset: bool,
     cond_depth: usize,
@@ -13961,7 +14440,7 @@ fn fd_table_get(fd_map: &FdTable, fd: &str) -> BTreeSet<Option<String>> {
 /// left-to-right POSIX FD table (`fd_map`). Absent keys represent identity (`"N" -> {Some("N")}`);
 /// `None` means diverted to a file or closed (`>&-`).
 fn resolve_fd_targets(op: &str, target: &str, fd_map: &FdTable) -> BTreeSet<Option<String>> {
-    let raw_fd = if op == ">&" && is_all_ascii_digits(target) {
+    let raw_fd = if matches!(op, ">&" | "<&") && is_all_ascii_digits(target) {
         Some(canon_fd_str(target))
     } else if FILE_WRITE_OPS.contains(&op) {
         arg_fd_device_target(target)
@@ -13978,7 +14457,7 @@ fn resolve_fd_targets(op: &str, target: &str, fd_map: &FdTable) -> BTreeSet<Opti
 }
 
 fn apply_redir_to_fd_table(fd: &RedirFd, op: &str, target: &str, table: &mut FdTable) {
-    let is_input_op = matches!(op, "<<" | "<<-" | "<<<" | "<" | "<>" | "<&");
+    let is_input_op = matches!(op, "<<" | "<<-" | "<<<" | "<");
     if is_input_op {
         return;
     }
@@ -14363,6 +14842,7 @@ fn seg_has_param_error_mod(seg: &str) -> bool {
                     p += 1;
                 }
                 if p < ib.len() && ib[p] == b'[' {
+                    let sub_start = p + 1;
                     p += 1;
                     let mut b_depth = 1usize;
                     let mut b_sq = false;
@@ -14396,6 +14876,10 @@ fn seg_has_param_error_mod(seg: &str) -> bool {
                     if b_depth != 0 {
                         return true;
                     }
+                    let sub_inner = &inner[sub_start..p - 1];
+                    if sub_inner.contains('/') || sub_inner.contains('%') {
+                        return true;
+                    }
                 }
             } else if p < ib.len() && ib[p].is_ascii_digit() {
                 while p < ib.len() && ib[p].is_ascii_digit() {
@@ -14412,6 +14896,31 @@ fn seg_has_param_error_mod(seg: &str) -> bool {
                 let rest = &inner[p..];
                 if rest.starts_with(":?") || rest.starts_with('?') {
                     return true;
+                }
+                if let Some(after_at) = rest.strip_prefix('@') {
+                    if after_at.len() != 1
+                        || !matches!(
+                            after_at.as_bytes()[0],
+                            b'U' | b'u' | b'L' | b'Q' | b'E' | b'P' | b'A' | b'K' | b'a' | b'k'
+                        )
+                    {
+                        return true;
+                    }
+                }
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    if !after_colon.is_empty()
+                        && !matches!(after_colon.as_bytes()[0], b'-' | b'+' | b'=' | b'?')
+                    {
+                        if after_colon.contains('/') || after_colon.contains('%') {
+                            return true;
+                        }
+                        if let Some((_, Some(len_s))) = split_slice_off_len(after_colon) {
+                            let lt = len_s.trim();
+                            if lt.is_empty() || !lt.bytes().all(|b| b.is_ascii_digit()) {
+                                return true;
+                            }
+                        }
+                    }
                 }
                 if !rest.is_empty() {
                     if has_bang && matches!(rest, "*" | "@") {
@@ -14472,11 +14981,90 @@ fn may_abort_group_cmd(head: &str, ws: &[String], seg: &str, in_posix_sh: bool) 
             return true;
         }
     }
+    if in_posix_sh && matches!(head, "unset" | "export") {
+        let mut after_dd = false;
+        for w in &ws[1..] {
+            if !after_dd && w == "--" {
+                after_dd = true;
+                continue;
+            }
+            if !after_dd && w.starts_with('-') && w.len() > 1 {
+                let allowed: &[u8] = if head == "unset" { b"vf" } else { b"p" };
+                if w[1..].bytes().any(|b| !allowed.contains(&b)) {
+                    return true;
+                }
+                continue;
+            }
+            let lhs = if head == "export" {
+                w.split('=').next().unwrap_or(w)
+            } else {
+                w.as_str()
+            };
+            if !is_ident(lhs) {
+                return true;
+            }
+        }
+    }
     if head == "set" {
         let valid_flags: &[u8] = if in_posix_sh {
             b"abCefhmnuvxoIs"
         } else {
             b"abCefhkmnptuvxBEHPTLo"
+        };
+        let is_valid_o_opt = |opt: &str| -> bool {
+            if in_posix_sh {
+                matches!(
+                    opt,
+                    "allexport"
+                        | "errexit"
+                        | "ignoreeof"
+                        | "interactive"
+                        | "monitor"
+                        | "noclobber"
+                        | "noexec"
+                        | "noglob"
+                        | "nolog"
+                        | "notify"
+                        | "nounset"
+                        | "verbose"
+                        | "vi"
+                        | "xtrace"
+                        | "emacs"
+                        | "debug"
+                        | "stdin"
+                )
+            } else {
+                matches!(
+                    opt,
+                    "allexport"
+                        | "braceexpand"
+                        | "emacs"
+                        | "errexit"
+                        | "errtrace"
+                        | "functrace"
+                        | "hashall"
+                        | "histexpand"
+                        | "history"
+                        | "ignoreeof"
+                        | "interactive-comments"
+                        | "keyword"
+                        | "monitor"
+                        | "noclobber"
+                        | "noexec"
+                        | "noglob"
+                        | "nolog"
+                        | "notify"
+                        | "nounset"
+                        | "onecmd"
+                        | "physical"
+                        | "pipefail"
+                        | "posix"
+                        | "privileged"
+                        | "verbose"
+                        | "vi"
+                        | "xtrace"
+                )
+            }
         };
         let mut i = 1usize;
         while i < ws.len() {
@@ -14485,21 +15073,18 @@ fn may_abort_group_cmd(head: &str, ws: &[String], seg: &str, in_posix_sh: bool) 
                 break;
             }
             if matches!(w, "-o" | "+o") {
-                if w == "-o"
-                    && matches!(
-                        ws.get(i + 1).map(String::as_str),
-                        Some("errexit" | "nounset")
-                    )
-                {
-                    return true;
+                if let Some(opt_name) = ws.get(i + 1).map(String::as_str) {
+                    if !is_valid_o_opt(opt_name)
+                        || (w == "-o" && matches!(opt_name, "errexit" | "nounset"))
+                    {
+                        return true;
+                    }
                 }
                 i += 2;
                 continue;
             }
             if (w.starts_with('-') || w.starts_with('+')) && w.len() > 1 {
                 if w[1..].bytes().any(|b| !valid_flags.contains(&b)) {
-                    // Unknown option to `set` (e.g. `set -z`) aborts POSIX `sh`/`dash`
-                    // (and errors under `set -e` in Bash).
                     return true;
                 }
                 if w.starts_with('-') && (w[1..].contains('e') || w[1..].contains('u')) {
@@ -14508,13 +15093,12 @@ fn may_abort_group_cmd(head: &str, ws: &[String], seg: &str, in_posix_sh: bool) 
                 let o_count = w[1..].bytes().filter(|&b| b == b'o').count();
                 if o_count > 0 {
                     for off in 1..=o_count {
-                        if w.starts_with('-')
-                            && matches!(
-                                ws.get(i + off).map(String::as_str),
-                                Some("errexit" | "nounset")
-                            )
-                        {
-                            return true;
+                        if let Some(opt_name) = ws.get(i + off).map(String::as_str) {
+                            if !is_valid_o_opt(opt_name)
+                                || (w.starts_with('-') && matches!(opt_name, "errexit" | "nounset"))
+                            {
+                                return true;
+                            }
                         }
                     }
                     i += 1 + o_count;
@@ -16236,8 +16820,9 @@ fn apply_array_ops(
             }
         }
     }
+    let op_names: BTreeSet<&str> = ops.iter().map(|(n, _)| n.as_str()).collect();
     for (k, append, raw_val) in scalar_items {
-        if !arrays.contains_key(k) {
+        if op_names.contains(k.as_str()) || !arrays.contains_key(k) {
             continue;
         }
         if raw_val.contains(UNRESOLVED) {
@@ -16298,6 +16883,10 @@ struct SegAssigns {
     int_undecls: Vec<String>,
     /// Variable names declared associative (`declare -A` / `typeset -A` / `local -A`).
     assoc_decls: Vec<String>,
+    /// Variable names given `-l` / `-u` case conversion attributes.
+    case_decls: Vec<(String, CaseAttr)>,
+    /// Variable names stripped of `-l` / `-u` case attributes.
+    case_undecls: Vec<String>,
     /// Nameref bindings `(ref_name, target_name)` from `declare -n r=x`.
     nameref_binds: Vec<(String, String)>,
     /// True when an indirect arithmetic target (`(( $v = 1 ))`, `(( ${v}++ ))`) may mutate any var.
@@ -16477,11 +17066,21 @@ fn extract_arith_mutated_vars(seg: &str, ws: &[String]) -> (Vec<String>, bool) {
         }
     }
     // Scan quoted/word array subscripts in builtins like `printf -v 'b[x=1]'`, `unset 'b[x=1]'`,
-    // `read 'b[x=1]'`, `declare 'b[x=1]=0'`.
+    // `read 'b[x=1]'`, `declare 'b[x=1]=0'`, `test -v 'a[x=0]'`, `[ -v 'a[x=0]' ]`, `[[ -v ... ]]`.
     if peeled.first().is_some_and(|h| {
         matches!(
             basename(h),
-            "printf" | "unset" | "read" | "declare" | "typeset" | "local" | "export" | "readonly"
+            "printf"
+                | "unset"
+                | "read"
+                | "declare"
+                | "typeset"
+                | "local"
+                | "export"
+                | "readonly"
+                | "test"
+                | "["
+                | "[["
         )
     }) {
         for w in &peeled[1..] {
@@ -16631,9 +17230,11 @@ fn extract_arith_mutated_vars(seg: &str, ws: &[String]) -> (Vec<String>, bool) {
                 i = j;
                 continue;
             }
-            // Scan array subscripts immediately after an identifier (`b[x=1]=0`, `${b[x=1]}`).
-            if b == b'[' && i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
-            {
+            // Scan array subscripts immediately after an identifier (`b[x=1]=0`, `${b[x=1]}`)
+            // OR compound-array subscript assignments (`a=([x=0]=hi)`, `a=([x=0]+=hi)`).
+            if b == b'[' {
+                let after_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                 let start = i + 1;
                 let mut j = start;
                 let mut depth = 1usize;
@@ -16661,12 +17262,19 @@ fn extract_arith_mutated_vars(seg: &str, ws: &[String]) -> (Vec<String>, bool) {
                     }
                     j += 1;
                 }
-                let end = if depth == 0 { j - 1 } else { n };
-                if scan_arith_expr_mutated_vars_ex(&seg[start..end], &mut vars) {
-                    mutates_unknown = true;
+                let is_compound_sub = depth == 0
+                    && !in_dq
+                    && j < n
+                    && (bytes[j] == b'='
+                        || (bytes[j] == b'+' && j + 1 < n && bytes[j + 1] == b'='));
+                if after_ident || is_compound_sub {
+                    let end = if depth == 0 { j - 1 } else { n };
+                    if scan_arith_expr_mutated_vars_ex(&seg[start..end], &mut vars) {
+                        mutates_unknown = true;
+                    }
+                    i = j;
+                    continue;
                 }
-                i = j;
-                continue;
             }
             i += 1;
         }
@@ -16960,6 +17568,8 @@ fn extract_seg_assigns_depth(seg: &str, depth: usize) -> SegAssigns {
         let mut is_int = false;
         let mut rem_int = false;
         let mut is_assoc = false;
+        let mut case_attr: Option<CaseAttr> = None;
+        let mut rem_case = false;
         let mut active_arr: Option<(String, bool, Vec<String>)> = None;
         let mut i = 1usize;
         let mut after_dd = false;
@@ -16981,8 +17591,22 @@ fn extract_seg_assigns_depth(seg: &str, depth: usize) -> SegAssigns {
                     if !is_export && flags.contains('A') {
                         is_assoc = true;
                     }
-                } else if !is_export && w[1..].contains('i') {
-                    rem_int = true;
+                    if !is_export {
+                        for ch in flags.chars() {
+                            if ch == 'l' {
+                                case_attr = Some(CaseAttr::Lower);
+                            } else if ch == 'u' {
+                                case_attr = Some(CaseAttr::Upper);
+                            }
+                        }
+                    }
+                } else if !is_export {
+                    if w[1..].contains('i') {
+                        rem_int = true;
+                    }
+                    if w[1..].contains('l') || w[1..].contains('u') {
+                        rem_case = true;
+                    }
                 }
                 i += 1;
                 continue;
@@ -17025,6 +17649,13 @@ fn extract_seg_assigns_depth(seg: &str, depth: usize) -> SegAssigns {
                 res.assoc_decls.push(lhs_base.to_string());
                 res.array_ops
                     .push((lhs_base.to_string(), ArrayOp::Invalidate));
+            }
+            if let Some(ca) = case_attr {
+                if is_ident(lhs_base) {
+                    res.case_decls.push((lhs_base.to_string(), ca));
+                }
+            } else if rem_case && is_ident(lhs_base) {
+                res.case_undecls.push(lhs_base.to_string());
             }
             if is_nameref {
                 let target = w.split_once('=').map(|(_, r)| r).unwrap_or("");
@@ -17306,6 +17937,16 @@ fn extract_seg_assigns_depth(seg: &str, depth: usize) -> SegAssigns {
                     for av in inner.assoc_decls {
                         if !res.assoc_decls.contains(&av) {
                             res.assoc_decls.push(av);
+                        }
+                    }
+                    for cd in inner.case_decls {
+                        if !res.case_decls.contains(&cd) {
+                            res.case_decls.push(cd);
+                        }
+                    }
+                    for cu in inner.case_undecls {
+                        if !res.case_undecls.contains(&cu) {
+                            res.case_undecls.push(cu);
                         }
                     }
                     for nb in inner.nameref_binds {
@@ -18935,7 +19576,9 @@ fn apply_bash_str_mod(
             } else {
                 let idx = (n as i128) + (lv as i128);
                 if idx < start as i128 {
-                    return Some(String::new());
+                    // Bash treats negative length with `len(val) + lv < start` as a runtime error
+                    // (`substring expression < 0`), aborting the command/expansion.
+                    return None;
                 }
                 (idx as usize).min(n)
             }
@@ -19254,6 +19897,10 @@ fn bash_printf_q(raw: &str) -> String {
 /// `'...'` (with `'` escaped as `'\''`) otherwise — matching GNU Bash `${var@Q}` verbatim.
 fn bash_param_q(raw: &str) -> String {
     let s = raw.replace('\0', "");
+    if s == "'" {
+        // GNU Bash `sh_single_quote` special-cases a bare single quote as `\'` (len 2).
+        return "\\'".to_string();
+    }
     if s.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
         return ansi_c_quote(&s);
     }
@@ -19838,6 +20485,7 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
 fn echo_data_outputs_mode(
     ws: &[String],
     include_dash_flags: bool,
+    is_external_printf: bool,
 ) -> Option<(Vec<(String, bool)>, bool)> {
     let head = ws.first().map(|w| basename(w)).unwrap_or("");
     let mut rest = if ws.len() > 1 { &ws[1..] } else { &ws[0..0] };
@@ -19948,35 +20596,47 @@ fn echo_data_outputs_mode(
         Some((outs, blind))
     } else if head == "printf" {
         let orig_rest = rest;
-        let is_explicit_path = ws.first().is_some_and(|w| w.contains('/'));
+        let is_ext = is_external_printf || ws.first().is_some_and(|w| w.contains('/'));
         let is_valid_v_target = |t: &str| -> bool {
             if is_ident(t) {
                 return true;
             }
             if let Some((b, r)) = t.split_once('[') {
-                return is_ident(b) && r.ends_with(']') && !r.contains('\n');
+                if let Some(sub) = r.strip_suffix(']') {
+                    return is_ident(b)
+                        && !sub.is_empty()
+                        && sub
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'+' | b'-'));
+                }
             }
             false
         };
         let mut writes_var = false;
         let mut bad_opt = false;
-        if !is_explicit_path {
+        if is_ext {
+            // GNU coreutils `/usr/bin/printf` (and `env printf`) strips a single leading `--`
+            // and never recognizes Bash's `-v` option (treating `-v...` as the format string).
+            if rest.first().map(String::as_str) == Some("--") {
+                rest = &rest[1..];
+            }
+        } else {
             while !rest.is_empty() {
                 if rest[0] == "--" {
                     rest = &rest[1..];
                     break;
                 }
                 if rest[0] == "-v" {
-                    if rest.get(1).is_some_and(|t| is_valid_v_target(t)) {
+                    if rest.get(1).is_some_and(|t| is_valid_v_target(t)) && rest.len() > 2 {
                         writes_var = true;
-                        rest = &rest[2.min(rest.len())..];
+                        rest = &rest[2..];
                         continue;
                     }
                     bad_opt = true;
                     break;
                 }
                 if let Some(t) = rest[0].strip_prefix("-v") {
-                    if !t.is_empty() && is_valid_v_target(t) {
+                    if !t.is_empty() && is_valid_v_target(t) && rest.len() > 1 {
                         writes_var = true;
                         rest = &rest[1..];
                         continue;
@@ -20041,12 +20701,15 @@ fn echo_data_outputs_mode(
     }
 }
 
-fn echo_data_outputs(ws: &[String]) -> Option<(Vec<(String, bool)>, bool)> {
-    echo_data_outputs_mode(ws, true)
+fn echo_data_outputs_ext(
+    ws: &[String],
+    is_external_printf: bool,
+) -> Option<(Vec<(String, bool)>, bool)> {
+    echo_data_outputs_mode(ws, true, is_external_printf)
 }
 
 fn echo_data(ws: &[String]) -> Option<String> {
-    let (outs, _) = echo_data_outputs_mode(ws, false)?;
+    let (outs, _) = echo_data_outputs_mode(ws, false, false)?;
     let joined: Vec<String> = outs
         .into_iter()
         .map(|(t, _)| t.trim_end_matches('\n').to_string())
@@ -20489,7 +21152,9 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     // conditional/subshell depth so conditional or subshell `export`/`set -a` never leak into
     // later child `bash -c` / `sh -c` invocations.
     let judged_segs = split_segments(&judged);
-    let mut judged_conds: Vec<bool> = Vec::with_capacity(judged_segs.len());
+    let (judged_brace_sub_opens, judged_brace_sub_closes) =
+        compute_brace_subshell_flags(&judged_segs);
+    let mut judged_meta: Vec<(bool, usize, usize)> = Vec::with_capacity(judged_segs.len());
     {
         let mut cond_depth = 0usize;
         let mut loop_depth = 0usize;
@@ -20511,7 +21176,9 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
             loop_depth += shape.loop_opens;
             case_depth += shape.case_opens;
             c_for_depth += shape.c_for_opens;
-            sub_depth += shape.open_subshells;
+            let sub_opens = shape.open_subshells + judged_brace_sub_opens[idx];
+            let sub_closes = shape.close_subshells + judged_brace_sub_closes[idx];
+            sub_depth += sub_opens;
             let brace_cond = matches!(join.as_str(), "&&" | "||" | "seq" | "|" | "|&")
                 || shape.is_clause_or_func
                 || cond_depth > 0
@@ -20527,12 +21194,12 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
                 || matches!(join.as_str(), "&&" | "||" | "seq" | "|" | "|&")
                 || matches!(next_join, Some("|" | "|&" | "&" | "seq"))
                 || redirs(seg).is_ok_and(|(_, r)| has_fallible_redir(&r));
-            judged_conds.push(is_cond);
+            judged_meta.push((is_cond, sub_opens, sub_closes));
             cond_depth = cond_depth.saturating_sub(shape.cond_closes);
             loop_depth = loop_depth.saturating_sub(shape.loop_closes);
             case_depth = case_depth.saturating_sub(shape.case_closes);
             c_for_depth = c_for_depth.saturating_sub(shape.c_for_closes);
-            sub_depth = sub_depth.saturating_sub(shape.close_subshells);
+            sub_depth = sub_depth.saturating_sub(sub_closes);
             for _ in 0..shape.close_braces {
                 cond_braces.pop();
             }
@@ -20540,9 +21207,30 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     }
     ctx.exported_vars.clear();
     ctx.allexport = false;
-    for ((_, seg), &is_cond) in judged_segs.iter().zip(&judged_conds) {
-        let (args, _) = try_tokenize_seg(seg)?;
-        let _ = ctx.views_with_cond(&args, 0, None, is_cond)?;
+    {
+        let mut p1_subs = Vec::new();
+        for ((_, seg), &(is_cond, sub_opens, sub_closes)) in judged_segs.iter().zip(&judged_meta) {
+            for _ in 0..sub_opens {
+                p1_subs.push((
+                    ctx.assigned.clone(),
+                    ctx.array_elems.clone(),
+                    ctx.exported_vars.clone(),
+                    ctx.allexport,
+                    ctx.case_vars.clone(),
+                ));
+            }
+            let (args, _) = try_tokenize_seg(seg)?;
+            let _ = ctx.views_with_cond(&args, 0, None, is_cond)?;
+            for _ in 0..sub_closes {
+                if let Some((a, arr, exp, allexp, cv)) = p1_subs.pop() {
+                    ctx.assigned = a;
+                    ctx.array_elems = arr;
+                    ctx.exported_vars = exp;
+                    ctx.allexport = allexp;
+                    ctx.case_vars = cv;
+                }
+            }
+        }
     }
 
     // Pass 2: collect C, A, guard_segs, all_views, and body_texts.
@@ -20554,27 +21242,48 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
 
     ctx.exported_vars.clear();
     ctx.allexport = false;
-    for ((_, seg), &is_cond) in judged_segs.iter().zip(&judged_conds) {
-        let (args, writes) = try_tokenize_seg(seg)?;
-        guard_segs.push((args.clone(), writes.clone()));
-        let seg_views = ctx.views_with_cond(&args, 0, Some(&mut body_texts), is_cond)?;
-        if let Some((va0, vw0)) = seg_views.first() {
-            c_records.push(record_value(&join_policy_words(va0, vw0))?);
-        }
-        for word in &args {
-            a_records.push(record_value(word)?);
-        }
-        for (va, vw) in seg_views.get(1..).unwrap_or(&[]) {
-            c_records.push(record_value(&join_policy_words(va, vw))?);
-        }
-        for (k, (va, vw)) in seg_views.into_iter().enumerate() {
-            all_views.push(CommandView {
-                assigns: va,
-                words: vw,
-                writes: if k == 0 { writes.clone() } else { Vec::new() },
-                seg_text: if k == 0 { seg.clone() } else { String::new() },
-                is_top: k == 0,
-            });
+    {
+        let mut p2_subs = Vec::new();
+        for ((_, seg), &(is_cond, sub_opens, sub_closes)) in judged_segs.iter().zip(&judged_meta) {
+            for _ in 0..sub_opens {
+                p2_subs.push((
+                    ctx.assigned.clone(),
+                    ctx.array_elems.clone(),
+                    ctx.exported_vars.clone(),
+                    ctx.allexport,
+                    ctx.case_vars.clone(),
+                ));
+            }
+            let (args, writes) = try_tokenize_seg(seg)?;
+            guard_segs.push((args.clone(), writes.clone()));
+            let seg_views = ctx.views_with_cond(&args, 0, Some(&mut body_texts), is_cond)?;
+            for _ in 0..sub_closes {
+                if let Some((a, arr, exp, allexp, cv)) = p2_subs.pop() {
+                    ctx.assigned = a;
+                    ctx.array_elems = arr;
+                    ctx.exported_vars = exp;
+                    ctx.allexport = allexp;
+                    ctx.case_vars = cv;
+                }
+            }
+            if let Some((va0, vw0)) = seg_views.first() {
+                c_records.push(record_value(&join_policy_words(va0, vw0))?);
+            }
+            for word in &args {
+                a_records.push(record_value(word)?);
+            }
+            for (va, vw) in seg_views.get(1..).unwrap_or(&[]) {
+                c_records.push(record_value(&join_policy_words(va, vw))?);
+            }
+            for (k, (va, vw)) in seg_views.into_iter().enumerate() {
+                all_views.push(CommandView {
+                    assigns: va,
+                    words: vw,
+                    writes: if k == 0 { writes.clone() } else { Vec::new() },
+                    seg_text: if k == 0 { seg.clone() } else { String::new() },
+                    is_top: k == 0,
+                });
+            }
         }
     }
 
