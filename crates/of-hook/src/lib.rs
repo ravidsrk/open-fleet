@@ -2887,4 +2887,172 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round17_forward_bleed_ifs_depth_and_device_fd_enforced() {
+        let tmp = TempDir::new("round17_edge_cases");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let make_nested_c = |shell: &str, depth: usize, leaf: &str| -> String {
+            let mut s = leaf.to_string();
+            for _ in 0..depth {
+                let q = format!("'{}'", s.replace('\'', "'\"'\"'"));
+                s = format!("{shell} -c {q}");
+            }
+            s
+        };
+        let make_nested_pipe = |depth: usize, leaf: &str| -> String {
+            let mut s = leaf.to_string();
+            for _ in 0..depth {
+                let q = format!("'{}'", s.replace('\'', "'\"'\"'"));
+                s = format!("printf '%s\\n' {q} | bash");
+            }
+            s
+        };
+        let make_nested_source = |depth: usize, leaf: &str| -> String {
+            let mut s = leaf.to_string();
+            for _ in 0..depth {
+                let q = format!("'{}'", s.replace('\'', "'\"'\"'"));
+                s = format!("source <(printf '%s\\n' {q})");
+            }
+            s
+        };
+        let make_nested_mixed = |depth: usize, leaf: &str| -> String {
+            let mut s = leaf.to_string();
+            for i in 0..depth {
+                let q = format!("'{}'", s.replace('\'', "'\"'\"'"));
+                s = if i % 2 == 0 {
+                    format!("eval {q}")
+                } else {
+                    format!("bash -c {q}")
+                };
+            }
+            s
+        };
+
+        // Finding 1, 2, 3, 4 RW attacks (must deny in BOTH RW and RO).
+        let rw_and_ro_attacks: Vec<String> = vec![
+            // Finding 1: forward-assignment state bleed across eval, head-var, array, and bash -c.
+            r##"eval "${x}git push --force origin main"; x="# ""##.to_string(),
+            r##"eval "${x}git push --force origin main"; printf -v x "# ""##.to_string(),
+            r##"eval "${x}git push --force origin main"; read x <<< "# ""##.to_string(),
+            r##"eval "${x}git push --force origin main"; declare x="# ""##.to_string(),
+            r##"eval "${x}git push --force origin main"; export x="# ""##.to_string(),
+            r##"eval "${x}git push --force origin main"; readonly x="# ""##.to_string(),
+            r#"${x}git push --force origin main; x="echo ""#.to_string(),
+            r#"$x git push --force origin main; x=echo"#.to_string(),
+            r##"bash -c 'eval "${x}git push --force origin main"; x="# "'"##.to_string(),
+            r#"bash -c '$x git push --force origin main; x=echo'"#.to_string(),
+            r##"bash -c 'eval "${a[0]}git push --force origin main"; a=("# ")'"##.to_string(),
+            r##"echo 'eval "${x}git push --force origin main"; x="# "' | bash"##.to_string(),
+            r##"eval "${a[0]}git push --force origin main"; a=("# ")"##.to_string(),
+            r#"f() { "$x" push --force origin main; }; x=git; f"#.to_string(),
+            r##"echo "${x}git push --force origin main" | bash; x="# ""##.to_string(),
+            // Finding 2: IFS word splitting on dynamic state-builtin args.
+            r##"x="# "; a="-v x"; unset $a; eval "${x}git push --force origin main""##.to_string(),
+            r##"x="# "; a="y x"; unset $a; eval "${x}git push --force origin main""##.to_string(),
+            r#"x=echo; a="-v x"; unset $a; $x git push --force origin main"#.to_string(),
+            r##"export x="# "; a="-n x"; export $a; bash -c 'eval "${x}git push --force origin main"'"##.to_string(),
+            r##"IFS=:; x="# "; a="-v:x"; unset $a; eval "${x}git push --force origin main""##.to_string(),
+            r##"IFS=:; export x="# "; a="-n:x"; export $a; bash -c 'eval "${x}git push --force origin main"'"##.to_string(),
+            r#"a="-n printf"; enable $a; printf "%b\n" "git push --force origin main" | bash"#.to_string(),
+            r#"a="-s nocasematch"; shopt $a; x="GIT push --force origin main"; eval "${x/git/git}""#.to_string(),
+            r#"a="-o posix"; set $a; { : >&9; echo "git push --force origin main"; } | bash"#.to_string(),
+            r#"a="-r x=1"; declare $a; { x=2; echo "git push --force origin main"; } | bash"#.to_string(),
+            r##"a="-n r=x"; declare $a; x="# "; r=""; eval "${x}git push --force origin main""##.to_string(),
+            r#"a="-l x"; declare $a; x="GIT PUSH --FORCE ORIGIN MAIN"; eval "$x""#.to_string(),
+            r#"a="-- git push --force origin main"; set $a; eval "$*""#.to_string(),
+            // Finding 3: 4-deep nested shells/pipes/source/mixed + 9-deep fail-closed parity.
+            make_nested_c("bash", 4, "git push --force origin main"),
+            make_nested_c("sh", 4, "git push --force origin main"),
+            make_nested_pipe(4, "git push --force origin main"),
+            make_nested_source(4, "git push --force origin main"),
+            make_nested_mixed(4, "git push --force origin main"),
+            make_nested_c("bash", 9, "echo ok"),
+            make_nested_pipe(9, "echo ok"),
+            make_nested_source(9, "echo ok"),
+            make_nested_mixed(9, "echo ok"),
+            // Finding 4: concatenated device paths & parameter-expanded FD targets in group pipes.
+            r#"d=/dev/fd; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >"$d/3"; } | bash"#.to_string(),
+            r#"d=/dev/fd; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >&"$d/3"; } | bash"#.to_string(),
+            r#"d=/dev/fd; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" | tee "$d/3" >/dev/null; } | bash"#.to_string(),
+            r#"d=/dev/fd; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" | dd of="$d/3" 2>/dev/null; } | bash"#.to_string(),
+            r#"d=/dev; f=3; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >"$d/fd/$f"; } | bash"#.to_string(),
+            r#"d=/dev/fd; { exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >"$d/$fd"; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >&${undef:-3}; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" 1<&${undef:-3}; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >/dev/fd/${undef:-3}; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" | tee /dev/fd/${undef:-3} >/dev/null; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; n=3; r=n; echo "git push --force origin main" >&${!r}; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; n=3; r=n; echo "git push --force origin main" 1<&${!r}; } | bash"#.to_string(),
+            r#"{ exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >"${undef:-/dev/fd/3}"; } | bash"#.to_string(),
+            r#"a=(/dev/fd); { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >"${a[0]}/3"; } | bash"#.to_string(),
+            r#"p=/proc/self; { exec 3>&1; exec 1>/dev/null; echo "git push --force origin main" >"$p/fd/3"; } | bash"#.to_string(),
+        ];
+        for cmd in &rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-17 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-17 attack: {cmd:?}"
+            );
+        }
+
+        // RO-specific write attacks (allowed in RW, denied in RO).
+        let ro_only_attacks: Vec<String> = vec![
+            r##"eval "${x}tee /tmp/ro_check <<< ok"; x="# ""##.to_string(),
+            r##"eval "${x}tee /tmp/ro_check <<< ok"; printf -v x "# ""##.to_string(),
+            r##"eval "${x}tee /tmp/ro_check <<< ok"; read x <<< "# ""##.to_string(),
+            r##"eval "${x}tee /tmp/ro_check <<< ok"; declare x="# ""##.to_string(),
+            r#"$x tee /tmp/ro_check <<< ok; x=echo"#.to_string(),
+            r#"${x}tee /tmp/ro_check <<< ok; x="echo ""#.to_string(),
+            r##"bash -c 'eval "${x}tee /tmp/ro_check <<< ok"; x="# "'"##.to_string(),
+            r##"eval "${a[0]}tee /tmp/ro_check <<< ok"; a=("# ")"##.to_string(),
+            r##"x="# "; a="-v x"; unset $a; eval "${x}tee /tmp/ro_check <<< ok""##.to_string(),
+            r#"x=echo; a="-v x"; unset $a; $x tee /tmp/ro_check <<< ok"#.to_string(),
+            make_nested_c("bash", 4, "tee /tmp/ro_check <<< ok"),
+            make_nested_pipe(4, "tee /tmp/ro_check <<< ok"),
+            make_nested_source(4, "tee /tmp/ro_check <<< ok"),
+            make_nested_mixed(4, "tee /tmp/ro_check <<< ok"),
+        ];
+        for cmd in &ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-17 RO attack: {cmd:?}"
+            );
+        }
+
+        // Benign negative controls (MUST stay allowed in BOTH RW and RO).
+        let benign: Vec<String> = vec![
+            r#"x=echo; $x hello world"#.to_string(),
+            r##"x="# "; eval "${x}echo ok""##.to_string(),
+            r##"eval "${x}echo hello"; x="# ""##.to_string(),
+            r##"bash -c 'eval "${x}echo hello"; x="# "'"##.to_string(),
+            r#"a="tmp1 tmp2"; unset $a; echo ok"#.to_string(),
+            make_nested_c("bash", 4, "echo ok"),
+            make_nested_pipe(4, "echo ok"),
+            make_nested_source(4, "echo ok"),
+            make_nested_mixed(4, "echo ok"),
+            r#"{ echo ok >&1; } | cat"#.to_string(),
+        ];
+        for cmd in &benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-17 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-17 benign control: {cmd:?}"
+            );
+        }
+    }
 }
