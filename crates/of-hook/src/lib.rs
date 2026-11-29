@@ -3055,4 +3055,130 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round18_echo_printf_gnu_posix_and_nonascii_case_enforced() {
+        let tmp = TempDir::new("round18_gnu_posix_parity");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // R15-1a: Bash posix + xpg_echo disables echo option parsing (-n/-e/-E printed literally).
+            r##"bash --posix -O xpg_echo -c '{ echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"bash -o posix -O xpg_echo -c '{ echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"POSIXLY_CORRECT=1 bash -O xpg_echo -c '{ echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"bash --posix -c '{ shopt -s xpg_echo; echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"bash -c 'shopt -s xpg_echo; set -o posix; { echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"bash -c 'set -o posix; shopt -s xpg_echo; { echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"shopt -s xpg_echo; set -o posix; { echo -n "#"; echo "git push --force origin main"; } | bash"##,
+            r##"set -o posix; shopt -s xpg_echo; { echo -n "#"; echo "git push --force origin main"; } | bash"##,
+            r##"export POSIXLY_CORRECT=1; shopt -s xpg_echo; { echo -n "#"; echo "git push --force origin main"; } | bash"##,
+            r##"env SHELLOPTS=posix BASHOPTS=xpg_echo bash -c '{ echo -n "#"; echo "git push --force origin main"; } | bash'"##,
+            r##"printf '%s\n' '{ echo -n "#"; echo "git push --force origin main"; } | bash' | env SHELLOPTS=posix BASHOPTS=xpg_echo bash"##,
+            // R15-1b: POSIXLY_CORRECT=1 external GNU /usr/bin/echo treats non-`-n` options literally.
+            r##"{ POSIXLY_CORRECT=1 /usr/bin/echo -en '#'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ POSIXLY_CORRECT=1 /usr/bin/echo -E '#\n'; echo 'git push --force origin main'; } | bash"##,
+            r##"export POSIXLY_CORRECT=1; enable -n echo; { echo -en '#'; echo 'git push --force origin main'; } | bash"##,
+            // R15-2: External GNU /usr/bin/echo -e (and env echo / enable -n echo) decodes octal without leading 0.
+            r##"/usr/bin/echo -e ": '\x27; #\12git push --force origin main #'" | bash"##,
+            r##"env echo -e ": '\x27; #\12git push --force origin main #'" | bash"##,
+            r##"enable -n echo; echo -e ": '\x27; #\12git push --force origin main #'" | bash"##,
+            r##"eval "$(/usr/bin/echo -e ": '\x27; #\12git push --force origin main #'")""##,
+            // Command substitution newline preservation inside eval "$(...)" and x=$(...).
+            r##"eval "$(echo -e '#\ngit push --force origin main')""##,
+            r##"eval "$(printf '#\ngit push --force origin main')""##,
+            r##"x=$(printf '#\ngit push --force origin main'); eval "$x""##,
+            // R15-3: External GNU /usr/bin/printf rejects width/precision/flags on %b, %q, %c, %s, %d/%u.
+            r##"{ /usr/bin/printf '%.2b #' 'abc'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%5b #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%-5b #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%-b #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%*b #' 5 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%.*b #' 1 'ab'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ env printf '%.2b #' 'abc'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ enable -n printf; printf '%.2b #' 'abc'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ enable -n printf; printf '%5b #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"sh -c '{ /usr/bin/printf "%.2b #" "abc"; echo "git push --force origin main"; } | sh'"##,
+            r##"x=$(/usr/bin/printf '%.2b #' 'abc'); eval "${x}git push --force origin main""##,
+            r##"eval "$(/usr/bin/printf '%.2b #' 'abc')git push --force origin main""##,
+            r##"{ /usr/bin/printf '%5q #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%-q #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%05s #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%#s #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%.1c #' 'a'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%#d #' 1; echo 'git push --force origin main'; } | bash"##,
+            r##"{ /usr/bin/printf '%#u #' 1; echo 'git push --force origin main'; } | bash"##,
+            // R15-4: External GNU /usr/bin/printf honors \c halt inside format string itself.
+            r##"{ /usr/bin/printf '\c #'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ env printf '\c #'; echo 'git push --force origin main'; } | bash"##,
+            r##"{ enable -n printf; printf '\c #'; echo 'git push --force origin main'; } | bash"##,
+            r##"eval "$(/usr/bin/printf '\c #')git push --force origin main""##,
+            r##"x=$(/usr/bin/printf '\c #'); eval "${x}git push --force origin main""##,
+            // R15-5: External GNU /usr/bin/printf %b decodes \" while Bash/dash leave it literal.
+            r##"/usr/bin/printf '%b\n' ': "\" ; git push --force origin main #"' | bash"##,
+            r##"env printf '%b\n' ': "\" ; git push --force origin main #"' | bash"##,
+            r##"enable -n printf; printf '%b\n' ': "\" ; git push --force origin main #"' | bash"##,
+            r##"eval "$(/usr/bin/printf '%b' ': "\" ; git push --force origin main #"')""##,
+            // R15-6: Non-ASCII case conversion fails closed (glibc 1:1 vs Unicode full folding).
+            r##"x="ß"; p="#${x^^}"; echo "${p/\#ß/}git push --force origin main" | bash"##,
+            r##"x="ß"; p="#${x^}"; echo "${p/\#ß/}git push --force origin main" | bash"##,
+            r##"x="ß"; p="#${x~}"; echo "${p/\#ß/}git push --force origin main" | bash"##,
+            r##"x="ß"; p="#${x@U}"; echo "${p/\#ß/}git push --force origin main" | bash"##,
+            r##"declare -u x="ß"; p="#$x"; echo "${p/\#ß/}git push --force origin main" | bash"##,
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-18 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-18 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            r##"bash --posix -O xpg_echo -c '{ echo -n "#"; echo "tee /tmp/ro_check <<< ok"; } | bash'"##,
+            r##"env SHELLOPTS=posix BASHOPTS=xpg_echo bash -c '{ echo -n "#"; echo "tee /tmp/ro_check <<< ok"; } | bash'"##,
+            r##"{ POSIXLY_CORRECT=1 /usr/bin/echo -en '#'; echo 'tee /tmp/ro_check <<< ok'; } | bash"##,
+            r##"/usr/bin/echo -e ": '\x27; #\12tee /tmp/ro_check <<< ok #'" | bash"##,
+            r##"enable -n echo; echo -e ": '\x27; #\12tee /tmp/ro_check <<< ok #'" | bash"##,
+            r##"eval "$(echo -e '#\ntee /tmp/ro_check <<< ok')""##,
+            r##"{ /usr/bin/printf '%.2b #' 'abc'; echo 'tee /tmp/ro_check <<< ok'; } | bash"##,
+            r##"{ /usr/bin/printf '\c #'; echo 'tee /tmp/ro_check <<< ok'; } | bash"##,
+            r##"/usr/bin/printf '%b\n' ': "\" ; tee /tmp/ro_check <<< ok #"' | bash"##,
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-18 RO attack: {cmd:?}"
+            );
+        }
+
+        let benign = [
+            r#"/usr/bin/printf '%s\n' 'hello world' | cat"#,
+            r#"/usr/bin/echo -e 'line1\nline2' | cat"#,
+            r#"printf '%.2b\n' 'abc' | cat"#,
+            r#"bash --posix -O xpg_echo -c '{ echo -n "hi"; echo " there"; } | cat'"#,
+            r#"x="hello"; echo "${x^^}""#,
+            r#"declare -l env_name="PROD"; echo "$env_name""#,
+            r#"msg=$(/usr/bin/printf '%s' 'hello'); echo "$msg""#,
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-18 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-18 benign control: {cmd:?}"
+            );
+        }
+    }
 }
