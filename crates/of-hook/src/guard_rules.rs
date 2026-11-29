@@ -346,6 +346,11 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
             report.guard_hits.push(p.clone());
         }
     }
+    for p in &parsed.w_records {
+        if guarded(p, false, None, cfg) {
+            report.guard_hits.push(p.clone());
+        }
+    }
     let mut seen_interp = BTreeSet::new();
     for code in &parsed.fed_interp {
         if seen_interp.insert(code.as_str()) {
@@ -1999,6 +2004,9 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
             out.push((target, false));
         }
     }
+    for target in shell_parse::cli_extra_write_targets(&head, &rest) {
+        out.push((target, false));
+    }
     for code in shell_parse::inline_code(&head, &rest) {
         out.extend(code_guard_targets(&code, depth, cfg));
     }
@@ -2011,17 +2019,21 @@ fn code_guard_targets(code: &str, depth: usize, cfg: &HookConfig) -> Vec<(String
     if !re.code_writes.is_match(code) {
         return out;
     }
-    let mut literals: Vec<String> = re
-        .code_literal
-        .captures_iter(code)
-        .map(|cap| {
-            cap.get(1)
+    let folded = shell_parse::fold_code_string_concats(code);
+    let mut literals: Vec<String> = Vec::new();
+    for src in [code, folded.as_str()] {
+        for cap in re.code_literal.captures_iter(src) {
+            let s = cap
+                .get(1)
                 .or_else(|| cap.get(2))
                 .or_else(|| cap.get(3))
                 .map(|m| m.as_str().to_string())
-                .unwrap_or_default()
-        })
-        .collect();
+                .unwrap_or_default();
+            if !literals.contains(&s) {
+                literals.push(s);
+            }
+        }
+    }
     literals.extend(shell_parse::extract_delimited_literals(code, false));
     for lit in literals {
         out.push((lit.clone(), false));
@@ -2426,7 +2438,23 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
             }
             tdest
         }
-        "unzip" => dest_of(&rest, "d", &[]),
+        "unzip" => {
+            if letters.contains('l')
+                || letters.contains('t')
+                || letters.contains('p')
+                || letters.contains('z')
+                || letters.contains('Z')
+                || (letters.contains('v')
+                    && !letters.contains('d')
+                    && !letters.contains('o')
+                    && !letters.contains('n')
+                    && !letters.contains('u')
+                    && !letters.contains('f'))
+            {
+                return None;
+            }
+            dest_of(&rest, "d", &[])
+        }
         "cpio" | "pax"
             if letters.contains('i')
                 || letters.contains('r')
