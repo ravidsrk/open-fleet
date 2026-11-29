@@ -1052,6 +1052,8 @@ pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
     let mut word_start = true;
     let mut ansi = false;
     let mut dollar = false;
+    let mut arith_paren_depth = 0usize;
+    let mut arith_bracket_depth = 0usize;
 
     while i < n {
         let ch = chars[i];
@@ -1081,6 +1083,122 @@ pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
             word_start = false;
             i += 1;
             continue;
+        }
+        if arith_paren_depth > 0 {
+            sep_run.clear();
+            cur.push(if ch == '\n' { QNL } else { ch });
+            if ch == SQ || ch == DQ {
+                quote = Some(ch);
+                ansi = ch == SQ && was_dollar;
+            } else if ch == '\\' && i + 1 < n {
+                cur.push(chars[i + 1]);
+                word_start = false;
+                i += 2;
+                continue;
+            } else if ch == '(' {
+                arith_paren_depth += 1;
+            } else if ch == ')' {
+                arith_paren_depth -= 1;
+            }
+            word_start = false;
+            dollar = ch == '$';
+            i += 1;
+            continue;
+        }
+        if arith_bracket_depth > 0 {
+            sep_run.clear();
+            cur.push(if ch == '\n' { QNL } else { ch });
+            if ch == SQ || ch == DQ {
+                quote = Some(ch);
+                ansi = ch == SQ && was_dollar;
+            } else if ch == '\\' && i + 1 < n {
+                cur.push(chars[i + 1]);
+                word_start = false;
+                i += 2;
+                continue;
+            } else if ch == '[' {
+                arith_bracket_depth += 1;
+            } else if ch == ']' {
+                arith_bracket_depth -= 1;
+            }
+            word_start = false;
+            dollar = ch == '$';
+            i += 1;
+            continue;
+        }
+        if ch == '$' && i + 2 < n && chars[i + 1] == '(' && chars[i + 2] == '(' {
+            // Only treat `$((...))` as an indivisible arithmetic word if balanced `))` exists.
+            let mut d = 2usize;
+            let mut j = i + 3;
+            let mut q: Option<char> = None;
+            while j < n && d > 0 {
+                let c = chars[j];
+                if let Some(qc) = q {
+                    if c == '\\' && qc == DQ && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if c == qc {
+                        q = None;
+                    }
+                } else if c == SQ || c == DQ {
+                    q = Some(c);
+                } else if c == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                } else if c == '(' {
+                    d += 1;
+                } else if c == ')' {
+                    d -= 1;
+                }
+                j += 1;
+            }
+            if d == 0 {
+                sep_run.clear();
+                cur.push('$');
+                cur.push('(');
+                cur.push('(');
+                arith_paren_depth = 2;
+                word_start = false;
+                i += 3;
+                continue;
+            }
+        }
+        if ch == '$' && i + 1 < n && chars[i + 1] == '[' {
+            let mut d = 1usize;
+            let mut j = i + 2;
+            let mut q: Option<char> = None;
+            while j < n && d > 0 {
+                let c = chars[j];
+                if let Some(qc) = q {
+                    if c == '\\' && qc == DQ && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if c == qc {
+                        q = None;
+                    }
+                } else if c == SQ || c == DQ {
+                    q = Some(c);
+                } else if c == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                } else if c == '[' {
+                    d += 1;
+                } else if c == ']' {
+                    d -= 1;
+                }
+                j += 1;
+            }
+            if d == 0 {
+                sep_run.clear();
+                cur.push('$');
+                cur.push('[');
+                arith_bracket_depth = 1;
+                word_start = false;
+                i += 2;
+                continue;
+            }
         }
         if ch == SQ || ch == DQ {
             quote = Some(ch);
@@ -1390,10 +1508,13 @@ fn unquote_word(text: &str) -> Result<String, String> {
     }
 
     let words = shlex_split(&out)?;
-    words
-        .into_iter()
-        .next()
-        .ok_or_else(|| "empty unquoted token".to_string())
+    if words.is_empty() {
+        Err("empty unquoted token".to_string())
+    } else if words.len() == 1 {
+        Ok(words.into_iter().next().unwrap())
+    } else {
+        Ok(words.join(" "))
+    }
 }
 
 pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
@@ -1421,6 +1542,8 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
         let mut ansi = false;
         let mut dollar = false;
         let mut extglob_depth = 0usize;
+        let mut arith_paren_depth = 0usize;
+        let mut arith_bracket_depth = 0usize;
         let mut cuts: Vec<(usize, usize)> = Vec::new();
 
         while i < n {
@@ -1438,6 +1561,18 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
             } else if ch == SQ || ch == DQ {
                 quote = Some(ch);
                 ansi = ch == SQ && dollar;
+            } else if arith_paren_depth > 0 {
+                if ch == '(' {
+                    arith_paren_depth += 1;
+                } else if ch == ')' {
+                    arith_paren_depth -= 1;
+                }
+            } else if arith_bracket_depth > 0 {
+                if ch == '[' {
+                    arith_bracket_depth += 1;
+                } else if ch == ']' {
+                    arith_bracket_depth -= 1;
+                }
             } else if is_blank(ch) || matches!(ch, '<' | '>' | '&') {
                 break;
             } else if target
@@ -1453,6 +1588,18 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
                     break;
                 }
             } else if ch == '$' {
+                if target && i + 2 < n && chars[i + 1] == '(' && chars[i + 2] == '(' {
+                    arith_paren_depth = 2;
+                    dollar = false;
+                    i += 3;
+                    continue;
+                }
+                if target && i + 1 < n && chars[i + 1] == '[' {
+                    arith_bracket_depth = 1;
+                    dollar = false;
+                    i += 2;
+                    continue;
+                }
                 if let Some(end) = match_ifs_expansion(&chars, i) {
                     cuts.push((i, end));
                     i = end;
@@ -1766,6 +1913,8 @@ pub(crate) struct ShellInvocation {
     pub rcfiles: Vec<String>,
     pub errexit: bool,
     pub nounset: bool,
+    pub posix: bool,
+    pub nocasematch: bool,
 }
 
 pub(crate) fn is_shell_short_opts(word: &str) -> bool {
@@ -1783,6 +1932,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut rcfiles = Vec::new();
     let mut errexit = false;
     let mut nounset = false;
+    let mut posix = false;
+    let mut nocasematch = false;
     let mut i = 1usize;
     while i < ws.len() {
         let word = ws[i].as_str();
@@ -1818,15 +1969,24 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             i += 1;
             continue;
         }
+        if word == "--posix" {
+            posix = true;
+            i += 1;
+            continue;
+        }
         if matches!(word, "-o" | "+o" | "-O" | "+O") {
             let enable = word.starts_with('-');
-            if word.ends_with('o') {
-                if let Some(opt_name) = ws.get(i + 1).map(String::as_str) {
+            if let Some(opt_name) = ws.get(i + 1).map(String::as_str) {
+                if word.ends_with('o') {
                     if opt_name == "errexit" {
                         errexit = enable;
                     } else if opt_name == "nounset" {
                         nounset = enable;
+                    } else if opt_name == "posix" {
+                        posix = enable;
                     }
+                } else if opt_name == "nocasematch" {
+                    nocasematch = enable;
                 }
             }
             i += 2;
@@ -1850,13 +2010,17 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             for b in word[1..].bytes() {
                 if b == b'o' || b == b'O' {
                     o_count += 1;
-                    if b == b'o' {
-                        if let Some(opt_name) = ws.get(i + o_count).map(String::as_str) {
+                    if let Some(opt_name) = ws.get(i + o_count).map(String::as_str) {
+                        if b == b'o' {
                             if opt_name == "errexit" {
                                 errexit = enable;
                             } else if opt_name == "nounset" {
                                 nounset = enable;
+                            } else if opt_name == "posix" {
+                                posix = enable;
                             }
+                        } else if opt_name == "nocasematch" {
+                            nocasematch = enable;
                         }
                     }
                 }
@@ -1877,6 +2041,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
         rcfiles,
         errexit,
         nounset,
+        posix,
+        nocasematch,
     }
 }
 
