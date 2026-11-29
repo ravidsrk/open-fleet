@@ -1915,6 +1915,7 @@ pub(crate) struct ShellInvocation {
     pub nounset: bool,
     pub posix: bool,
     pub nocasematch: bool,
+    pub xpg_echo: bool,
 }
 
 pub(crate) fn is_shell_short_opts(word: &str) -> bool {
@@ -1934,6 +1935,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut nounset = false;
     let mut posix = false;
     let mut nocasematch = false;
+    let mut xpg_echo = false;
     let mut i = 1usize;
     while i < ws.len() {
         let word = ws[i].as_str();
@@ -1987,6 +1989,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                     }
                 } else if opt_name == "nocasematch" {
                     nocasematch = enable;
+                } else if opt_name == "xpg_echo" {
+                    xpg_echo = enable;
                 }
             }
             i += 2;
@@ -2021,6 +2025,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                             }
                         } else if opt_name == "nocasematch" {
                             nocasematch = enable;
+                        } else if opt_name == "xpg_echo" {
+                            xpg_echo = enable;
                         }
                     }
                 }
@@ -2043,6 +2049,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
         nounset,
         posix,
         nocasematch,
+        xpg_echo,
     }
 }
 

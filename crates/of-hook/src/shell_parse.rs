@@ -1160,6 +1160,7 @@ struct SubScanOpts {
 struct ShellFeedOpts {
     posix: bool,
     nocasematch: bool,
+    xpg_echo: bool,
     errexit: bool,
     nounset: bool,
     allexport: bool,
@@ -1358,7 +1359,9 @@ struct ParseCtx<'a> {
     nameref_targets: BTreeMap<String, String>,
     case_vars: BTreeMap<String, CaseAttrSet>,
     nocasematch: NocaseMode,
+    xpg_echo: NocaseMode,
     disabled_printf: DisableMode,
+    disabled_echo: DisableMode,
     opaque_abort_state: bool,
     for_arith_clauses: Vec<String>,
     heredoc_arith_seeds: Vec<String>,
@@ -1398,7 +1401,9 @@ impl<'a> ParseCtx<'a> {
             nameref_targets: BTreeMap::new(),
             case_vars: BTreeMap::new(),
             nocasematch: NocaseMode::Off,
+            xpg_echo: NocaseMode::Off,
             disabled_printf: DisableMode::Enabled,
+            disabled_echo: DisableMode::Enabled,
             opaque_abort_state: false,
             for_arith_clauses: Vec::new(),
             heredoc_arith_seeds: Vec::new(),
@@ -3134,7 +3139,9 @@ impl<'a> ParseCtx<'a> {
             self.xtrace_active = true;
         }
         apply_shopt_nocasematch(ws, &mut self.nocasematch, is_cond);
+        apply_shopt_xpg_echo(ws, &mut self.xpg_echo, is_cond);
         apply_enable_printf(ws, &mut self.disabled_printf, is_cond);
+        apply_enable_echo(ws, &mut self.disabled_echo, is_cond);
         apply_set_eu_opts(
             ws,
             &mut self.shell_errexit,
@@ -4729,7 +4736,9 @@ impl<'a> ParseCtx<'a> {
         let mut saved_nameref_targets: Option<BTreeMap<String, String>> = None;
         let mut saved_case_vars: Option<BTreeMap<String, CaseAttrSet>> = None;
         let mut saved_nocase: Option<NocaseMode> = None;
+        let mut saved_xpg_echo: Option<NocaseMode> = None;
         let mut saved_disabled_printf: Option<DisableMode> = None;
+        let mut saved_disabled_echo: Option<DisableMode> = None;
         let mut saved_opaque_abort: Option<bool> = None;
         let mut saved_pos_states: Option<Vec<(Vec<String>, bool)>> = None;
         let mut saved_exported: Option<(BTreeSet<String>, bool)> = None;
@@ -4761,6 +4770,10 @@ impl<'a> ParseCtx<'a> {
                     &mut self.disabled_printf,
                     DisableMode::Enabled,
                 ));
+                saved_disabled_echo = Some(std::mem::replace(
+                    &mut self.disabled_echo,
+                    DisableMode::Enabled,
+                ));
                 saved_opaque_abort = Some(std::mem::replace(&mut self.opaque_abort_state, false));
                 let child_nocase = if opts.nocasematch {
                     NocaseMode::On
@@ -4768,6 +4781,12 @@ impl<'a> ParseCtx<'a> {
                     NocaseMode::Off
                 };
                 saved_nocase = Some(std::mem::replace(&mut self.nocasematch, child_nocase));
+                let child_xpg = if opts.xpg_echo {
+                    NocaseMode::On
+                } else {
+                    NocaseMode::Off
+                };
+                saved_xpg_echo = Some(std::mem::replace(&mut self.xpg_echo, child_xpg));
                 let inner_pos_nl: Vec<String> = if inv.operand_idx + 1 < sh_ws.len() {
                     sh_ws[inv.operand_idx + 1..]
                         .iter()
@@ -4825,11 +4844,17 @@ impl<'a> ParseCtx<'a> {
         if let Some(prev_dp) = saved_disabled_printf {
             self.disabled_printf = prev_dp;
         }
+        if let Some(prev_de) = saved_disabled_echo {
+            self.disabled_echo = prev_de;
+        }
         if let Some(prev_oa) = saved_opaque_abort {
             self.opaque_abort_state = prev_oa;
         }
         if let Some(prev_nocase) = saved_nocase {
             self.nocasematch = prev_nocase;
+        }
+        if let Some(prev_xpg) = saved_xpg_echo {
+            self.xpg_echo = prev_xpg;
         }
         if let Some((prev_e, prev_u, prev_p)) = saved_eu {
             self.shell_errexit = prev_e;
@@ -4875,7 +4900,9 @@ impl<'a> ParseCtx<'a> {
         let orig_maybe_unset = self.maybe_unset.clone();
         let orig_arrays = self.array_elems.clone();
         let orig_nocase = self.nocasematch;
+        let orig_xpg_echo = self.xpg_echo;
         let orig_disabled_printf = self.disabled_printf;
+        let orig_disabled_echo = self.disabled_echo;
         let mut pos_states: Vec<(Vec<String>, bool)> = vec![(pos_all.to_vec(), init_shifted_dyn)];
         let segs = split_segments(body);
         let mut acc: Vec<String> = vec![String::new()];
@@ -5078,7 +5105,9 @@ impl<'a> ParseCtx<'a> {
                     shell_nounset: false,
                     shell_posix: in_posix,
                     nocasematch: self.nocasematch,
+                    xpg_echo: self.xpg_echo,
                     disabled_printf: self.disabled_printf,
+                    disabled_echo: self.disabled_echo,
                     opaque_abort_state: false,
                     cond_depth,
                     loop_depth,
@@ -5107,7 +5136,9 @@ impl<'a> ParseCtx<'a> {
                 || is_pipeline_or_bg
                 || redirs(seg).is_ok_and(|(_, r)| has_fallible_redir(&r));
             apply_shopt_nocasematch(&raw_ws, &mut self.nocasematch, is_conditional);
+            apply_shopt_xpg_echo(&raw_ws, &mut self.xpg_echo, is_conditional);
             apply_enable_printf(&raw_ws, &mut self.disabled_printf, is_conditional);
+            apply_enable_echo(&raw_ws, &mut self.disabled_echo, is_conditional);
             let mut dummy_e = false;
             let mut dummy_u = false;
             apply_set_eu_opts(
@@ -5361,7 +5392,9 @@ impl<'a> ParseCtx<'a> {
                 if let Ok((sv_args, _)) = try_tokenize_seg(sv) {
                     if let Ok((_, sv_ws)) = try_command_words_with_assigns(&sv_args) {
                         apply_shopt_nocasematch(&sv_ws, &mut self.nocasematch, !post_overwrite);
+                        apply_shopt_xpg_echo(&sv_ws, &mut self.xpg_echo, !post_overwrite);
                         apply_enable_printf(&sv_ws, &mut self.disabled_printf, !post_overwrite);
+                        apply_enable_echo(&sv_ws, &mut self.disabled_echo, !post_overwrite);
                         let mut dummy_e = false;
                         let mut dummy_u = false;
                         apply_set_eu_opts(
@@ -5586,11 +5619,13 @@ impl<'a> ParseCtx<'a> {
                                             &mut self.nocasematch,
                                             s_cond,
                                         );
+                                        apply_shopt_xpg_echo(&s_ws, &mut self.xpg_echo, s_cond);
                                         apply_enable_printf(
                                             &s_ws,
                                             &mut self.disabled_printf,
                                             s_cond,
                                         );
+                                        apply_enable_echo(&s_ws, &mut self.disabled_echo, s_cond);
                                     }
                                 }
                                 let sa =
@@ -5697,7 +5732,9 @@ impl<'a> ParseCtx<'a> {
                     case_vars = snap.case_vars;
                     nameref_targets = snap.nameref_targets;
                     self.nocasematch = snap.nocasematch;
+                    self.xpg_echo = snap.xpg_echo;
                     self.disabled_printf = snap.disabled_printf;
+                    self.disabled_echo = snap.disabled_echo;
                     cond_depth = snap.cond_depth;
                     loop_depth = snap.loop_depth;
                     case_depth = snap.case_depth;
@@ -5740,7 +5777,9 @@ impl<'a> ParseCtx<'a> {
         self.maybe_unset = orig_maybe_unset;
         self.array_elems = orig_arrays;
         self.nocasematch = orig_nocase;
+        self.xpg_echo = orig_xpg_echo;
         self.disabled_printf = orig_disabled_printf;
+        self.disabled_echo = orig_disabled_echo;
         if any_unresolved {
             return Err("unresolvable dynamic expansion inside shell positional body".to_string());
         }
@@ -5893,24 +5932,45 @@ impl<'a> ParseCtx<'a> {
                         sub_from = abs_end;
                         continue;
                     };
-                    let Some(printed) = self.printed(&sub_body) else {
+                    let pvs = self.printed_variants(&sub_body);
+                    if pvs.is_empty() {
                         sub_from = abs_end;
                         continue;
-                    };
-                    if working.len().saturating_add(printed.len()) > MAX_EXPANDED_LEN {
-                        hit_cap = true;
+                    }
+                    if pvs.len() == 1 {
+                        let printed = &pvs[0];
+                        if working.len().saturating_add(printed.len()) > MAX_EXPANDED_LEN {
+                            hit_cap = true;
+                            break;
+                        }
+                        working =
+                            format!("{}{printed}{}", &working[..abs_start], &working[abs_end..]);
+                        changed = true;
+                        any_expanded = true;
+                        sub_from = abs_start + printed.len();
+                    } else {
+                        for pv in pvs {
+                            if working.len().saturating_add(pv.len()) > MAX_EXPANDED_LEN {
+                                hit_cap = true;
+                                continue;
+                            }
+                            let cand =
+                                format!("{}{pv}{}", &working[..abs_start], &working[abs_end..]);
+                            if !nxt.contains(&cand) && nxt.len() < 64 {
+                                nxt.push(cand);
+                            }
+                        }
+                        branched = true;
+                        changed = true;
+                        any_expanded = true;
                         break;
                     }
-                    working = format!("{}{printed}{}", &working[..abs_start], &working[abs_end..]);
-                    changed = true;
-                    any_expanded = true;
-                    sub_from = abs_start + printed.len();
                 }
                 // Also resolve literal `$(...)` and `` `...` `` inside single-quoted inner shell
                 // bodies (e.g. `bash -c 'rm "${@:+$(echo -rf)}" /' _ a`) when printable.
                 let mut lit_from = 0usize;
                 let mut lit_steps = 0usize;
-                while lit_from < working.len() && lit_steps < 32 {
+                while !branched && lit_from < working.len() && lit_steps < 32 {
                     lit_steps += 1;
                     let Some((abs_start, abs_end, inner)) =
                         find_literal_cmd_sub(&working, lit_from)
@@ -5921,26 +5981,49 @@ impl<'a> ParseCtx<'a> {
                         lit_from = abs_start + 1;
                         continue;
                     }
-                    let Some(printed) = self.printed(&inner) else {
+                    let pvs = self.printed_variants(&inner);
+                    if pvs.is_empty() {
                         lit_from = abs_end;
                         continue;
-                    };
+                    }
                     let inside_dq = is_inside_dq(&working, abs_start);
-                    let rep = if escape_dq && inside_dq {
-                        escape_for_dq(&printed)
-                    } else if !inside_dq {
-                        printed.replace('\n', " ")
-                    } else {
-                        printed
+                    let fmt_rep = |printed: &str| -> String {
+                        if escape_dq && inside_dq {
+                            escape_for_dq(printed)
+                        } else if !inside_dq {
+                            printed.replace('\n', " ")
+                        } else {
+                            printed.to_string()
+                        }
                     };
-                    if working.len().saturating_add(rep.len()) > MAX_EXPANDED_LEN {
-                        hit_cap = true;
+                    if pvs.len() == 1 {
+                        let rep = fmt_rep(&pvs[0]);
+                        if working.len().saturating_add(rep.len()) > MAX_EXPANDED_LEN {
+                            hit_cap = true;
+                            break;
+                        }
+                        working = format!("{}{rep}{}", &working[..abs_start], &working[abs_end..]);
+                        changed = true;
+                        any_expanded = true;
+                        lit_from = abs_start + rep.len();
+                    } else {
+                        for pv in pvs {
+                            let rep = fmt_rep(&pv);
+                            if working.len().saturating_add(rep.len()) > MAX_EXPANDED_LEN {
+                                hit_cap = true;
+                                continue;
+                            }
+                            let cand =
+                                format!("{}{rep}{}", &working[..abs_start], &working[abs_end..]);
+                            if !nxt.contains(&cand) && nxt.len() < 64 {
+                                nxt.push(cand);
+                            }
+                        }
+                        branched = true;
+                        changed = true;
+                        any_expanded = true;
                         break;
                     }
-                    working = format!("{}{rep}{}", &working[..abs_start], &working[abs_end..]);
-                    changed = true;
-                    any_expanded = true;
-                    lit_from = abs_start + rep.len();
                 }
                 // Next replace assigned variables greedily in ONE pass (handles 5+ independent
                 // vars immediately), evaluating Bash modifiers (`:-`/`-`/`:=`/`=`/`:+`/`+`/`:?`/
@@ -5948,7 +6031,7 @@ impl<'a> ParseCtx<'a> {
                 // `/%`, case folds `^`/`^^`/`,`/`,,`/`~`/`~~`, `@E`/`@L`/`@U`/`@u`/`@Q`, indirect
                 // `${!var}`) and failing closed on `@P` or unresolvable/dynamic modifiers.
                 let mut search_from = 0usize;
-                while search_from < working.len() {
+                while !branched && search_from < working.len() {
                     let Some(caps) = param_var_re().captures(&working[search_from..]) else {
                         break;
                     };
@@ -7397,8 +7480,15 @@ impl<'a> ParseCtx<'a> {
                     let saved_case = std::mem::take(&mut self.case_vars);
                     let saved_dp =
                         std::mem::replace(&mut self.disabled_printf, DisableMode::Enabled);
+                    let saved_de = std::mem::replace(&mut self.disabled_echo, DisableMode::Enabled);
                     let saved_oa = std::mem::replace(&mut self.opaque_abort_state, false);
                     let saved_nocase = std::mem::replace(&mut self.nocasematch, child_nocase);
+                    let child_xpg = if opts.xpg_echo {
+                        NocaseMode::On
+                    } else {
+                        NocaseMode::Off
+                    };
+                    let saved_xpg = std::mem::replace(&mut self.xpg_echo, child_xpg);
                     for b in &bodies {
                         match self.expand_shell_pos_body(b, &pos_all, opts.posix) {
                             Ok(exp) => extra.extend(exp),
@@ -7414,8 +7504,10 @@ impl<'a> ParseCtx<'a> {
                     self.nameref_targets = saved_nr;
                     self.case_vars = saved_case;
                     self.disabled_printf = saved_dp;
+                    self.disabled_echo = saved_de;
                     self.opaque_abort_state = saved_oa;
                     self.nocasematch = saved_nocase;
+                    self.xpg_echo = saved_xpg;
                 } else {
                     for b in &bodies {
                         extra.extend(self.expand_body_vars(b, false, None, false, outer_posix));
@@ -7480,34 +7572,91 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn printed(&mut self, body: &str) -> Option<String> {
-        let mut chunks: Option<Vec<Option<String>>> = Some(Vec::new());
+    fn printed_variants(&mut self, body: &str) -> Vec<String> {
+        let mut per_seg: Vec<Vec<String>> = Vec::new();
+        let mut ok = true;
         for (_, seg) in split_segments(body) {
             match try_tokenize_seg(&seg)
-                .and_then(|(a, _)| try_command_words_with_assigns(&a).map(|(_, ws)| (a, ws)))
+                .and_then(|(a, _)| try_command_words_with_assigns(&a).map(|(ass, ws)| (a, ass, ws)))
             {
-                Ok((a, ws)) => {
-                    if let Some(ref mut list) = chunks {
-                        let is_ext = ws.first().map(|w| basename(w)) == Some("printf")
-                            && (self.disabled_printf == DisableMode::Disabled
-                                || is_external_printf_call(&a, &ws));
-                        list.push(echo_data_ext(&ws, is_ext));
+                Ok((a, ass, ws)) => {
+                    let head = ws.first().map(|w| basename(w)).unwrap_or("");
+                    let is_ext_p = head == "printf"
+                        && (self.disabled_printf == DisableMode::Disabled
+                            || is_external_printf_call(&a, &ws));
+                    let is_ext_e = head == "echo"
+                        && (self.disabled_echo == DisableMode::Disabled
+                            || is_external_echo_call(&a, &ws));
+                    let seg_px = ass.iter().any(|x| x.starts_with("POSIXLY_CORRECT="))
+                        || self.in_posix_sh
+                        || self.exported_vars.contains("POSIXLY_CORRECT")
+                        || self.assigned.contains_key("POSIXLY_CORRECT");
+                    let opts = EchoPrintfOpts {
+                        include_dash_flags: false,
+                        is_external: is_ext_p || is_ext_e,
+                        posix_xpg_echo: self.in_posix_sh && self.xpg_echo != NocaseMode::Off,
+                        posix_correct_ext_echo: is_ext_e && seg_px,
+                    };
+                    if let Some((outs, blind)) = echo_data_outputs_mode(&ws, opts) {
+                        if blind || outs.iter().any(|(t, _)| t.contains(UNRESOLVED)) {
+                            ok = false;
+                            break;
+                        }
+                        let mut uniq: Vec<String> = Vec::new();
+                        for (t, _) in outs {
+                            if !uniq.contains(&t) {
+                                uniq.push(t);
+                            }
+                        }
+                        if uniq.is_empty() {
+                            ok = false;
+                            break;
+                        }
+                        per_seg.push(uniq);
+                    } else {
+                        ok = false;
+                        break;
                     }
                 }
                 Err(_) => {
-                    chunks = None;
+                    ok = false;
                     break;
                 }
             }
         }
-        if let Some(list) = chunks {
-            if !list.is_empty() && list.iter().all(Option::is_some) {
-                let joined: Vec<String> = list.into_iter().flatten().collect();
-                return Some(joined.join(" ").replace('\n', " ").trim().to_string());
+        if ok && !per_seg.is_empty() {
+            let mut acc = vec![String::new()];
+            for seg_vars in per_seg {
+                let mut next = Vec::new();
+                for prefix in &acc {
+                    for sv in &seg_vars {
+                        let combined = format!("{prefix}{sv}");
+                        if !next.contains(&combined) && next.len() < 16 {
+                            next.push(combined);
+                        }
+                    }
+                }
+                acc = next;
             }
+            let mut out = Vec::new();
+            for s in acc {
+                // Match POSIX/Bash `$(...)`: strip ONLY trailing newlines, preserving internal
+                // newlines so `eval "$(printf '#\n...')"` and `x=$(printf '#\n...'); eval "$x"`
+                // never collapse line breaks into spaces.
+                let trimmed = s.trim_end_matches('\n').to_string();
+                if !out.contains(&trimmed) {
+                    out.push(trimmed);
+                }
+            }
+            return out;
         }
         self.flow_output(body, &[])
-            .map(|out| out.replace('\n', " ").trim().to_string())
+            .map(|out| vec![out.trim_end_matches('\n').to_string()])
+            .unwrap_or_default()
+    }
+
+    fn printed(&mut self, body: &str) -> Option<String> {
+        self.printed_variants(body).into_iter().next()
     }
 
     fn file_texts(
@@ -7778,7 +7927,9 @@ impl<'a> ParseCtx<'a> {
         let init_exported_vars = self.exported_vars.clone();
         let init_allexport = self.allexport;
         let init_nocase = self.nocasematch;
+        let init_xpg_echo = self.xpg_echo;
         let init_disabled_printf = self.disabled_printf;
+        let init_disabled_echo = self.disabled_echo;
         let init_errexit = self.shell_errexit;
         let init_nounset = self.shell_nounset;
         let init_posix_mode = self.in_posix_sh;
@@ -7803,7 +7954,9 @@ impl<'a> ParseCtx<'a> {
             self.exported_vars = init_exported_vars.clone();
             self.allexport = init_allexport;
             self.nocasematch = init_nocase;
+            self.xpg_echo = init_xpg_echo;
             self.disabled_printf = init_disabled_printf;
+            self.disabled_echo = init_disabled_echo;
             self.shell_errexit = init_errexit;
             self.shell_nounset = init_nounset;
             self.in_posix_sh = init_posix_mode;
@@ -7816,7 +7969,9 @@ impl<'a> ParseCtx<'a> {
             let mut flow_nounset = init_nounset;
             let mut flow_posix_mode = init_posix_mode;
             let mut flow_nocasematch = init_nocase;
+            let mut flow_xpg_echo = init_xpg_echo;
             let mut flow_disabled_printf = init_disabled_printf;
+            let mut flow_disabled_echo = init_disabled_echo;
             let mut flow_opaque_abort = init_opaque_abort;
             let mut flow_cond_depth = 0usize;
             let mut flow_loop_depth = 0usize;
@@ -8048,7 +8203,9 @@ impl<'a> ParseCtx<'a> {
                         shell_nounset: flow_nounset,
                         shell_posix: flow_posix_mode,
                         nocasematch: flow_nocasematch,
+                        xpg_echo: flow_xpg_echo,
                         disabled_printf: flow_disabled_printf,
+                        disabled_echo: flow_disabled_echo,
                         opaque_abort_state: flow_opaque_abort,
                         cond_depth: flow_cond_depth,
                         loop_depth: flow_loop_depth,
@@ -8096,7 +8253,9 @@ impl<'a> ParseCtx<'a> {
                     flow_is_cond,
                 );
                 apply_shopt_nocasematch(&ws, &mut flow_nocasematch, flow_is_cond);
+                apply_shopt_xpg_echo(&ws, &mut flow_xpg_echo, flow_is_cond);
                 apply_enable_printf(&ws, &mut flow_disabled_printf, flow_is_cond);
+                apply_enable_echo(&ws, &mut flow_disabled_echo, flow_is_cond);
                 if flow_subshells.is_empty() {
                     apply_set_eu_opts(
                         &ws,
@@ -8106,7 +8265,9 @@ impl<'a> ParseCtx<'a> {
                         flow_is_cond,
                     );
                     apply_shopt_nocasematch(&ws, &mut self.nocasematch, flow_is_cond);
+                    apply_shopt_xpg_echo(&ws, &mut self.xpg_echo, flow_is_cond);
                     apply_enable_printf(&ws, &mut self.disabled_printf, flow_is_cond);
+                    apply_enable_echo(&ws, &mut self.disabled_echo, flow_is_cond);
                 }
 
                 for &(is_fn, cond_delta) in &flow_shape.open_groups {
@@ -8745,19 +8906,52 @@ impl<'a> ParseCtx<'a> {
                 let is_ext_printf = head == "printf"
                     && (flow_disabled_printf == DisableMode::Disabled
                         || is_external_printf_call(args, &ws));
+                let is_ext_echo = head == "echo"
+                    && (flow_disabled_echo == DisableMode::Disabled
+                        || is_external_echo_call(args, &ws));
+                let seg_px = seg_assigns
+                    .iter()
+                    .any(|a| a.starts_with("POSIXLY_CORRECT="))
+                    || flow_posix_mode
+                    || self.exported_vars.contains("POSIXLY_CORRECT")
+                    || flow_assigned.contains_key("POSIXLY_CORRECT");
+                let echo_printf_opts = EchoPrintfOpts {
+                    include_dash_flags: true,
+                    is_external: is_ext_printf || is_ext_echo,
+                    posix_xpg_echo: flow_posix_mode && flow_xpg_echo != NocaseMode::Off,
+                    posix_correct_ext_echo: is_ext_echo && seg_px,
+                };
                 let (mut out, mut out_blind) = if let Some((mut outs, mut bld)) =
-                    echo_data_outputs_ext(&ws, is_ext_printf)
+                    echo_data_outputs_mode(&ws, echo_printf_opts)
                 {
                     if !pos_state_variants.is_empty() {
                         let mut exp_outs: Vec<(String, bool)> = Vec::new();
                         let mut exp_blind = false;
                         for sv in &pos_state_variants {
                             if let Ok((sv_args, _)) = redirs(sv) {
-                                if let Ok((_, sv_ws)) = try_command_words_with_assigns(&sv_args) {
-                                    let sv_ext = sv_ws.first().map(|w| basename(w))
-                                        == Some("printf")
-                                        && is_external_printf_call(&sv_args, &sv_ws);
-                                    if let Some((vo, vb)) = echo_data_outputs_ext(&sv_ws, sv_ext) {
+                                if let Ok((sv_assigns, sv_ws)) =
+                                    try_command_words_with_assigns(&sv_args)
+                                {
+                                    let sv_head = sv_ws.first().map(|w| basename(w)).unwrap_or("");
+                                    let sv_ext_p = sv_head == "printf"
+                                        && (flow_disabled_printf == DisableMode::Disabled
+                                            || is_external_printf_call(&sv_args, &sv_ws));
+                                    let sv_ext_e = sv_head == "echo"
+                                        && (flow_disabled_echo == DisableMode::Disabled
+                                            || is_external_echo_call(&sv_args, &sv_ws));
+                                    let sv_px = seg_px
+                                        || sv_assigns
+                                            .iter()
+                                            .any(|a| a.starts_with("POSIXLY_CORRECT="));
+                                    let sv_opts = EchoPrintfOpts {
+                                        include_dash_flags: true,
+                                        is_external: sv_ext_p || sv_ext_e,
+                                        posix_xpg_echo: flow_posix_mode
+                                            && flow_xpg_echo != NocaseMode::Off,
+                                        posix_correct_ext_echo: sv_ext_e && sv_px,
+                                    };
+                                    if let Some((vo, vb)) = echo_data_outputs_mode(&sv_ws, sv_opts)
+                                    {
                                         exp_blind |= vb;
                                         for item in vo {
                                             if !exp_outs.contains(&item) {
@@ -9975,7 +10169,9 @@ impl<'a> ParseCtx<'a> {
                                     sv_cond,
                                 );
                                 apply_shopt_nocasematch(&sv_ws, &mut flow_nocasematch, sv_cond);
+                                apply_shopt_xpg_echo(&sv_ws, &mut flow_xpg_echo, sv_cond);
                                 apply_enable_printf(&sv_ws, &mut flow_disabled_printf, sv_cond);
+                                apply_enable_echo(&sv_ws, &mut flow_disabled_echo, sv_cond);
                                 if flow_subshells.is_empty() {
                                     apply_set_eu_opts(
                                         &sv_ws,
@@ -9985,7 +10181,9 @@ impl<'a> ParseCtx<'a> {
                                         sv_cond,
                                     );
                                     apply_shopt_nocasematch(&sv_ws, &mut self.nocasematch, sv_cond);
+                                    apply_shopt_xpg_echo(&sv_ws, &mut self.xpg_echo, sv_cond);
                                     apply_enable_printf(&sv_ws, &mut self.disabled_printf, sv_cond);
+                                    apply_enable_echo(&sv_ws, &mut self.disabled_echo, sv_cond);
                                 }
                             }
                         }
@@ -10325,15 +10523,23 @@ impl<'a> ParseCtx<'a> {
                                         flow_opaque_abort = true;
                                         flow_posix_mode = true;
                                         flow_nocasematch = NocaseMode::Maybe;
+                                        flow_xpg_echo = NocaseMode::Maybe;
                                         if flow_disabled_printf == DisableMode::Enabled {
                                             flow_disabled_printf = DisableMode::Maybe;
+                                        }
+                                        if flow_disabled_echo == DisableMode::Enabled {
+                                            flow_disabled_echo = DisableMode::Maybe;
                                         }
                                         if flow_subshells.is_empty() {
                                             self.opaque_abort_state = true;
                                             self.in_posix_sh = true;
                                             self.nocasematch = NocaseMode::Maybe;
+                                            self.xpg_echo = NocaseMode::Maybe;
                                             if self.disabled_printf == DisableMode::Enabled {
                                                 self.disabled_printf = DisableMode::Maybe;
+                                            }
+                                            if self.disabled_echo == DisableMode::Enabled {
+                                                self.disabled_echo = DisableMode::Maybe;
                                             }
                                         }
                                     }
@@ -10356,7 +10562,9 @@ impl<'a> ParseCtx<'a> {
                                     s_cond,
                                 );
                                 apply_shopt_nocasematch(&s_ws, &mut flow_nocasematch, s_cond);
+                                apply_shopt_xpg_echo(&s_ws, &mut flow_xpg_echo, s_cond);
                                 apply_enable_printf(&s_ws, &mut flow_disabled_printf, s_cond);
+                                apply_enable_echo(&s_ws, &mut flow_disabled_echo, s_cond);
                                 if flow_subshells.is_empty() {
                                     apply_set_eu_opts(
                                         &s_ws,
@@ -10366,7 +10574,9 @@ impl<'a> ParseCtx<'a> {
                                         s_cond,
                                     );
                                     apply_shopt_nocasematch(&s_ws, &mut self.nocasematch, s_cond);
+                                    apply_shopt_xpg_echo(&s_ws, &mut self.xpg_echo, s_cond);
                                     apply_enable_printf(&s_ws, &mut self.disabled_printf, s_cond);
+                                    apply_enable_echo(&s_ws, &mut self.disabled_echo, s_cond);
                                 }
                             }
                         }
@@ -10733,7 +10943,9 @@ impl<'a> ParseCtx<'a> {
                         flow_nounset = snap.shell_nounset;
                         flow_posix_mode = snap.shell_posix;
                         flow_nocasematch = snap.nocasematch;
+                        flow_xpg_echo = snap.xpg_echo;
                         flow_disabled_printf = snap.disabled_printf;
+                        flow_disabled_echo = snap.disabled_echo;
                         flow_opaque_abort = snap.opaque_abort_state;
                         flow_cond_depth = snap.cond_depth;
                         flow_loop_depth = snap.loop_depth;
@@ -10989,9 +11201,18 @@ impl<'a> ParseCtx<'a> {
         let prev_nr = std::mem::take(&mut self.nameref_targets);
         let prev_case = std::mem::take(&mut self.case_vars);
         let prev_dp = std::mem::replace(&mut self.disabled_printf, DisableMode::Enabled);
+        let prev_de = std::mem::replace(&mut self.disabled_echo, DisableMode::Enabled);
         let prev_nc = std::mem::replace(
             &mut self.nocasematch,
             if scope.opts.nocasematch {
+                NocaseMode::On
+            } else {
+                NocaseMode::Off
+            },
+        );
+        let prev_xpg = std::mem::replace(
+            &mut self.xpg_echo,
+            if scope.opts.xpg_echo {
                 NocaseMode::On
             } else {
                 NocaseMode::Off
@@ -11014,7 +11235,9 @@ impl<'a> ParseCtx<'a> {
         self.nameref_targets = prev_nr;
         self.case_vars = prev_case;
         self.disabled_printf = prev_dp;
+        self.disabled_echo = prev_de;
         self.nocasematch = prev_nc;
+        self.xpg_echo = prev_xpg;
         self.in_posix_sh = prev_posix;
         self.shell_errexit = prev_errexit;
         self.shell_nounset = prev_nounset;
@@ -11091,6 +11314,7 @@ impl<'a> ParseCtx<'a> {
                         } else {
                             let prev_posix = self.in_posix_sh;
                             let prev_nocase = self.nocasematch;
+                            let prev_xpg = self.xpg_echo;
                             let prev_errexit = self.shell_errexit;
                             let prev_nounset = self.shell_nounset;
                             let prev_allexport = self.allexport;
@@ -11099,6 +11323,9 @@ impl<'a> ParseCtx<'a> {
                             }
                             if opts.nocasematch {
                                 self.nocasematch = NocaseMode::On;
+                            }
+                            if opts.xpg_echo {
+                                self.xpg_echo = NocaseMode::On;
                             }
                             if opts.errexit {
                                 self.shell_errexit = true;
@@ -11112,6 +11339,7 @@ impl<'a> ParseCtx<'a> {
                             let r = self.expand(&code, depth + 1, 0, written);
                             self.in_posix_sh = prev_posix;
                             self.nocasematch = prev_nocase;
+                            self.xpg_echo = prev_xpg;
                             self.shell_errexit = prev_errexit;
                             self.shell_nounset = prev_nounset;
                             self.allexport = prev_allexport;
@@ -13324,6 +13552,7 @@ fn child_shell_opts(
     let mut errexit = inv.errexit;
     let mut nounset = inv.nounset;
     let mut nocasematch = inv.nocasematch;
+    let mut xpg_echo = inv.xpg_echo;
     let mut allexport = false;
     if let Some(vals) = child_env.get("SHELLOPTS") {
         for val in vals {
@@ -13344,6 +13573,8 @@ fn child_shell_opts(
                 for opt in val.split(':') {
                     if opt == "nocasematch" {
                         nocasematch = true;
+                    } else if opt == "xpg_echo" {
+                        xpg_echo = true;
                     }
                 }
             }
@@ -13352,6 +13583,7 @@ fn child_shell_opts(
     ShellFeedOpts {
         posix,
         nocasematch,
+        xpg_echo,
         errexit,
         nounset,
         allexport,
@@ -15759,7 +15991,9 @@ enum EscapeEmit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EscapeMode {
     PrintfFmt,
+    GnuPrintfFmt,
     PercentB,
+    GnuPercentB,
     BashEchoE,
     AnsiC,
 }
@@ -15784,6 +16018,22 @@ fn decode_one_escape_bytes(
         return (out, i + 2, false, true);
     }
     if matches!(nxt, '"' | '\'' | '?') {
+        if mode == EscapeMode::GnuPercentB {
+            // GNU coreutils `/usr/bin/printf '%b'` decodes `\"` to `"`, while leaving `\'` and
+            // `\?` literal.
+            if nxt == '"' {
+                return (EscapeEmit::Byte(b'"'), i + 2, false, true);
+            }
+            return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, false);
+        }
+        if mode == EscapeMode::GnuPrintfFmt {
+            // GNU coreutils `/usr/bin/printf` format strings decode `\"` to `"`, while leaving
+            // `\'` and `\?` literal.
+            if nxt == '"' {
+                return (EscapeEmit::Byte(b'"'), i + 2, false, true);
+            }
+            return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, true);
+        }
         if matches!(mode, EscapeMode::PercentB | EscapeMode::BashEchoE) {
             // In BOTH Bash and `/bin/dash`, `%b` and `echo -e` leave `\"`, `\'`, `\?` literal.
             return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, false);
@@ -15815,10 +16065,13 @@ fn decode_one_escape_bytes(
         return (EscapeEmit::Byte(b), i + 2, false, false);
     }
     // In Bash `echo -e`, octal escapes ONLY decode with a leading `0` (`\0NNN`); `\43` stays
-    // literal `\43`, whereas `printf` format, `%b`, `$'...'`, and POSIX `/bin/dash` decode `\NNN`.
+    // literal `\43`, whereas `printf` format, `%b`, `$'...'`, GNU `/usr/bin/echo -e`, and POSIX
+    // `/bin/dash` decode `\NNN`.
     if ('0'..='7').contains(&nxt) && (mode != EscapeMode::BashEchoE || nxt == '0') {
-        let lead_zero_4 =
-            matches!(mode, EscapeMode::PercentB | EscapeMode::BashEchoE) && nxt == '0';
+        let lead_zero_4 = matches!(
+            mode,
+            EscapeMode::PercentB | EscapeMode::GnuPercentB | EscapeMode::BashEchoE
+        ) && nxt == '0';
         let max_digits = if lead_zero_4 { 4 } else { 3 };
         let mut end = i + 1;
         while end < n && end < i + 1 + max_digits && ('0'..='7').contains(&chars[end]) {
@@ -15872,8 +16125,16 @@ fn decode_one_escape_bytes(
         }
         return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, false);
     }
-    if nxt == 'c' && matches!(mode, EscapeMode::PercentB | EscapeMode::BashEchoE) {
-        return (EscapeEmit::Nul, n, true, false);
+    if nxt == 'c'
+        && matches!(
+            mode,
+            EscapeMode::PercentB
+                | EscapeMode::GnuPercentB
+                | EscapeMode::BashEchoE
+                | EscapeMode::GnuPrintfFmt
+        )
+    {
+        return (EscapeEmit::Nul, n, true, mode == EscapeMode::GnuPrintfFmt);
     }
     (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, false)
 }
@@ -16294,17 +16555,22 @@ enum CaseAttr {
 }
 
 fn apply_case_attr(s: &str, ca: CaseAttr) -> String {
+    // Non-ASCII case conversion in Bash depends on glibc `towupper`/`towlower` (1:1) and locale
+    // (`LC_ALL=C` vs UTF-8), diverging from Rust full Unicode case folding (e.g. `ß` -> `SS`).
+    if !s.is_ascii() {
+        return UNRESOLVED.to_string();
+    }
     match ca {
-        CaseAttr::Lower => s.to_lowercase(),
-        CaseAttr::Upper => s.to_uppercase(),
+        CaseAttr::Lower => s.to_ascii_lowercase(),
+        CaseAttr::Upper => s.to_ascii_uppercase(),
         CaseAttr::Cap => {
             let mut chars = s.chars();
             match chars.next() {
                 Some(first) => {
                     let mut out = String::with_capacity(s.len());
-                    out.extend(first.to_uppercase());
+                    out.push(first.to_ascii_uppercase());
                     for ch in chars {
-                        out.extend(ch.to_lowercase());
+                        out.push(ch.to_ascii_lowercase());
                     }
                     out
                 }
@@ -16434,11 +16700,16 @@ fn nocase_variants(mode: NocaseMode, ms: &str) -> &'static [bool] {
 }
 
 fn apply_shopt_nocasematch(ws: &[String], mode: &mut NocaseMode, is_cond: bool) {
-    apply_shopt_nocasematch_depth(ws, mode, is_cond, 0);
+    apply_shopt_opt_depth(ws, "nocasematch", mode, is_cond, 0);
 }
 
-fn apply_shopt_nocasematch_depth(
+fn apply_shopt_xpg_echo(ws: &[String], mode: &mut NocaseMode, is_cond: bool) {
+    apply_shopt_opt_depth(ws, "xpg_echo", mode, is_cond, 0);
+}
+
+fn apply_shopt_opt_depth(
     ws: &[String],
+    opt_name: &str,
     mode: &mut NocaseMode,
     is_cond: bool,
     depth: usize,
@@ -16463,7 +16734,7 @@ fn apply_shopt_nocasematch_depth(
                     || redirs(&sseg).is_ok_and(|(_, r)| has_fallible_redir(&r));
                 if let Ok((sa, _)) = try_tokenize_seg(&sseg) {
                     if let Ok((_, s_ws)) = try_command_words_with_assigns(&sa) {
-                        apply_shopt_nocasematch_depth(&s_ws, mode, s_cond, depth + 1);
+                        apply_shopt_opt_depth(&s_ws, opt_name, mode, s_cond, depth + 1);
                     }
                 }
             }
@@ -16477,7 +16748,7 @@ fn apply_shopt_nocasematch_depth(
     let mut set_opt = false;
     let mut unset_opt = false;
     let mut after_dd = false;
-    let mut has_nocasematch = false;
+    let mut has_target = false;
     for w in &peeled[1..] {
         if !after_dd && w == "--" {
             after_dd = true;
@@ -16496,11 +16767,11 @@ fn apply_shopt_nocasematch_depth(
             }
             continue;
         }
-        if w == "nocasematch" {
-            has_nocasematch = true;
+        if w == opt_name {
+            has_target = true;
         }
     }
-    if has_o || !has_nocasematch || !(set_opt ^ unset_opt) {
+    if has_o || !has_target || !(set_opt ^ unset_opt) {
         return;
     }
     if set_opt {
@@ -16525,10 +16796,20 @@ fn apply_shopt_nocasematch_depth(
 }
 
 fn apply_enable_printf(ws: &[String], mode: &mut DisableMode, is_cond: bool) {
-    apply_enable_printf_depth(ws, mode, is_cond, 0);
+    apply_enable_builtin_depth(ws, "printf", mode, is_cond, 0);
 }
 
-fn apply_enable_printf_depth(ws: &[String], mode: &mut DisableMode, is_cond: bool, depth: usize) {
+fn apply_enable_echo(ws: &[String], mode: &mut DisableMode, is_cond: bool) {
+    apply_enable_builtin_depth(ws, "echo", mode, is_cond, 0);
+}
+
+fn apply_enable_builtin_depth(
+    ws: &[String],
+    builtin_name: &str,
+    mode: &mut DisableMode,
+    is_cond: bool,
+    depth: usize,
+) {
     let peeled = peel_leading_kw(ws);
     let head = peeled.first().map(|w| basename(w)).unwrap_or("");
     if head == "eval" && peeled.len() > 1 {
@@ -16551,7 +16832,7 @@ fn apply_enable_printf_depth(ws: &[String], mode: &mut DisableMode, is_cond: boo
                     || redirs(&sseg).is_ok_and(|(_, r)| has_fallible_redir(&r));
                 if let Ok((sa, _)) = try_tokenize_seg(&sseg) {
                     if let Ok((_, s_ws)) = try_command_words_with_assigns(&sa) {
-                        apply_enable_printf_depth(&s_ws, mode, s_cond, depth + 1);
+                        apply_enable_builtin_depth(&s_ws, builtin_name, mode, s_cond, depth + 1);
                     }
                 }
             }
@@ -16564,7 +16845,7 @@ fn apply_enable_printf_depth(ws: &[String], mode: &mut DisableMode, is_cond: boo
     let mut disable = false;
     let mut print_or_load = false;
     let mut after_dd = false;
-    let mut has_printf = false;
+    let mut has_target = false;
     let mut i = 1usize;
     while i < peeled.len() {
         let w = peeled[i].as_str();
@@ -16591,12 +16872,12 @@ fn apply_enable_printf_depth(ws: &[String], mode: &mut DisableMode, is_cond: boo
             i += 1;
             continue;
         }
-        if w == "printf" {
-            has_printf = true;
+        if w == builtin_name {
+            has_target = true;
         }
         i += 1;
     }
-    if print_or_load || !has_printf {
+    if print_or_load || !has_target {
         return;
     }
     if disable {
@@ -16806,6 +17087,14 @@ fn compute_brace_subshell_flags(segs: &[(String, String)]) -> (Vec<usize>, Vec<u
 /// `command -p printf` still resolves shell builtins first in Bash/POSIX, so it is NOT classified
 /// as external-only.
 fn is_external_printf_call(raw_args: &[String], peeled_ws: &[String]) -> bool {
+    is_external_builtin_call(raw_args, peeled_ws, "printf")
+}
+
+fn is_external_echo_call(raw_args: &[String], peeled_ws: &[String]) -> bool {
+    is_external_builtin_call(raw_args, peeled_ws, "echo")
+}
+
+fn is_external_builtin_call(raw_args: &[String], peeled_ws: &[String], target: &str) -> bool {
     if peeled_ws.first().is_some_and(|w| w.contains('/')) {
         return true;
     }
@@ -16857,7 +17146,7 @@ fn is_external_printf_call(raw_args: &[String], peeled_ws: &[String]) -> bool {
         ) {
             return true;
         }
-        if b == "printf" {
+        if b == target {
             return clean.contains('/');
         }
         break;
@@ -16882,7 +17171,9 @@ struct SubshellSnapshot {
     shell_nounset: bool,
     shell_posix: bool,
     nocasematch: NocaseMode,
+    xpg_echo: NocaseMode,
     disabled_printf: DisableMode,
+    disabled_echo: DisableMode,
     opaque_abort_state: bool,
     cond_depth: usize,
     loop_depth: usize,
@@ -22947,6 +23238,9 @@ fn apply_bash_str_mod(
         let (raw_pat, raw_rep) = split_bash_subst(rest, matches!(mode, "prefix" | "suffix"));
         let rep = expand_bash_subst_rep(raw_rep, assigned)?;
         let resolved_pat = resolve_mod_vars(raw_pat, assigned)?;
+        if nocase && (!val.is_ascii() || !resolved_pat.is_ascii()) {
+            return None;
+        }
         if resolved_pat.is_empty() {
             return match mode {
                 "prefix" => Some(format!("{rep}{val}")),
@@ -23036,6 +23330,13 @@ fn apply_bash_str_mod(
         run_bash_pattern_dp(&one, 0, at, &mut dp, &mut next, false, steps)?;
         Some(dp[1])
     };
+    if ms.starts_with(['^', ',', '~']) || matches!(ms, "@L" | "@U" | "@u") {
+        // Non-ASCII case conversion in Bash depends on 1:1 glibc `towupper`/`towlower` and active
+        // locale (`LC_ALL=C` vs UTF-8), whereas Rust full Unicode folding expands e.g. `ß` -> `SS`.
+        if !val.is_ascii() {
+            return None;
+        }
+    }
     if let Some(pat) = ms.strip_prefix("^^") {
         let atoms = if pat.is_empty() {
             None
@@ -23543,6 +23844,7 @@ fn printf_render_pass(
     pass: PrintfPass,
     flag_gnu_esc: bool,
     truncate_at_nul: bool,
+    gnu_external: bool,
 ) -> (String, bool) {
     let fchars: Vec<char> = fmt.chars().collect();
     let mut byte_offsets: Vec<usize> = fmt.char_indices().map(|(b, _)| b).collect();
@@ -23604,10 +23906,19 @@ fn printf_render_pass(
                 // Decode backslash escapes in the SAME pass as `%` specifiers so `\x25.0s` /
                 // `\045.0s` / `\u0025.0s` emit a literal `%` and NEVER consume arguments.
                 // Cross-shell divergent escapes (`\x`, `\u`, `\U`, `\e`, `\E`, `\"`, `\'`, `\?`)
-                // fail closed on `AltMark` whenever `flag_gnu_esc` is true.
-                let (emitted, next_pos, _, is_gnu) =
-                    decode_one_escape_bytes(&fchars, pos, EscapeMode::PrintfFmt, true);
-                if is_gnu && flag_gnu_esc {
+                // fail closed on `AltMark` whenever `flag_gnu_esc` is true. In external GNU
+                // `/usr/bin/printf`, `\c` in the format string halts output immediately.
+                let fmt_mode = if gnu_external {
+                    EscapeMode::GnuPrintfFmt
+                } else {
+                    EscapeMode::PrintfFmt
+                };
+                let (emitted, next_pos, fmt_stop, is_gnu) =
+                    decode_one_escape_bytes(&fchars, pos, fmt_mode, true);
+                if fmt_stop {
+                    return finalize(out, need_alt, has_unrecognized_percent);
+                }
+                if is_gnu && flag_gnu_esc && !gnu_external {
                     need_alt = true;
                     if pass == PrintfPass::AltMark {
                         out.extend_from_slice(UNRESOLVED.as_bytes());
@@ -23644,6 +23955,9 @@ fn printf_render_pass(
             }
             let slice = &fmt[byte_offsets[pos]..];
             let Some(caps) = printf_spec_re().captures(slice) else {
+                if gnu_external {
+                    return finalize(out, true, false);
+                }
                 has_unrecognized_percent = true;
                 need_alt = true;
                 out.push(b'%');
@@ -23770,7 +24084,30 @@ fn printf_render_pass(
                 (None, false)
             };
 
+            if gnu_external && time_fmt_opt.is_none() {
+                let gnu_rejects_spec = has_len_mod
+                    || match conv {
+                        'b' | 'q' => !flags.is_empty() || has_width || !prec.is_empty(),
+                        'c' => flags.bytes().any(|b| b != b'-') || !prec.is_empty(),
+                        's' => flags.bytes().any(|b| b != b'-'),
+                        'd' | 'i' | 'u' => {
+                            flags.contains('#') || flags.contains('\'') || flags.contains('I')
+                        }
+                        'o' | 'x' | 'X' => flags.contains('\'') || flags.contains('I'),
+                        _ => false,
+                    };
+                if gnu_rejects_spec {
+                    // GNU coreutils `/usr/bin/printf` prints only the prefix emitted before the
+                    // rejected conversion specification and exits 1 with no further stdout.
+                    return finalize(out, need_alt, false);
+                }
+            }
+
             let rendered_piece = if let Some(time_fmt) = time_fmt_opt {
+                if gnu_external {
+                    // GNU `/usr/bin/printf` rejects Bash's `%(...)T` extension immediately.
+                    return finalize(out, need_alt, false);
+                }
                 let _ = take();
                 let (mut t, tf_unsure) = render_strftime_fmt(time_fmt);
                 let sized_directive = (cut.is_some() || has_width) && time_fmt.contains('%');
@@ -23805,17 +24142,21 @@ fn printf_render_pass(
                     's' | 'b' | 'c' | 'q' => {
                         let (mut t, had_nul, b_stopped, had_gnu_esc, had_invalid_utf8) =
                             if conv == 'b' {
-                                let info = decode_escapes_info(
-                                    &arg,
-                                    EscapeMode::PercentB,
-                                    true,
-                                    truncate_at_nul,
-                                );
+                                let b_mode = if gnu_external {
+                                    EscapeMode::GnuPercentB
+                                } else {
+                                    EscapeMode::PercentB
+                                };
+                                let info = decode_escapes_info(&arg, b_mode, true, truncate_at_nul);
                                 (
                                     info.text,
                                     info.had_nul,
                                     info.stopped,
-                                    info.had_gnu_esc,
+                                    if gnu_external {
+                                        false
+                                    } else {
+                                        info.had_gnu_esc
+                                    },
                                     info.had_invalid_utf8,
                                 )
                             } else if conv == 'q' {
@@ -23861,7 +24202,10 @@ fn printf_render_pass(
                         // `%#s`, `%'s`, `%I5s`, `%05b`, `%05c`) or precision on `%c`/`%q`
                         // (`%.2c`, `%.2q`), printing only the prefix before the specifier.
                         let bad_str_flag = flags.bytes().any(|b| b != b'-')
-                            || (matches!(conv, 'c' | 'q') && cut.is_some());
+                            || (matches!(conv, 'c' | 'q') && cut.is_some())
+                            || (gnu_external
+                                && matches!(conv, 'b' | 'q')
+                                && (!flags.is_empty() || has_width || !prec.is_empty()));
                         if unread_prec
                             || unread_width
                             || q_ambig
@@ -24082,7 +24426,16 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
         },
         false,
         true,
+        false,
     )
+}
+
+#[derive(Clone, Copy, Default)]
+struct EchoPrintfOpts {
+    include_dash_flags: bool,
+    is_external: bool,
+    posix_xpg_echo: bool,
+    posix_correct_ext_echo: bool,
 }
 
 /// Compute stdout variants for `echo` and `printf` without concatenating incompatible
@@ -24090,11 +24443,11 @@ fn printf_render(fmt: &str, args: &[String], mark: bool) -> (String, bool) {
 /// the next statement in a `{ ...; } | bash` group).
 fn echo_data_outputs_mode(
     ws: &[String],
-    include_dash_flags: bool,
-    is_external_printf: bool,
+    opts: EchoPrintfOpts,
 ) -> Option<(Vec<(String, bool)>, bool)> {
     let head = ws.first().map(|w| basename(w)).unwrap_or("");
-    let mut rest = if ws.len() > 1 { &ws[1..] } else { &ws[0..0] };
+    let orig_rest = if ws.len() > 1 { &ws[1..] } else { &ws[0..0] };
+    let mut rest = orig_rest;
     if head == "echo" {
         let dash_has_n = rest.first().map(String::as_str) == Some("-n");
         let dash_rest = if dash_has_n { &rest[1..] } else { rest };
@@ -24114,10 +24467,16 @@ fn echo_data_outputs_mode(
         let raw = rest.join(" ").replace(QNL, "\n");
         let mut outs: Vec<(String, bool)> = Vec::new();
         let mut blind = false;
+        let push_uniq = |outs: &mut Vec<(String, bool)>, s: String, arm: bool| {
+            if !outs.iter().any(|(existing, _)| existing == &s) {
+                outs.push((s, arm));
+            }
+        };
         match interpret_e {
             Some(true) => {
                 // Bash `echo -e` decodes octal ONLY with a leading `0` (`\0NNN`), leaving `\43`
-                // literal.
+                // literal. External GNU `/usr/bin/echo -e` (including `env echo -e` and
+                // `enable -n echo; echo -e`) ALSO decodes `\NNN` without a leading `0` (e.g. `\12`).
                 let info = decode_escapes_info(&raw, EscapeMode::BashEchoE, true, false);
                 let mut rendered = info.text;
                 if !has_n && !info.stopped {
@@ -24125,13 +24484,25 @@ fn echo_data_outputs_mode(
                 }
                 if info.had_invalid_utf8 {
                     blind = true;
-                    outs.push((UNRESOLVED.to_string(), false));
+                    push_uniq(&mut outs, UNRESOLVED.to_string(), false);
                 }
-                outs.push((rendered, true));
+                push_uniq(&mut outs, rendered, true);
+                if opts.is_external || ws.first().is_some_and(|w| w.contains('/')) {
+                    let gnu_info = decode_escapes_info(&raw, EscapeMode::PercentB, true, false);
+                    let mut gnu_rendered = gnu_info.text;
+                    if !has_n && !gnu_info.stopped {
+                        gnu_rendered.push('\n');
+                    }
+                    if gnu_info.had_invalid_utf8 {
+                        blind = true;
+                        push_uniq(&mut outs, UNRESOLVED.to_string(), false);
+                    }
+                    push_uniq(&mut outs, gnu_rendered, true);
+                }
             }
             Some(false) => {
                 let rendered = if has_n { raw } else { format!("{raw}\n") };
-                outs.push((rendered, true));
+                push_uniq(&mut outs, rendered, true);
             }
             None => {
                 let lit = if has_n {
@@ -24139,7 +24510,7 @@ fn echo_data_outputs_mode(
                 } else {
                     format!("{raw}\n")
                 };
-                outs.push((lit.clone(), true));
+                push_uniq(&mut outs, lit.clone(), true);
                 if raw.contains('\\') {
                     // POSIX `/bin/dash` `echo` and Bash `shopt -s xpg_echo` decode escapes even
                     // without `-e` (`\0NNN`, `\NNN`, `\xHH`, `\c`); keep each as a separate
@@ -24149,40 +24520,71 @@ fn echo_data_outputs_mode(
                     if !has_n && !info_b.stopped {
                         dec_b.push('\n');
                     }
-                    if dec_b != lit {
-                        outs.push((dec_b.clone(), true));
-                    }
+                    push_uniq(&mut outs, dec_b, true);
                     let info_3 = decode_escapes_info(&raw, EscapeMode::PrintfFmt, true, false);
                     let mut dec_3 = info_3.text;
                     if !has_n {
                         dec_3.push('\n');
                     }
-                    if dec_3 != lit && dec_3 != dec_b {
-                        outs.push((dec_3, true));
-                    }
+                    push_uniq(&mut outs, dec_3, true);
                     let info_dash = decode_escapes_info(&raw, EscapeMode::PercentB, false, false);
                     let mut dec_dash = info_dash.text;
                     if !has_n && !info_dash.stopped {
                         dec_dash.push('\n');
                     }
-                    if !outs.iter().any(|(s, _)| s == &dec_dash) {
-                        outs.push((dec_dash, true));
-                    }
+                    push_uniq(&mut outs, dec_dash, true);
                     if info_b.had_invalid_utf8
                         || info_3.had_invalid_utf8
                         || info_dash.had_invalid_utf8
                     {
                         blind = true;
-                        outs.push((UNRESOLVED.to_string(), false));
+                        push_uniq(&mut outs, UNRESOLVED.to_string(), false);
                     }
                 }
             }
+        }
+        // In GNU Bash when BOTH `posix` (`--posix`/`set -o posix`/`SHELLOPTS=posix`/
+        // `POSIXLY_CORRECT=1`) AND `xpg_echo` (`-O xpg_echo`/`shopt -s xpg_echo`/`BASHOPTS=xpg_echo`)
+        // are active, `echo` prints `-n`/`-e`/`-E` literally (emitting the trailing newline) and
+        // still interprets backslash escapes.
+        if opts.posix_xpg_echo && rest.len() != orig_rest.len() {
+            let px_raw = orig_rest.join(" ").replace(QNL, "\n");
+            let px_info = decode_escapes_info(&px_raw, EscapeMode::BashEchoE, true, false);
+            let mut px_out = px_info.text;
+            if !px_info.stopped {
+                px_out.push('\n');
+            }
+            if px_info.had_invalid_utf8 {
+                blind = true;
+                push_uniq(&mut outs, UNRESOLVED.to_string(), false);
+            }
+            push_uniq(&mut outs, px_out, true);
+        }
+        // In GNU coreutils `/usr/bin/echo` under `POSIXLY_CORRECT=1`, any leading option other
+        // than `-n` (`-e`, `-E`, `-en`, `-ne`, etc.) is printed literally AND escapes (`\c`, `\12`,
+        // `\012`, `\n`) are still decoded.
+        if (opts.posix_correct_ext_echo
+            || (opts.posix_xpg_echo && ws.first().is_some_and(|w| w.contains('/'))))
+            && !dash_has_n
+            && rest.len() != orig_rest.len()
+        {
+            let ext_raw = orig_rest.join(" ").replace(QNL, "\n");
+            let ext_info = decode_escapes_info(&ext_raw, EscapeMode::PercentB, true, false);
+            let mut ext_out = ext_info.text;
+            if !ext_info.stopped {
+                ext_out.push('\n');
+            }
+            if ext_info.had_invalid_utf8 {
+                blind = true;
+                push_uniq(&mut outs, UNRESOLVED.to_string(), false);
+            }
+            push_uniq(&mut outs, ext_out, true);
         }
         // POSIX `/bin/dash` `echo` ONLY peels a single leading `-n` — flags like `-e`, `-E`, `-en`,
         // `-ne`, or a second `-n` are printed literally, escapes are still decoded, and `-en` STILL
         // emits a trailing newline. Emit the `/bin/dash` output as an independent variant whenever
         // flag peeling diverged from Dash.
-        if include_dash_flags && rest.len() != dash_rest.len() {
+        if opts.include_dash_flags && rest.len() != dash_rest.len() {
             let dash_raw = dash_rest.join(" ").replace(QNL, "\n");
             let dash_info = decode_escapes_info(&dash_raw, EscapeMode::PercentB, false, false);
             let mut dash_out = dash_info.text;
@@ -24191,18 +24593,13 @@ fn echo_data_outputs_mode(
             }
             if dash_info.had_invalid_utf8 {
                 blind = true;
-                if !outs.iter().any(|(s, _)| s == UNRESOLVED) {
-                    outs.push((UNRESOLVED.to_string(), false));
-                }
+                push_uniq(&mut outs, UNRESOLVED.to_string(), false);
             }
-            if !outs.iter().any(|(s, _)| s == &dash_out) {
-                outs.push((dash_out, true));
-            }
+            push_uniq(&mut outs, dash_out, true);
         }
         Some((outs, blind))
     } else if head == "printf" {
-        let orig_rest = rest;
-        let is_ext = is_external_printf || ws.first().is_some_and(|w| w.contains('/'));
+        let is_ext = opts.is_external || ws.first().is_some_and(|w| w.contains('/'));
         let is_valid_v_target = |t: &str| -> bool {
             if is_ident(t) {
                 return true;
@@ -24265,28 +24662,63 @@ fn echo_data_outputs_mode(
                 break;
             }
         }
-        let render_printf_slice = |slice: &[String]| -> (Vec<(String, bool)>, bool) {
+        let render_printf_slice = |slice: &[String],
+                                   gnu_ext: bool|
+         -> (Vec<(String, bool)>, bool) {
             if let Some((fmt, args)) = slice.split_first() {
+                let mut outs: Vec<(String, bool)> = Vec::new();
+                let mut has_unresolved = false;
+                let mut push_out = |s: String, arm: bool| {
+                    if !outs.iter().any(|(existing, _)| existing == &s) {
+                        outs.push((s, arm));
+                    }
+                };
+                if gnu_ext {
+                    // Primary pass: exact GNU coreutils `/usr/bin/printf` semantics
+                    // (`\c` halts in format string, `%b` decodes `\"`, strict spec flags/width/
+                    // precision abort immediately leaving accumulated prefix).
+                    let (gnu_raw, gnu_need_alt) =
+                        printf_render_pass(fmt, args, PrintfPass::Base0Cut, true, false, true);
+                    let gnu_primary = gnu_raw.replace(QNL, "\n");
+                    has_unresolved |= gnu_primary.contains(UNRESOLVED);
+                    push_out(gnu_primary, true);
+                    if gnu_need_alt {
+                        let gnu_alt =
+                            printf_render_pass(fmt, args, PrintfPass::AltMark, true, false, true)
+                                .0
+                                .replace(QNL, "\n");
+                        if gnu_alt == UNRESOLVED {
+                            return (vec![(UNRESOLVED.to_string(), false)], true);
+                        }
+                        has_unresolved |= gnu_alt.contains(UNRESOLVED);
+                        push_out(gnu_alt, true);
+                    }
+                    // Secondary pass: Bash/BSD-compatible external printf output if distinct.
+                    let (bash_raw, _) =
+                        printf_render_pass(fmt, args, PrintfPass::Base0Cut, true, false, false);
+                    let bash_primary = bash_raw.replace(QNL, "\n");
+                    if !bash_primary.contains(UNRESOLVED) {
+                        push_out(bash_primary, true);
+                    }
+                    return (outs, has_unresolved);
+                }
                 let (raw_primary, need_alt) =
-                    printf_render_pass(fmt, args, PrintfPass::Base0Cut, true, false);
+                    printf_render_pass(fmt, args, PrintfPass::Base0Cut, true, false, false);
                 let primary = raw_primary.replace(QNL, "\n");
-                let mut has_unresolved = primary.contains(UNRESOLVED);
+                has_unresolved |= primary.contains(UNRESOLVED);
+                push_out(primary, true);
                 if need_alt {
-                    let alt = printf_render_pass(fmt, args, PrintfPass::AltMark, true, false)
-                        .0
-                        .replace(QNL, "\n");
+                    let alt =
+                        printf_render_pass(fmt, args, PrintfPass::AltMark, true, false, false)
+                            .0
+                            .replace(QNL, "\n");
                     if alt == UNRESOLVED {
                         return (vec![(UNRESOLVED.to_string(), false)], true);
                     }
                     has_unresolved |= alt.contains(UNRESOLVED);
-                    let mut outs = vec![(primary.clone(), true)];
-                    if alt != primary {
-                        outs.push((alt, true));
-                    }
-                    (outs, has_unresolved)
-                } else {
-                    (vec![(primary, true)], has_unresolved)
+                    push_out(alt, true);
                 }
+                (outs, has_unresolved)
             } else {
                 (vec![(String::new(), true)], false)
             }
@@ -24301,7 +24733,7 @@ fn echo_data_outputs_mode(
                 outs.push((UNRESOLVED.to_string(), false));
                 return Some((outs, true));
             }
-            let (ext_outs, ext_blind) = render_printf_slice(orig_rest);
+            let (ext_outs, ext_blind) = render_printf_slice(orig_rest, true);
             for (t, a) in ext_outs {
                 if !outs.iter().any(|(existing, _)| existing == &t) {
                     outs.push((t, a));
@@ -24309,22 +24741,15 @@ fn echo_data_outputs_mode(
             }
             Some((outs, ext_blind))
         } else {
-            Some(render_printf_slice(rest))
+            Some(render_printf_slice(rest, is_ext))
         }
     } else {
         None
     }
 }
 
-fn echo_data_outputs_ext(
-    ws: &[String],
-    is_external_printf: bool,
-) -> Option<(Vec<(String, bool)>, bool)> {
-    echo_data_outputs_mode(ws, true, is_external_printf)
-}
-
-fn echo_data_ext(ws: &[String], is_external_printf: bool) -> Option<String> {
-    let (outs, blind) = echo_data_outputs_mode(ws, false, is_external_printf)?;
+fn echo_data(ws: &[String]) -> Option<String> {
+    let (outs, blind) = echo_data_outputs_mode(ws, EchoPrintfOpts::default())?;
     if blind || outs.iter().any(|(t, _)| t.contains(UNRESOLVED)) {
         return None;
     }
@@ -24333,10 +24758,6 @@ fn echo_data_ext(ws: &[String], is_external_printf: bool) -> Option<String> {
         .map(|(t, _)| t.trim_end_matches('\n').to_string())
         .collect();
     Some(joined.join("\n"))
-}
-
-fn echo_data(ws: &[String]) -> Option<String> {
-    echo_data_ext(ws, false)
 }
 
 fn redirs(seg: &str) -> Result<(Vec<String>, RedirList), String> {
@@ -24550,6 +24971,7 @@ fn argv_line(arr: &[Value]) -> Result<(String, ShellFeedOpts), String> {
                 ShellFeedOpts {
                     posix: is_posix_shell_head(basename(&argv[0])) || inv.posix,
                     nocasematch: inv.nocasematch,
+                    xpg_echo: inv.xpg_echo,
                     errexit: inv.errexit,
                     nounset: inv.nounset,
                     allexport: false,
@@ -24683,6 +25105,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
                     let (line, opts) = argv_line(arr)?;
                     argv_opts.posix |= opts.posix;
                     argv_opts.nocasematch |= opts.nocasematch;
+                    argv_opts.xpg_echo |= opts.xpg_echo;
                     argv_opts.errexit |= opts.errexit;
                     argv_opts.nounset |= opts.nounset;
                     ti.insert(ck.to_string(), Value::String(line));
@@ -24711,6 +25134,9 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     ctx.shell_nounset = argv_opts.nounset;
     if argv_opts.nocasematch {
         ctx.nocasematch = NocaseMode::On;
+    }
+    if argv_opts.xpg_echo {
+        ctx.xpg_echo = NocaseMode::On;
     }
     let raw_command = ctx.expand_braces(&cmd_val.replace('\r', "\n"));
 
