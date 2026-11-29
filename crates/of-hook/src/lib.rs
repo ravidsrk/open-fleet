@@ -1756,6 +1756,13 @@ mod tests {
             r#"a=("" ok safe); echo "${a[1]}""#,
             r#"a=(foo); read a <<< "bar"; echo "${a[0]}""#,
             r#"x=1; i=0; i=$x; s=xok; echo "${s:i}""#,
+            // Round-8 benign negative controls (must stay ALLOWED).
+            r#"/usr/bin/printf "%s\n" "echo ok" | bash"#,
+            r#"/usr/bin/printf "%q\n" ",""#,
+            r#"a=([0]=foo [0]+=bar); echo "${a[0]}""#,
+            r#"declare -i x=42; echo "$x""#,
+            r#"shopt -o -s errexit; echo safe"#,
+            r#"IFS=: read -r a b <<< "foo:bar"; echo "$a""#,
         ];
         for cmd in benign {
             assert_eq!(
@@ -2221,6 +2228,35 @@ mod tests {
             r#"export p=x; env -S "-" bash -c 'git "${p:+status}push" --force origin main'"#,
             r#"export p=x; env -S "- bash -c 'git \${p:+status}push --force origin main'""#,
             r#"export p=x; source <(echo "export -n p"); bash -c 'git "${p:+status}push" --force origin main'"#,
+            // Round-8 regressions: external `/usr/bin/printf` & `env printf` `-v`/`-a`/invalid flags,
+            // fallible redirections in groups & on `export`, `shopt -o -s/-u errexit|allexport`,
+            // `dash` `set -z`, bad parameter substitution (`${1a}`, `${a[}`), persisted `declare -A`,
+            // compound `[0]+=` & ANSI-C `$'...'`, `declare -i` octal/`+1`, `${u:x=1}` slice arith
+            // side effects, and `IFS=: read` trailing-delimiter trimming.
+            r#"/usr/bin/printf "-v\ngit push --force origin main\n" | bash"#,
+            r#"/usr/bin/printf "-a\ngit push --force origin main\n" | bash"#,
+            r#"env printf "-v\ngit push --force origin main\n" | bash"#,
+            r#"env printf "-a\ngit push --force origin main\n" | bash"#,
+            r#"{ /usr/bin/printf "echo hi ; %05s# " a; printf "git push --force origin main\n"; } | bash"#,
+            r#"{ printf "echo ok # " </nonexistent_qa_file; printf "git push --force origin main\n"; } | bash"#,
+            r#"{ printf "echo ok # " <&9; printf "git push --force origin main\n"; } | bash"#,
+            r#"{ ( shopt -o -s errexit; false; printf "echo ok # " ); printf "git push --force origin main\n"; } | bash"#,
+            r#"{ ( shopt -os errexit; false; printf "echo ok # " ); printf "git push --force origin main\n"; } | bash"#,
+            r#"{ ( : "${1a}"; printf "echo ok # " ); printf "git push --force origin main\n"; } | bash"#,
+            r#"{ ( : "${a[}"; printf "echo ok # " ); printf "git push --force origin main\n"; } | bash"#,
+            r#"sh -c '{ ( set -z; printf "echo ok # " ); printf "git push --force origin main\n"; } | sh'"#,
+            r#"declare -A a; a=(0 status 1 push); git "${a[1]}" --force origin main"#,
+            r#"a=([0]=x [0]+=push); git "${a[0]#x}" --force origin main"#,
+            r#"a=($'x\')' push); git "${a[1]}" --force origin main"#,
+            r#"declare -i x=010; cmd="8git push --force origin main"; eval "${cmd#$x}""#,
+            r#"declare -i x=+1; cmd="1git push --force origin main"; eval "${cmd#$x}""#,
+            r#"declare -i x; x=010; cmd="8git push --force origin main"; eval "${cmd#$x}""#,
+            r#"x=0; : "${u:x=1}"; cmd="1git push --force origin main"; eval "${cmd#$x}""#,
+            r#"x=0; : "${u:0:x=1}"; cmd="1git push --force origin main"; eval "${cmd#$x}""#,
+            r#"set -a; shopt -o -u allexport; p="git push --force origin main"; bash -c 'cmd="echo ok; git push --force origin main"; eval "${cmd%$p}"'"#,
+            r#"export p="git push --force origin main" </nonexistent_qa_file; bash -c 'cmd="echo ok; git push --force origin main"; eval "${cmd%$p}"'"#,
+            r#"IFS=: read x <<< "push:"; cmd="pushgit push --force origin main"; eval "${cmd#$x}""#,
+            r#"a=(status); read a <<< "  push  "; git "${a[0]}" --force origin main"#,
         ];
         for cmd in attacks {
             assert_eq!(
@@ -2382,6 +2418,21 @@ mod tests {
             r#"a=([8]=echo); a[010]=tee; "${a[8]}" /tmp/ro_check <<< x"#,
             r#"a=(echo); read a <<< "tee"; "${a[0]}" /tmp/ro_check <<< x"#,
             r#"export p=x; source <(echo "export -n p"); bash -c '"${p:+echo}"tee /tmp/ro_check <<< x'"#,
+            // Round-8 RO parity checks.
+            r#"/usr/bin/printf "-v\ntee /tmp/ro_check <<< x\n" | bash"#,
+            r#"env printf "-a\ntee /tmp/ro_check <<< x\n" | bash"#,
+            r#"{ /usr/bin/printf "echo hi ; %05s# " a; printf "tee /tmp/ro_check <<< x\n"; } | bash"#,
+            r#"{ printf "echo ok # " </nonexistent_qa_file; printf "tee /tmp/ro_check <<< x\n"; } | bash"#,
+            r#"{ printf "echo ok # " <&9; printf "tee /tmp/ro_check <<< x\n"; } | bash"#,
+            r#"{ ( shopt -o -s errexit; false; printf "echo ok # " ); printf "tee /tmp/ro_check <<< x\n"; } | bash"#,
+            r#"{ ( : "${1a}"; printf "echo ok # " ); printf "tee /tmp/ro_check <<< x\n"; } | bash"#,
+            r#"sh -c '{ ( set -z; printf "echo ok # " ); printf "tee /tmp/ro_check <<< x\n"; } | sh'"#,
+            r#"declare -A a; a=(0 echo 1 tee); "${a[1]}" /tmp/ro_check <<< x"#,
+            r#"a=([0]=x [0]+=tee); "${a[0]#x}" /tmp/ro_check <<< x"#,
+            r#"declare -i x=010; cmd="8tee /tmp/ro_check <<< x"; eval "${cmd#$x}""#,
+            r#"x=0; : "${u:x=1}"; cmd="1tee /tmp/ro_check <<< x"; eval "${cmd#$x}""#,
+            r#"set -a; shopt -o -u allexport; p="tee /tmp/ro_check <<< x"; bash -c 'cmd="echo ok; tee /tmp/ro_check <<< x"; eval "${cmd%$p}"'"#,
+            r#"export p="tee /tmp/ro_check <<< x" </nonexistent_qa_file; bash -c 'cmd="echo ok; tee /tmp/ro_check <<< x"; eval "${cmd%$p}"'"#,
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
