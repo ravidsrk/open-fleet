@@ -289,6 +289,16 @@ pub fn check_bash_write_target(
         return Ok(());
     };
     if !target.starts_with('/') {
+        if target.split('/').any(|seg| seg == "..") {
+            let bound_real = fs::canonicalize(bound).unwrap_or_else(|_| bound.to_path_buf());
+            let cwd_real = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let eff_cwd = if cwd_real == bound_real || cwd_real.starts_with(&bound_real) {
+                cwd
+            } else {
+                bound
+            };
+            return check_bash_single(target, bound, eff_cwd);
+        }
         return Ok(());
     }
     if has_glob_meta(target) {

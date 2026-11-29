@@ -243,6 +243,42 @@ pub(crate) fn launcher_spec(head: &str) -> Option<(&'static str, &'static [&'sta
             0,
         )),
         "nsenter" => Some(("tSG", &["--target", "--setuid", "--setgid"], 0)),
+        "prlimit" => Some(("p", &["--pid", "--output", "--sort"], 0)),
+        "linux32" | "linux64" | "i386" | "x86_64" | "uname26" | "eatmydata" | "unbuffer"
+        | "dumb-init" => Some(("", &[], 0)),
+        "gosu" | "su-exec" => Some(("", &[], 1)),
+        "tini" => Some(("el", &[], 0)),
+        "setpriv" => Some((
+            "",
+            &[
+                "--reuid",
+                "--regid",
+                "--groups",
+                "--inh-caps",
+                "--ambient-caps",
+                "--bounding-set",
+                "--securebits",
+                "--apparmor-profile",
+                "--selinux-label",
+            ],
+            0,
+        )),
+        "rlwrap" => Some((
+            "aAbcCDfFgGhHiklLmMnoOpPqQrRsStvwWy",
+            &[
+                "--command-name",
+                "--file",
+                "--history-filename",
+                "--prompt-colour",
+                "--substitute-prompt",
+            ],
+            0,
+        )),
+        "ltrace" => Some((
+            "abcefgilnopsuwxST",
+            &["--config", "--debug", "--output", "--attach", "--library"],
+            0,
+        )),
         "strace" => Some((
             "eopsuEabIOPSXU",
             &[
@@ -2311,7 +2347,11 @@ pub(crate) fn is_sed_in_place_long(word: &str) -> bool {
     !name.is_empty() && "in-place".starts_with(name)
 }
 
-fn sed_long_opt_prefix(word: &str, canonical: &str, min_len: usize) -> (bool, Option<String>) {
+pub(crate) fn long_opt_prefix(
+    word: &str,
+    canonical: &str,
+    min_len: usize,
+) -> (bool, Option<String>) {
     let Some(after) = word.strip_prefix("--") else {
         return (false, None);
     };
@@ -2339,7 +2379,7 @@ pub(crate) fn sed_scripts(rest: &[String]) -> Vec<String> {
             continue;
         }
         if !end_opts && w.starts_with("--") {
-            let (is_expr, eq_expr) = sed_long_opt_prefix(w, "expression", 1);
+            let (is_expr, eq_expr) = long_opt_prefix(w, "expression", 1);
             if is_expr {
                 saw_script_flag = true;
                 if let Some(val) = eq_expr {
@@ -2351,7 +2391,7 @@ pub(crate) fn sed_scripts(rest: &[String]) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            let (is_file, eq_file) = sed_long_opt_prefix(w, "file", 2);
+            let (is_file, eq_file) = long_opt_prefix(w, "file", 2);
             if is_file {
                 saw_script_flag = true;
                 if eq_file.is_none() && i + 1 < rest.len() {
@@ -2360,7 +2400,7 @@ pub(crate) fn sed_scripts(rest: &[String]) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            let (is_ll, eq_ll) = sed_long_opt_prefix(w, "line-length", 1);
+            let (is_ll, eq_ll) = long_opt_prefix(w, "line-length", 1);
             if is_ll {
                 if eq_ll.is_none() && i + 1 < rest.len() {
                     i += 1;
@@ -2401,6 +2441,74 @@ pub(crate) fn sed_scripts(rest: &[String]) -> Vec<String> {
         break;
     }
     scripts
+        .into_iter()
+        .map(|s| s.replace(QNL, "\n").replace(QCR, "\r"))
+        .collect()
+}
+
+pub(crate) fn sed_script_files(rest: &[String]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if w == "--" {
+            break;
+        }
+        if w.starts_with("--") {
+            let (is_file, eq_file) = long_opt_prefix(w, "file", 2);
+            if is_file {
+                if let Some(val) = eq_file {
+                    if !val.is_empty() {
+                        files.push(val);
+                    }
+                } else if i + 1 < rest.len() {
+                    i += 1;
+                    files.push(rest[i].clone());
+                }
+                i += 1;
+                continue;
+            }
+            let (is_expr, eq_expr) = long_opt_prefix(w, "expression", 1);
+            if is_expr {
+                if eq_expr.is_none() && i + 1 < rest.len() {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            let (is_ll, eq_ll) = long_opt_prefix(w, "line-length", 1);
+            if is_ll {
+                if eq_ll.is_none() && i + 1 < rest.len() {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if w.starts_with('-') && w.len() > 1 {
+            for (byte_idx, flag) in w[1..].char_indices() {
+                if matches!(flag, 'e' | 'f' | 'l') {
+                    let after = 1 + byte_idx + flag.len_utf8();
+                    let mut operand = w[after..].to_string();
+                    if operand.is_empty() && i + 1 < rest.len() {
+                        i += 1;
+                        operand = rest[i].clone();
+                    }
+                    if flag == 'f' && !operand.is_empty() {
+                        files.push(operand);
+                    }
+                    break;
+                }
+                if flag == 'i' {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    files
 }
 
 pub(crate) fn sed_w_targets(script: &str) -> Vec<String> {
@@ -2739,6 +2847,52 @@ pub(crate) fn plain_words(
             let (peeled, stopped) = peel_sudo(&ws);
             if stopped {
                 return Ok(ws);
+            }
+            ws = peeled;
+        } else if extended && head == "setarch" {
+            let (mut peeled, stopped) = peel_launcher(&ws, "", &[], 0);
+            if stopped {
+                return Ok(ws);
+            }
+            if peeled.first().is_some_and(|w| {
+                matches!(
+                    w.as_str(),
+                    "x86_64"
+                        | "linux32"
+                        | "linux64"
+                        | "i386"
+                        | "i486"
+                        | "i586"
+                        | "i686"
+                        | "aarch64"
+                        | "arm64"
+                        | "arm"
+                        | "armel"
+                        | "armhf"
+                        | "armv7l"
+                        | "ppc64"
+                        | "ppc64le"
+                        | "s390x"
+                        | "riscv64"
+                        | "uname26"
+                )
+            }) {
+                peeled = peeled[1..].to_vec();
+                let (p2, st2) = peel_launcher(
+                    &{
+                        let mut tmp = Vec::with_capacity(1 + peeled.len());
+                        tmp.push("setarch".to_string());
+                        tmp.extend(peeled);
+                        tmp
+                    },
+                    "",
+                    &[],
+                    0,
+                );
+                if st2 {
+                    return Ok(ws);
+                }
+                peeled = p2;
             }
             ws = peeled;
         } else if let Some(op_flags) = wrapper_operands(&head) {
@@ -3216,6 +3370,54 @@ pub fn git_bodies(rest: &[String]) -> Vec<String> {
             } else if !cmd.is_empty() {
                 out.push(shlex_join(cmd));
             }
+        }
+    } else if matches!(
+        sub,
+        "ls-remote" | "clone" | "fetch" | "pull" | "push" | "archive" | "upload-pack"
+    ) {
+        let mut k = 0;
+        while k < args.len() {
+            let w = args[k].as_str();
+            if w == "--" {
+                break;
+            }
+            if let Some(after) = w.strip_prefix("--") {
+                let (name, eq_val) = match after.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (after, None),
+                };
+                let is_exec_opt = (name.len() >= 8 && "upload-pack".starts_with(name))
+                    || (name.len() >= 9 && "receive-pack".starts_with(name))
+                    || (matches!(sub, "archive" | "push")
+                        && name.len() >= 2
+                        && "exec".starts_with(name));
+                if is_exec_opt {
+                    if let Some(val) = eq_val {
+                        if !val.is_empty() {
+                            out.push(val.to_string());
+                        }
+                    } else if k + 1 < args.len() {
+                        k += 1;
+                        if !args[k].is_empty() {
+                            out.push(args[k].clone());
+                        }
+                    }
+                }
+            } else if matches!(sub, "ls-remote" | "clone")
+                && (w == "-u" || (w.starts_with("-u") && w.len() > 2 && !w.starts_with("--")))
+            {
+                if w == "-u" && k + 1 < args.len() {
+                    k += 1;
+                    if !args[k].is_empty() {
+                        out.push(args[k].clone());
+                    }
+                } else if let Some(val) = w.strip_prefix("-u") {
+                    if !val.is_empty() {
+                        out.push(val.to_string());
+                    }
+                }
+            }
+            k += 1;
         }
     }
 
