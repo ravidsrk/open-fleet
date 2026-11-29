@@ -101,6 +101,7 @@ pub(crate) enum PeelMode {
 pub(crate) enum RedirFd {
     Num(String),
     Amp,
+    Var(String),
 }
 
 impl RedirFd {
@@ -1188,17 +1189,56 @@ fn match_redirect_op(chars: &[char], i: usize, target: bool) -> Option<(usize, S
     ];
     let n = chars.len();
     let mut op_start = i;
+    let mut var_fd: Option<String> = None;
     if !target {
-        while op_start < n && chars[op_start].is_ascii_digit() {
-            op_start += 1;
+        if op_start < n && chars[op_start] == '{' {
+            let mut k = op_start + 1;
+            let mut brace_valid = false;
+            if k < n && (chars[k].is_ascii_alphabetic() || chars[k] == '_') {
+                k += 1;
+                while k < n && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
+                    k += 1;
+                }
+                if k < n && chars[k] == '[' {
+                    let mut depth = 1usize;
+                    k += 1;
+                    while k < n && depth > 0 {
+                        match chars[k] {
+                            '[' => depth += 1,
+                            ']' => depth -= 1,
+                            ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' => break,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth == 0 && k < n && chars[k] == '}' {
+                        brace_valid = true;
+                    }
+                } else if k < n && chars[k] == '}' {
+                    brace_valid = true;
+                }
+            }
+            if brace_valid {
+                var_fd = Some(chars[op_start + 1..k].iter().collect());
+                op_start = k + 1;
+            }
+        } else {
+            while op_start < n && chars[op_start].is_ascii_digit() {
+                op_start += 1;
+            }
         }
     }
     for &op in OPS {
+        if var_fd.is_some() && op.starts_with('&') {
+            continue;
+        }
         let op_chars: Vec<char> = op.chars().collect();
         if op_start + op_chars.len() <= n && chars[op_start..op_start + op_chars.len()] == op_chars
         {
             let end = op_start + op_chars.len();
-            let fd = if op_start > i {
+            let fd = if let Some(v) = var_fd {
+                RedirFd::Var(v)
+            } else if op_start > i {
                 let digits: String = chars[i..op_start].iter().collect();
                 RedirFd::from_digits(&digits)
             } else if op.starts_with('&') {
