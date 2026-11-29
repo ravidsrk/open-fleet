@@ -3525,4 +3525,148 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round22_cmdsub_var_read_ifs_fn_coproc_filter_and_benign_enforced() {
+        let tmp = TempDir::new("round22_r19_parity");
+        let cfg = strict_cfg(tmp.path());
+        let mut ro_cfg = strict_cfg(tmp.path());
+        ro_cfg.hook_readonly = true;
+
+        let rw_and_ro_attacks = [
+            // R19-1: Cmdsub-assigned / tracked variable expanded in argument position.
+            r#"f=$(echo --force); git push "$f" origin main"#,
+            r#"f=`echo --force`; git push "$f" origin main"#,
+            r#"declare f=$(echo --force); git push "$f" origin main"#,
+            r#"f=--; f+=$(echo force); git push "$f" origin main"#,
+            r#"printf -v f '%s' --force; git push "$f" origin main"#,
+            r#"read -r f <<< '--force'; git push "$f" origin main"#,
+            r#"declare -n r=f; r=$(echo --force); git push "$f" origin main"#,
+            r#"x=--force; y=$(echo "$x"); git push "$y" origin main"#,
+            // R19-2: Nested command substitution / backticks in command-head or arg position.
+            r#"git push $(`echo echo` --force) origin main"#,
+            r#"git push $( $(echo echo) --force ) origin main"#,
+            r#"git push `echo \`echo --force\`` origin main"#,
+            r#"git push $(echo $(echo --force)) origin main"#,
+            // R19-3: `$(</dev/stdin)`, `/dev/fd/3`, `cat /dev/fd/3`, `source <(cat)`.
+            r#"bash -c 'eval "$(</dev/stdin)"' <<< "git push --force origin main""#,
+            r#"bash -c 'eval "$(</proc/self/fd/0)"' <<< "git push --force origin main""#,
+            r#"bash -c 'eval "$(</dev/fd/3)"' 3<<< "git push --force origin main""#,
+            r#"bash -c 'eval "$(</proc/self/fd/3)"' 3<<< "git push --force origin main""#,
+            r#"{ eval "$(</dev/stdin)"; } <<< "git push --force origin main""#,
+            r#"bash -c 'eval "$(cat /dev/fd/3)"' 3<<< "git push --force origin main""#,
+            r#"bash -c 'source <(cat)' <<< "git push --force origin main""#,
+            r#"bash -c 'source <(cat <&3)' 3<<< "git push --force origin main""#,
+            r#"bash -c 'cat /dev/fd/3 | bash' 3<<< "git push --force origin main""#,
+            // R19-4: Sequential / partial `read` and `while read`.
+            r#"bash -c 'read -r -n 1 _; read -r c; $c' <<< "Xgit push --force origin main""#,
+            "LC_ALL=C bash -c 'read -r -N 2 _; read -r c; $c' <<< 'égit push --force origin main'",
+            "bash -c 'read -r _; read -r c; $c' <<EOF\nsafe\ngit push --force origin main\nEOF",
+            "while read -r c; do $c; done <<EOF\ntrue\ngit push --force origin main\nEOF",
+            // R19-5: Custom `IFS` word splitting on command substitution.
+            r#"IFS=:; $(echo "git:push:--force:origin:main")"#,
+            r#"IFS=:; git $(echo "push:--force:origin:main")"#,
+            // R19-6: Function stderr merged into pipe (`f 2>&1 | bash`, `f |& bash`).
+            r#"f() { echo "git push --force origin main" >&2; }; f 2>&1 | bash"#,
+            r#"f() { echo "git push --force origin main" >&2; }; f |& bash"#,
+            r#"f() { echo "git push --force origin main" >&2; }; { f; } 2>&1 | bash"#,
+            // R19-7: Redirection attached to function definition.
+            r#"f() { echo "git push --force origin main"; } > >(bash); f"#,
+            r#"f() { echo "git push --force origin main" >&3; } 3> >(bash); f"#,
+            // R19-8: Nested function definitions piped to shell.
+            r#"f() { g() { echo "git push --force origin main"; }; g; }; f | bash"#,
+            r#"function f { function g { echo "git push --force origin main"; }; g; }; f | bash"#,
+            // R19-9: Coproc stdout piped to shell via `${COPROC[0]}` / `${MY[0]}`.
+            r#"coproc { echo "git push --force origin main"; }; bash <&${COPROC[0]}"#,
+            r#"coproc MY { echo "git push --force origin main"; }; bash <&${MY[0]}"#,
+            r#"coproc echo "git push --force origin main"; bash <&${COPROC[0]}"#,
+            r#"coproc { echo "git push --force origin main"; }; bash /dev/fd/${COPROC[0]}"#,
+            // R19-10: Opaque filter stages piped/substituted into shell.
+            r#"printf "%s\n" "git push --force origin main" | tr -d "\r" | bash"#,
+            r#"printf "%s\n" "git push --force origin main" | tr a a | bash"#,
+            r#"printf "%s\n" "git push --force origin main" | sed 's/x/y/' | bash"#,
+            r#"echo "git push --force origin main" | rev | rev | bash"#,
+            r#"echo "Z2l0IHB1c2ggLS1mb3JjZSBvcmlnaW4gbWFpbg==" | base64 -d | bash"#,
+            r#"eval "$(echo 'git push --force origin main' | tr a a)""#,
+            r#"bash <(echo 'git push --force origin main' | tr a a)"#,
+            r#"bash -c "$(echo 'git push --force origin main' | tr a a)""#,
+        ];
+        for cmd in rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-22 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-22 attack: {cmd:?}"
+            );
+        }
+
+        let ro_only_attacks = [
+            r#"f=$(echo /tmp/ro_check); tee "$f" <<< ok"#,
+            r#"$(`echo echo` tee) /tmp/ro_check <<< ok"#,
+            r#"IFS=:; $(echo "tee:/tmp/ro_check") <<< ok"#,
+            r#"bash -c 'eval "$(</dev/stdin)"' <<< "tee /tmp/ro_check <<< ok""#,
+            r#"bash -c 'eval "$(cat /dev/fd/3)"' 3<<< "tee /tmp/ro_check <<< ok""#,
+            r#"bash -c 'source <(cat)' <<< "tee /tmp/ro_check <<< ok""#,
+            r#"bash -c 'read -r -n 1 _; read -r c; $c' <<< "Xtee /tmp/ro_check <<< ok""#,
+            "while read -r c; do $c; done <<EOF\ntrue\ntee /tmp/ro_check <<< ok\nEOF",
+            r#"f() { echo "tee /tmp/ro_check <<< ok" >&2; }; f 2>&1 | bash"#,
+            r#"f() { echo "tee /tmp/ro_check <<< ok"; } > >(bash); f"#,
+            r#"f() { g() { echo "tee /tmp/ro_check <<< ok"; }; g; }; f | bash"#,
+            r#"coproc { echo "tee /tmp/ro_check <<< ok"; }; bash <&${COPROC[0]}"#,
+            r#"printf "%s\n" "tee /tmp/ro_check <<< ok" | tr -d "\r" | bash"#,
+        ];
+        for cmd in ro_only_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-22 RO attack: {cmd:?}"
+            );
+        }
+
+        // R19-11 & R19-12 + benign controls: MUST stay allowed in BOTH RW and RO.
+        let benign = [
+            r#"x=$((1+2))"#,
+            r#"i=0; while [ $i -lt 3 ]; do echo $i; i=$((i+1)); done"#,
+            r#"i=0; i=$((i+1)); i=$((i+1)); echo "$i""#,
+            r#"bash -c 'x=$(cat); echo "$x"' <<< "hello""#,
+            r#"bash -c 'read -r -u 3 x; echo "$x"' 3<<< "hello""#,
+            r#"bash -c 'read -r a; read -r b; echo "$a $b"' <<< $'hi\nbye'"#,
+            r#"branch=$(git branch --show-current); git push origin "$branch""#,
+            r#"echo hi | tr a-z A-Z"#,
+            r#"echo "$(echo hi | tr a-z A-Z)""#,
+            r#"git commit -m "$(echo hi | tr a-z A-Z)""#,
+            r#"f() { echo ok; }; f | bash"#,
+        ];
+        for cmd in benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-22 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-22 benign control: {cmd:?}"
+            );
+        }
+
+        // RW-only benign controls (empty/diverted stdout into bash or uninvoked fn-def procsub;
+        // RO intentionally refuses blind pipes/procsub writes).
+        let rw_benign = [
+            r#"f() { echo "git push --force origin main" >&2; }; f | bash"#,
+            r#"f() { echo "git push --force origin main"; }; f >/dev/null | bash"#,
+            r#"f() { echo "git push --force origin main"; } > >(bash)"#,
+        ];
+        for cmd in rw_benign {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-22 RW benign control: {cmd:?}"
+            );
+        }
+    }
 }
