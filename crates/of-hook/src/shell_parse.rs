@@ -12,7 +12,9 @@ use crate::shlex_util::{
     try_tokenize_seg, wrapper_operands, PeelMode, RedirFd, ShellInvocation, ShellToken, AWKS,
     SHELLS,
 };
-use crate::types::{CommandView, HookConfig, ParsedPayload, RoWriteKind, QNL, UNSPLIT_SENTINEL};
+use crate::types::{
+    CommandView, HookConfig, ParsedPayload, RoWriteKind, QCR, QNL, UNSPLIT_SENTINEL,
+};
 use regex::{NoExpand, Regex};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -284,7 +286,61 @@ fn record_value(val: &str) -> Result<String, String> {
     if val.contains('\n') || val.contains('\r') {
         return Err("a record value cannot contain a newline".to_string());
     }
-    Ok(val.replace(QNL, " "))
+    Ok(val.replace([QNL, QCR], " "))
+}
+
+/// Detect unquoted `$'` ANSI-C quoting in a POSIX `sh`/`dash` script body (where Dash treats `$'`
+/// as literal `$` + single quote, diverging from Bash's backslash-escaping `$'...'`).
+fn has_unquoted_ansic_quote(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut word_start = true;
+    while i < n {
+        let ch = chars[i];
+        match quote {
+            Some(SQ) => {
+                if ch == SQ {
+                    quote = None;
+                }
+                word_start = false;
+                i += 1;
+            }
+            Some(DQ) => {
+                if ch == '\\' && i + 1 < n {
+                    i += 2;
+                } else {
+                    if ch == DQ {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                word_start = false;
+            }
+            _ => {
+                if ch == '#' && word_start {
+                    while i < n && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    word_start = true;
+                } else if ch == '\\' && i + 1 < n {
+                    word_start = false;
+                    i += 2;
+                } else if ch == '$' && i + 1 < n && chars[i + 1] == SQ {
+                    return true;
+                } else if ch == SQ || ch == DQ {
+                    quote = Some(ch);
+                    word_start = false;
+                    i += 1;
+                } else {
+                    word_start = matches!(ch, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')');
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_all_ascii_digits(s: &str) -> bool {
@@ -1159,6 +1215,7 @@ struct SubScanOpts {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ShellFeedOpts {
     posix: bool,
+    dash_sh: bool,
     nocasematch: bool,
     xpg_echo: bool,
     errexit: bool,
@@ -1181,6 +1238,7 @@ impl FeedKind {
     fn posix_shell() -> Self {
         Self::Shell(ShellFeedOpts {
             posix: true,
+            dash_sh: true,
             ..ShellFeedOpts::default()
         })
     }
@@ -1368,6 +1426,7 @@ struct ParseCtx<'a> {
     heredoc_param_assigns: Vec<(String, String)>,
     xtrace_active: bool,
     in_posix_sh: bool,
+    in_dash_sh: bool,
     shell_errexit: bool,
     shell_nounset: bool,
     pos_states: Vec<(Vec<String>, bool)>,
@@ -1410,6 +1469,7 @@ impl<'a> ParseCtx<'a> {
             heredoc_param_assigns: Vec::new(),
             xtrace_active: false,
             in_posix_sh: false,
+            in_dash_sh: false,
             shell_errexit: false,
             shell_nounset: false,
             pos_states: Vec::new(),
@@ -3597,7 +3657,7 @@ impl<'a> ParseCtx<'a> {
                     } else if !is_cond && is_persistent_decl && !is_append && !is_indexed {
                         self.maybe_unset.remove(base);
                     }
-                    let val = w[eq_idx + 1..].replace(QNL, " ");
+                    let val = w[eq_idx + 1..].replace(QNL, " ").replace(QCR, "\r");
                     if let Some(tgt) = self.nameref_targets.get(base).cloned() {
                         if tgt.is_empty() {
                             let tb = val.split('[').next().unwrap_or(&val);
@@ -11219,6 +11279,7 @@ impl<'a> ParseCtx<'a> {
             },
         );
         let prev_posix = std::mem::replace(&mut self.in_posix_sh, scope.opts.posix);
+        let prev_dash = std::mem::replace(&mut self.in_dash_sh, scope.opts.dash_sh);
         let prev_errexit = std::mem::replace(&mut self.shell_errexit, scope.opts.errexit);
         let prev_nounset = std::mem::replace(&mut self.shell_nounset, scope.opts.nounset);
         let prev_oa = std::mem::replace(&mut self.opaque_abort_state, false);
@@ -11239,6 +11300,7 @@ impl<'a> ParseCtx<'a> {
         self.nocasematch = prev_nc;
         self.xpg_echo = prev_xpg;
         self.in_posix_sh = prev_posix;
+        self.in_dash_sh = prev_dash;
         self.shell_errexit = prev_errexit;
         self.shell_nounset = prev_nounset;
         self.opaque_abort_state = prev_oa;
@@ -11252,6 +11314,11 @@ impl<'a> ParseCtx<'a> {
         nest: usize,
         written: &mut BTreeMap<String, Vec<String>>,
     ) -> Result<(Vec<ExpandedPart>, Vec<String>), String> {
+        if self.in_dash_sh && has_unquoted_ansic_quote(text) {
+            return Err(
+                "ANSI-C $'...' quoting inside POSIX sh diverges between dash and bash".to_string(),
+            );
+        }
         let expanded_text = self.expand_braces(text);
         let sub = self.substitution_bodies(
             &expanded_text,
@@ -11313,6 +11380,7 @@ impl<'a> ParseCtx<'a> {
                             })
                         } else {
                             let prev_posix = self.in_posix_sh;
+                            let prev_dash = self.in_dash_sh;
                             let prev_nocase = self.nocasematch;
                             let prev_xpg = self.xpg_echo;
                             let prev_errexit = self.shell_errexit;
@@ -11320,6 +11388,9 @@ impl<'a> ParseCtx<'a> {
                             let prev_allexport = self.allexport;
                             if opts.posix {
                                 self.in_posix_sh = true;
+                            }
+                            if opts.dash_sh {
+                                self.in_dash_sh = true;
                             }
                             if opts.nocasematch {
                                 self.nocasematch = NocaseMode::On;
@@ -11338,6 +11409,7 @@ impl<'a> ParseCtx<'a> {
                             }
                             let r = self.expand(&code, depth + 1, 0, written);
                             self.in_posix_sh = prev_posix;
+                            self.in_dash_sh = prev_dash;
                             self.nocasematch = prev_nocase;
                             self.xpg_echo = prev_xpg;
                             self.shell_errexit = prev_errexit;
@@ -11656,11 +11728,33 @@ impl<'a> ParseCtx<'a> {
             } else {
                 true
             };
+            let next_dash_sh = if matches!(
+                sh_head,
+                "bash" | "zsh" | "ksh" | "mksh" | "fish" | "csh" | "tcsh"
+            ) {
+                false
+            } else if matches!(
+                sh_head,
+                "eval" | "trap" | "alias" | "." | "source" | "mapfile" | "readarray"
+            ) || guard_text_fetch_body(&ws).is_some()
+            {
+                self.in_dash_sh
+            } else {
+                true
+            };
+            if next_dash_sh && has_unquoted_ansic_quote(&raw_body) {
+                return Err(
+                    "ANSI-C $'...' quoting inside POSIX sh diverges between dash and bash"
+                        .to_string(),
+                );
+            }
             // Bind positional parameters (`$0`, `$1`..`$N`, `$@`, `$*`) and isolate from outer
             // positional/export state when invoking `bash -c '...' [arg0 arg1...]`.
             let inner_res = self.with_shell_c_scope(args, &assigns, &ws, |this| {
                 let prev_posix = this.in_posix_sh;
+                let prev_dash = this.in_dash_sh;
                 this.in_posix_sh = next_posix;
+                this.in_dash_sh = next_dash_sh;
                 let expanded = this.expand_braces(&raw_body);
                 let assigned_before: BTreeSet<String> = this.assigned.keys().cloned().collect();
                 let arrays_before: BTreeSet<String> = this.array_elems.keys().cloned().collect();
@@ -11726,6 +11820,7 @@ impl<'a> ParseCtx<'a> {
                     Err(e) => Err(e),
                 };
                 this.in_posix_sh = prev_posix;
+                this.in_dash_sh = prev_dash;
                 res
             });
             inner_res?;
@@ -12403,7 +12498,7 @@ impl<'a> ParseCtx<'a> {
             };
             out.push(format!("{sep}{}", final_words.join(" ")));
         }
-        out.concat().replace([QNL, '\n', '\r'], " ")
+        out.concat().replace([QNL, QCR, '\n', '\r'], " ")
     }
 
     fn has_write(&mut self, text: &str, depth: usize) -> bool {
@@ -13582,6 +13677,7 @@ fn child_shell_opts(
     }
     ShellFeedOpts {
         posix,
+        dash_sh: is_posix_shell_head(sh_head),
         nocasematch,
         xpg_echo,
         errexit,
@@ -15995,6 +16091,7 @@ enum EscapeMode {
     PercentB,
     GnuPercentB,
     BashEchoE,
+    GnuEchoE,
     AnsiC,
 }
 
@@ -16010,7 +16107,15 @@ fn decode_one_escape_bytes(
     }
     let nxt = chars[i + 1];
     if matches!(nxt, 'e' | 'E') {
-        let out = if gnu_escapes {
+        // GNU coreutils `/usr/bin/printf` and `/usr/bin/echo -e` decode lowercase `\e` to 0x1B
+        // (ESC) but leave uppercase `\E` literal `\E` (only Bash builtins decode `\E`).
+        let decode_esc = gnu_escapes
+            && (nxt == 'e'
+                || !matches!(
+                    mode,
+                    EscapeMode::GnuPrintfFmt | EscapeMode::GnuPercentB | EscapeMode::GnuEchoE
+                ));
+        let out = if decode_esc {
             EscapeEmit::Byte(0x1b)
         } else {
             EscapeEmit::Str(format!("\\{nxt}"))
@@ -16034,8 +16139,12 @@ fn decode_one_escape_bytes(
             }
             return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, true);
         }
-        if matches!(mode, EscapeMode::PercentB | EscapeMode::BashEchoE) {
-            // In BOTH Bash and `/bin/dash`, `%b` and `echo -e` leave `\"`, `\'`, `\?` literal.
+        if matches!(
+            mode,
+            EscapeMode::PercentB | EscapeMode::BashEchoE | EscapeMode::GnuEchoE
+        ) {
+            // In Bash, `/bin/dash`, and GNU `/usr/bin/echo`, `%b` and `echo -e` leave `\"`, `\'`,
+            // `\?` literal.
             return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, false);
         }
         if mode == EscapeMode::AnsiC {
@@ -16070,7 +16179,10 @@ fn decode_one_escape_bytes(
     if ('0'..='7').contains(&nxt) && (mode != EscapeMode::BashEchoE || nxt == '0') {
         let lead_zero_4 = matches!(
             mode,
-            EscapeMode::PercentB | EscapeMode::GnuPercentB | EscapeMode::BashEchoE
+            EscapeMode::PercentB
+                | EscapeMode::GnuPercentB
+                | EscapeMode::BashEchoE
+                | EscapeMode::GnuEchoE
         ) && nxt == '0';
         let max_digits = if lead_zero_4 { 4 } else { 3 };
         let mut end = i + 1;
@@ -16094,6 +16206,11 @@ fn decode_one_escape_bytes(
         return (emitted, end, false, false);
     }
     if matches!(nxt, 'x' | 'u' | 'U') {
+        if mode == EscapeMode::GnuEchoE && matches!(nxt, 'u' | 'U') {
+            // GNU coreutils `/usr/bin/echo -e` decodes `\xHH` but leaves `\uHHHH` / `\UHHHHHHHH`
+            // literal.
+            return (EscapeEmit::Str(format!("\\{nxt}")), i + 2, false, true);
+        }
         let max_len = match nxt {
             'x' => 2,
             'u' => 4,
@@ -16131,6 +16248,7 @@ fn decode_one_escape_bytes(
             EscapeMode::PercentB
                 | EscapeMode::GnuPercentB
                 | EscapeMode::BashEchoE
+                | EscapeMode::GnuEchoE
                 | EscapeMode::GnuPrintfFmt
         )
     {
@@ -19224,7 +19342,7 @@ fn contains_live_prompt_transform(text: &str, in_heredoc: bool) -> bool {
             i += 2;
             continue;
         }
-        at_word_start = b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b')');
+        at_word_start = matches!(b, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
         i += 1;
     }
     false
@@ -19725,13 +19843,14 @@ fn scan_seg_control_shape(
             i += 1;
             continue;
         }
-        if b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|') {
+        let is_shell_ws = matches!(b, b' ' | b'\t' | b'\n');
+        if is_shell_ws || matches!(b, b';' | b'&' | b'|') {
             flush_word(&mut word_start, i, &mut shape, &mut st, saw_subshell);
-            if !b.is_ascii_whitespace() || b == b'\n' {
+            if !is_shell_ws || b == b'\n' {
                 st.last_for = false;
                 st.in_cmd_pos = true;
                 st.cmd_words = 0;
-                if !b.is_ascii_whitespace() {
+                if !is_shell_ws {
                     st.pending_fn = false;
                     st.expect_fn_name = false;
                 }
@@ -20016,26 +20135,29 @@ struct RawCompoundArray {
 
 fn extract_raw_compound_arrays(seg: &str) -> Vec<RawCompoundArray> {
     let mut out = Vec::new();
-    let mut trimmed = seg.trim_start();
+    fn trim_shell_ws(s: &str) -> &str {
+        s.trim_start_matches([' ', '\t', '\n'])
+    }
+    let mut trimmed = trim_shell_ws(seg);
     loop {
         if let Some(rest) = trimmed.strip_prefix('(') {
-            trimmed = rest.trim_start();
+            trimmed = trim_shell_ws(rest);
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('{') {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                trimmed = rest.trim_start();
+            if rest.is_empty() || rest.starts_with([' ', '\t', '\n']) {
+                trimmed = trim_shell_ws(rest);
                 continue;
             }
         }
-        let first_ws = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let first_ws = trimmed.find([' ', '\t', '\n']).unwrap_or(trimmed.len());
         let first = &trimmed[..first_ws];
         if matches!(
             first,
             "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
         ) && first_ws < trimmed.len()
         {
-            trimmed = trimmed[first_ws..].trim_start();
+            trimmed = trim_shell_ws(&trimmed[first_ws..]);
             continue;
         }
         break;
@@ -20051,7 +20173,7 @@ fn extract_raw_compound_arrays(seg: &str) -> Vec<RawCompoundArray> {
     let mut after_dd = false;
 
     let skip_ws = |pos: &mut usize| {
-        while *pos < n && bytes[*pos].is_ascii_whitespace() {
+        while *pos < n && matches!(bytes[*pos], b' ' | b'\t' | b'\n') {
             *pos += 1;
         }
     };
@@ -20101,7 +20223,7 @@ fn extract_raw_compound_arrays(seg: &str) -> Vec<RawCompoundArray> {
                 *pos += 1;
                 continue;
             }
-            if !dq && b.is_ascii_whitespace() {
+            if !dq && matches!(b, b' ' | b'\t' | b'\n') {
                 break;
             }
             // Stop before unquoted `(` only when preceded by `=` (compound array opener).
@@ -20193,7 +20315,7 @@ fn extract_raw_compound_arrays(seg: &str) -> Vec<RawCompoundArray> {
                                     break;
                                 }
                                 pdepth -= 1;
-                            } else if pdepth == 0 && b.is_ascii_whitespace() {
+                            } else if pdepth == 0 && matches!(b, b' ' | b'\t' | b'\n') {
                                 break;
                             }
                         }
@@ -21205,7 +21327,7 @@ fn extract_seg_assigns_depth(
                 } else if let Some((base, rest_idx)) = k.split_once('[') {
                     if is_ident(base) {
                         saw_indexed_assign = true;
-                        let val = rhs.replace(QNL, "\n");
+                        let val = rhs.replace(QNL, "\n").replace(QCR, "\r");
                         let idx_str = rest_idx.trim_end_matches(']');
                         let idx = parse_bash_array_subscript(idx_str);
                         arr_out.push((
@@ -21220,7 +21342,10 @@ fn extract_seg_assigns_depth(
                     }
                 } else if is_ident(k) {
                     if let Some(inner) = rhs.strip_prefix('(') {
-                        let elem = inner.trim_end_matches(')').replace(QNL, "\n");
+                        let elem = inner
+                            .trim_end_matches(')')
+                            .replace(QNL, "\n")
+                            .replace(QCR, "\r");
                         let raw_elems: Vec<String> = if elem.is_empty() {
                             Vec::new()
                         } else {
@@ -21238,7 +21363,11 @@ fn extract_seg_assigns_depth(
                             },
                         ));
                     } else {
-                        out.push((k.to_string(), append, rhs.replace(QNL, "\n")));
+                        out.push((
+                            k.to_string(),
+                            append,
+                            rhs.replace(QNL, "\n").replace(QCR, "\r"),
+                        ));
                     }
                 }
             }
@@ -23846,6 +23975,10 @@ fn printf_render_pass(
     truncate_at_nul: bool,
     gnu_external: bool,
 ) -> (String, bool) {
+    let fmt_norm = fmt.replace(QCR, "\r");
+    let args_norm: Vec<String> = args.iter().map(|a| a.replace(QCR, "\r")).collect();
+    let fmt = fmt_norm.as_str();
+    let args = args_norm.as_slice();
     let fchars: Vec<char> = fmt.chars().collect();
     let mut byte_offsets: Vec<usize> = fmt.char_indices().map(|(b, _)| b).collect();
     byte_offsets.push(fmt.len());
@@ -24464,7 +24597,7 @@ fn echo_data_outputs_mode(
             }
             rest = &rest[1..];
         }
-        let raw = rest.join(" ").replace(QNL, "\n");
+        let raw = rest.join(" ").replace(QNL, "\n").replace(QCR, "\r");
         let mut outs: Vec<(String, bool)> = Vec::new();
         let mut blind = false;
         let push_uniq = |outs: &mut Vec<(String, bool)>, s: String, arm: bool| {
@@ -24488,7 +24621,7 @@ fn echo_data_outputs_mode(
                 }
                 push_uniq(&mut outs, rendered, true);
                 if opts.is_external || ws.first().is_some_and(|w| w.contains('/')) {
-                    let gnu_info = decode_escapes_info(&raw, EscapeMode::PercentB, true, false);
+                    let gnu_info = decode_escapes_info(&raw, EscapeMode::GnuEchoE, true, false);
                     let mut gnu_rendered = gnu_info.text;
                     if !has_n && !gnu_info.stopped {
                         gnu_rendered.push('\n');
@@ -24548,7 +24681,7 @@ fn echo_data_outputs_mode(
         // are active, `echo` prints `-n`/`-e`/`-E` literally (emitting the trailing newline) and
         // still interprets backslash escapes.
         if opts.posix_xpg_echo && rest.len() != orig_rest.len() {
-            let px_raw = orig_rest.join(" ").replace(QNL, "\n");
+            let px_raw = orig_rest.join(" ").replace(QNL, "\n").replace(QCR, "\r");
             let px_info = decode_escapes_info(&px_raw, EscapeMode::BashEchoE, true, false);
             let mut px_out = px_info.text;
             if !px_info.stopped {
@@ -24568,8 +24701,8 @@ fn echo_data_outputs_mode(
             && !dash_has_n
             && rest.len() != orig_rest.len()
         {
-            let ext_raw = orig_rest.join(" ").replace(QNL, "\n");
-            let ext_info = decode_escapes_info(&ext_raw, EscapeMode::PercentB, true, false);
+            let ext_raw = orig_rest.join(" ").replace(QNL, "\n").replace(QCR, "\r");
+            let ext_info = decode_escapes_info(&ext_raw, EscapeMode::GnuEchoE, true, false);
             let mut ext_out = ext_info.text;
             if !ext_info.stopped {
                 ext_out.push('\n');
@@ -24585,7 +24718,7 @@ fn echo_data_outputs_mode(
         // emits a trailing newline. Emit the `/bin/dash` output as an independent variant whenever
         // flag peeling diverged from Dash.
         if opts.include_dash_flags && rest.len() != dash_rest.len() {
-            let dash_raw = dash_rest.join(" ").replace(QNL, "\n");
+            let dash_raw = dash_rest.join(" ").replace(QNL, "\n").replace(QCR, "\r");
             let dash_info = decode_escapes_info(&dash_raw, EscapeMode::PercentB, false, false);
             let mut dash_out = dash_info.text;
             if !dash_has_n && !dash_info.stopped {
@@ -24970,6 +25103,7 @@ fn argv_line(arr: &[Value]) -> Result<(String, ShellFeedOpts), String> {
                 argv[inv.operand_idx].clone(),
                 ShellFeedOpts {
                     posix: is_posix_shell_head(basename(&argv[0])) || inv.posix,
+                    dash_sh: is_posix_shell_head(basename(&argv[0])),
                     nocasematch: inv.nocasematch,
                     xpg_echo: inv.xpg_echo,
                     errexit: inv.errexit,
@@ -25104,6 +25238,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
                 if let Some(arr) = val.as_array() {
                     let (line, opts) = argv_line(arr)?;
                     argv_opts.posix |= opts.posix;
+                    argv_opts.dash_sh |= opts.dash_sh;
                     argv_opts.nocasematch |= opts.nocasematch;
                     argv_opts.xpg_echo |= opts.xpg_echo;
                     argv_opts.errexit |= opts.errexit;
@@ -25130,6 +25265,7 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
 
     let mut ctx = ParseCtx::new(cfg);
     ctx.in_posix_sh = argv_opts.posix;
+    ctx.in_dash_sh = argv_opts.dash_sh;
     ctx.shell_errexit = argv_opts.errexit;
     ctx.shell_nounset = argv_opts.nounset;
     if argv_opts.nocasematch {
@@ -25138,7 +25274,10 @@ pub fn parse_payload(payload: &str, cfg: &HookConfig) -> Result<ParsedPayload, S
     if argv_opts.xpg_echo {
         ctx.xpg_echo = NocaseMode::On;
     }
-    let raw_command = ctx.expand_braces(&cmd_val.replace('\r', "\n"));
+    // Normalize Windows CRLF (`\r\n`) to LF (`\n`), NEVER converting standalone `\r` (0x0D) into
+    // a newline (in POSIX/Bash, bare `\r` is an ordinary non-whitespace word character, so
+    // `a=\r# cmd` executes `cmd` rather than commenting out line 2).
+    let raw_command = ctx.expand_braces(&cmd_val.replace("\r\n", "\n"));
 
     let mut target_paths = Vec::new();
     for k in ["file_path", "notebook_path", "path", "filePath"] {
