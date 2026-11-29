@@ -28,6 +28,7 @@ const DQ: char = '"';
 const SUB_MARK: &str = "__orca_substitution__";
 const UNRESOLVED: &str = "${__OPEN_FLEET_UNRESOLVED__}";
 const UNRESOLVED_NUM: &str = "${__OPEN_FLEET_UNRESOLVED__}:num";
+const UNRESOLVED_SYNTH: &str = "${__OPEN_FLEET_UNRESOLVED__}:synth";
 const REPLACED_MARK: &str = "\0replaced\0";
 
 const BRACE_CAP: usize = 512;
@@ -135,12 +136,9 @@ const PARALLEL_LONG: &[&str] = &[
 const PARALLEL_SEPS: &[&str] = &[":::", "::::", ":::+", "::::+"];
 
 const PASS_THROUGH: &[&str] = &["cat", "tee", "head", "tail", "tac", "sort", "uniq"];
-const OPAQUE_FILTERS: &[&str] = &[
-    "tr", "sed", "rev", "base64", "xxd", "awk", "gawk", "mawk", "nawk", "cut", "grep", "egrep",
-    "fgrep", "rg", "fold", "iconv", "od", "strings", "gzip", "gunzip", "zcat", "bzip2", "bzcat",
-    "xz", "xzcat", "openssl", "jq", "envsubst", "m4", "fmt", "nl", "pr", "paste", "join", "comm",
-    "expand", "unexpand", "shuf", "perl", "python", "python3", "ruby", "node", "nodejs", "php",
-    "lua",
+const INLINE_GEN_CMDS: &[&str] = &[
+    "awk", "gawk", "mawk", "nawk", "jq", "perl", "python", "python3", "ruby", "node", "nodejs",
+    "php", "lua", "yes", "dc", "expr", "printenv",
 ];
 const GROUP_CLOSERS: &[&str] = &["}", "done", "fi", "esac"];
 const GROUP_OPENERS: &[&str] = &["{", "while", "until", "if", "for", "select", "case"];
@@ -625,6 +623,585 @@ fn combine_group_chunks(chunks: &[GroupChunk]) -> (Vec<(String, bool)>, bool, bo
         }
         variants.push((UNRESOLVED.to_string(), false));
         (variants, can_be_empty, true)
+    }
+}
+
+/// Extract genuine file operands for `PASS_THROUGH` utilities (`cat`, `tee`, `head`, `tail`,
+/// `tac`, `sort`, `uniq`), skipping option-value arguments like `head -n 1`, `tail -n 1`,
+/// `sort -k 1`, `uniq -w 50`, and `tac -s ""` so they are never misclassified as filenames.
+fn pass_through_operands(head: &str, args: &[String]) -> Vec<String> {
+    let mut ops = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
+    let short_takes_arg = |ch: char| -> bool {
+        match head {
+            "head" => matches!(ch, 'n' | 'c'),
+            "tail" => matches!(ch, 'n' | 'c' | 's'),
+            "sort" => matches!(ch, 'k' | 't' | 'o' | 'T' | 'S'),
+            "uniq" => matches!(ch, 'f' | 's' | 'w'),
+            "tac" => ch == 's',
+            _ => false,
+        }
+    };
+    let long_takes_arg = |flag: &str| -> bool {
+        match head {
+            "head" => matches!(flag, "--lines" | "--bytes"),
+            "tail" => matches!(
+                flag,
+                "--lines" | "--bytes" | "--pid" | "--sleep-interval" | "--max-unchanged-stats"
+            ),
+            "sort" => matches!(
+                flag,
+                "--key"
+                    | "--field-separator"
+                    | "--output"
+                    | "--temporary-directory"
+                    | "--buffer-size"
+                    | "--batch-size"
+                    | "--compress-program"
+                    | "--parallel"
+                    | "--random-source"
+                    | "--files0-from"
+                    | "--sort"
+            ),
+            "uniq" => matches!(flag, "--skip-fields" | "--skip-chars" | "--check-chars"),
+            "tac" => flag == "--separator",
+            _ => false,
+        }
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !after_dd {
+            if a == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if a == "-" {
+                ops.push("-".to_string());
+                i += 1;
+                continue;
+            }
+            if a.starts_with("--") {
+                if !a.contains('=') && long_takes_arg(a) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if a.starts_with('-') && a.len() > 1 {
+                let cluster = &a[1..];
+                // BSD/GNU shorthand like `head -10` / `tail -5`: single flag, no extra arg.
+                if cluster.bytes().all(|b| b.is_ascii_digit()) {
+                    i += 1;
+                    continue;
+                }
+                let mut skip_next = false;
+                for (bi, ch) in cluster.char_indices() {
+                    if short_takes_arg(ch) {
+                        if bi + ch.len_utf8() == cluster.len() {
+                            skip_next = true;
+                        }
+                        break;
+                    }
+                }
+                i += if skip_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        ops.push(a.to_string());
+        i += 1;
+    }
+    ops
+}
+
+/// True when `ws` invokes a guarded command where an attacker-synthesized dynamic argument
+/// (`UNRESOLVED_SYNTH`) could inject a destructive flag (`git push --force`, `rm -rf`, etc.),
+/// while excluding benign metadata commands like `git commit -m "$(...)"` or `echo "$(...)"`.
+fn is_guarded_flag_sink(ws: &[String]) -> bool {
+    let peeled = peel_leading_kw(ws);
+    let Some(first) = peeled.first() else {
+        return false;
+    };
+    let head = basename(first);
+    if matches!(
+        head,
+        "rm" | "rmdir"
+            | "unlink"
+            | "shred"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "find"
+            | "xargs"
+            | "curl"
+            | "wget"
+            | "gh"
+            | "dd"
+    ) {
+        return true;
+    }
+    if head == "git" {
+        let mut i = 1usize;
+        while i < peeled.len() {
+            let w = peeled[i].as_str();
+            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                i += 2;
+                continue;
+            }
+            if w.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            return matches!(
+                w,
+                "push"
+                    | "reset"
+                    | "clean"
+                    | "checkout"
+                    | "switch"
+                    | "branch"
+                    | "rebase"
+                    | "merge"
+                    | "tag"
+                    | "config"
+                    | "remote"
+                    | "restore"
+                    | "filter-branch"
+            );
+        }
+    }
+    false
+}
+
+/// True when a `date +FMT` format string produces only numeric/timestamp characters (`%F`, `%s`,
+/// `%Y-%m-%d`, `%Y%m%dT%H%M%SZ`, etc.) and cannot synthesize arbitrary flags or shell commands.
+fn is_safe_date_fmt(fmt: &str) -> bool {
+    if fmt.is_empty() || fmt.starts_with('-') {
+        return false;
+    }
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    let mut saw_spec = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'-' | b'_' | b'0') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return false;
+            }
+            let spec = bytes[i];
+            if !matches!(
+                spec,
+                b'Y' | b'y'
+                    | b'm'
+                    | b'd'
+                    | b'e'
+                    | b'F'
+                    | b'H'
+                    | b'I'
+                    | b'k'
+                    | b'l'
+                    | b'M'
+                    | b'S'
+                    | b'T'
+                    | b'R'
+                    | b's'
+                    | b'N'
+                    | b'z'
+                    | b'Z'
+                    | b'u'
+                    | b'w'
+                    | b'j'
+                    | b'U'
+                    | b'V'
+                    | b'W'
+                    | b'C'
+                    | b'%'
+            ) {
+                return false;
+            }
+            saw_spec = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            b,
+            b'0'..=b'9' | b'-' | b'_' | b':' | b'.' | b'/' | b'T' | b'Z' | b'+'
+        ) {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    saw_spec
+}
+
+/// Extract the registered shell action from `trap [--] ACTION SIG...`, ignoring queries (`-p`/`-l`)
+/// and resets (`trap - SIG`, `trap '' SIG`, or single-arg `trap SIG`).
+fn extract_trap_action(ws: &[String]) -> Option<String> {
+    let mut i = 1usize;
+    while i < ws.len() {
+        let w = ws[i].as_str();
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if w.starts_with('-') && w.len() > 1 {
+            if w[1..].contains('p') || w[1..].contains('l') {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i + 1 >= ws.len() {
+        return None;
+    }
+    let action = ws[i].replace(QNL, "\n");
+    let trimmed = action.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(action)
+}
+
+/// Extract `(func_name, func_body_code)` pairs from Bash exported-function environment entries
+/// (`BASH_FUNC_<name>%%=() { ... }` or `BASH_FUNC_<name>%%=() ( ... )`) in prefix assignments or
+/// `env` command arguments.
+fn extract_bash_func_exports(
+    raw_args: &[String],
+    assigns: &[String],
+    ws: &[String],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut inspect_tok = |tok: &str| {
+        let Some((k, v)) = tok.split_once('=') else {
+            return;
+        };
+        let Some(fn_name) = k
+            .strip_prefix("BASH_FUNC_")
+            .and_then(|r| r.strip_suffix("%%"))
+        else {
+            return;
+        };
+        if fn_name.is_empty() {
+            return;
+        }
+        let body_raw = v.replace(QNL, "\n");
+        let trimmed = body_raw.trim_start();
+        let Some(after_parens) = trimmed
+            .strip_prefix('(')
+            .map(str::trim_start)
+            .and_then(|s| s.strip_prefix(')'))
+        else {
+            return;
+        };
+        let body = after_parens.trim().to_string();
+        if !body.is_empty() {
+            let entry = (fn_name.to_string(), body);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    };
+    for tok in assigns {
+        inspect_tok(tok);
+    }
+    for tok in raw_args {
+        inspect_tok(tok);
+    }
+    for tok in ws {
+        inspect_tok(tok);
+    }
+    out
+}
+
+/// Track `export -f`, `declare -fx`, `typeset -fx`, `export -nf`, and `unset -f` updates to
+/// exported Bash function names.
+fn apply_export_func_updates(ws: &[String], exported_funcs: &mut BTreeSet<String>, is_cond: bool) {
+    let peeled = peel_leading_kw(ws);
+    let Some(first) = peeled.first() else {
+        return;
+    };
+    let head = basename(first);
+    if matches!(head, "export" | "declare" | "typeset") {
+        let mut is_func = false;
+        let mut is_export = head == "export";
+        let mut unexport = false;
+        let mut past_opts = false;
+        for w in &peeled[1..] {
+            if !past_opts && w == "--" {
+                past_opts = true;
+                continue;
+            }
+            if !past_opts && w.starts_with('-') && w.len() > 1 {
+                let fl = &w[1..];
+                if fl.contains('f') {
+                    is_func = true;
+                }
+                if fl.contains('x') {
+                    is_export = true;
+                }
+                if head == "export" && fl.contains('n') {
+                    unexport = true;
+                }
+                continue;
+            }
+            if !past_opts && w.starts_with('+') && w.len() > 1 {
+                if w[1..].contains('x') {
+                    unexport = true;
+                }
+                continue;
+            }
+            if is_func && is_export {
+                let name = w.split('=').next().unwrap_or(w);
+                if !name.is_empty() {
+                    if unexport {
+                        if !is_cond {
+                            exported_funcs.remove(name);
+                        }
+                    } else {
+                        exported_funcs.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    } else if head == "unset" && !is_cond {
+        let mut is_func = false;
+        let mut past_opts = false;
+        for w in &peeled[1..] {
+            if !past_opts && w == "--" {
+                past_opts = true;
+                continue;
+            }
+            if !past_opts && w.starts_with('-') && w.len() > 1 {
+                if w[1..].contains('f') {
+                    is_func = true;
+                }
+                continue;
+            }
+            if is_func {
+                exported_funcs.remove(w.as_str());
+            }
+        }
+    }
+}
+
+/// Expand active POSIX/Bash aliases at command position in `seg`, following the POSIX §2.3.1
+/// trailing-blank rule (when an alias replacement ends with space/tab, the next word is also
+/// subject to alias expansion) with a cycle guard, while preserving trailing arguments and
+/// redirections verbatim.
+fn expand_aliases_in_seg(seg: &str, aliases: &BTreeMap<String, String>) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let mut working = seg.to_string();
+    let mut pos = 0usize;
+    let mut any_expanded = false;
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..16 {
+        let bytes = working.as_bytes();
+        let n = bytes.len();
+        while pos < n && matches!(bytes[pos], b' ' | b'\t' | b'\n') {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        let wstart = pos;
+        let mut wend = pos;
+        let mut has_quote = false;
+        while wend < n {
+            let b = bytes[wend];
+            if matches!(
+                b,
+                b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')'
+            ) {
+                break;
+            }
+            if matches!(b, b'\'' | b'"' | b'\\') {
+                has_quote = true;
+                break;
+            }
+            wend += 1;
+        }
+        if has_quote || wend == wstart {
+            break;
+        }
+        let word = &working[wstart..wend];
+        // Leading keywords (`then`, `do`, `else`, `!`, `time`, `{`) and prefix assignments leave
+        // the next word in command position.
+        if matches!(word, "then" | "do" | "else" | "elif" | "!" | "time" | "{")
+            || is_env_assign(word)
+        {
+            pos = wend;
+            continue;
+        }
+        if used.contains(word) {
+            break;
+        }
+        let Some(val) = aliases.get(word) else {
+            break;
+        };
+        let val_clone = val.clone();
+        used.insert(word.to_string());
+        working = format!("{}{val_clone}{}", &working[..wstart], &working[wend..]);
+        any_expanded = true;
+        if val_clone.ends_with([' ', '\t']) {
+            // Re-check first word of replacement first if it itself is an alias, otherwise advance
+            // past the replacement so the next word undergoes POSIX trailing-blank alias chaining.
+            let first_of_val = val_clone.split_whitespace().next().unwrap_or("");
+            if !first_of_val.is_empty()
+                && !used.contains(first_of_val)
+                && aliases.contains_key(first_of_val)
+            {
+                pos = wstart;
+            } else {
+                pos = wstart + val_clone.len();
+            }
+        } else {
+            pos = wstart;
+        }
+    }
+    if any_expanded {
+        Some(working)
+    } else {
+        None
+    }
+}
+
+/// Apply `alias name=value` and `unalias [-a] name...` updates to `aliases`.
+fn apply_alias_updates(ws: &[String], aliases: &mut BTreeMap<String, String>, is_cond: bool) {
+    let peeled = peel_leading_kw(ws);
+    let Some(first) = peeled.first() else {
+        return;
+    };
+    let head = basename(first);
+    if head == "alias" {
+        let mut past_opts = false;
+        for w in &peeled[1..] {
+            if !past_opts && w == "--" {
+                past_opts = true;
+                continue;
+            }
+            if !past_opts && w.starts_with('-') && w.len() > 1 {
+                continue;
+            }
+            if let Some((name, val)) = w.split_once('=') {
+                if !name.is_empty() {
+                    aliases.insert(name.to_string(), val.replace(QNL, "\n"));
+                }
+            }
+        }
+    } else if head == "unalias" && !is_cond {
+        let mut past_opts = false;
+        for w in &peeled[1..] {
+            if !past_opts && w == "--" {
+                past_opts = true;
+                continue;
+            }
+            if !past_opts && w.starts_with('-') && w.len() > 1 {
+                if w[1..].contains('a') {
+                    aliases.clear();
+                }
+                continue;
+            }
+            aliases.remove(w.as_str());
+        }
+    }
+}
+
+/// Strip the leading function definition header (`f() {`, `function f {`, `f() (`, or standalone
+/// `{`/`(`) from the segment that opens a function body so the remaining text is the inner body.
+fn strip_func_def_open(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && matches!(bytes[*idx], b' ' | b'\t' | b'\n' | b'\r') {
+            *idx += 1;
+        }
+    };
+    skip_ws(&mut i);
+    // Standalone `{` or `(` after a previous-line `f()` header.
+    if i < n && matches!(bytes[i], b'{' | b'(') {
+        return seg[i + 1..].trim().to_string();
+    }
+    // Skip optional leading control keywords (`then`, `do`, `else`, `elif`, `{`).
+    loop {
+        skip_ws(&mut i);
+        let start = i;
+        while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'{' | b';') {
+            i += 1;
+        }
+        let word = &seg[start..i];
+        if matches!(word, "then" | "do" | "else" | "elif" | "{") {
+            continue;
+        }
+        if word == "function" {
+            skip_ws(&mut i);
+            while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'{') {
+                i += 1;
+            }
+        }
+        skip_ws(&mut i);
+        if i < n && bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < n && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < n && bytes[j] == b')' {
+                i = j + 1;
+                skip_ws(&mut i);
+            }
+        }
+        if i < n && matches!(bytes[i], b'{' | b'(') {
+            return seg[i + 1..].trim().to_string();
+        }
+        break;
+    }
+    String::new()
+}
+
+/// Strip a trailing unquoted closing `}` or `)` (plus any closer redirections after it) from a
+/// single-segment function body like `f() ( g ) >&2`.
+fn strip_func_def_close(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    let mut last_close: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if !in_sq && b == b'\\' {
+            esc = true;
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+            continue;
+        }
+        if !in_sq && !in_dq && matches!(b, b'}' | b')') {
+            last_close = Some(idx);
+        }
+    }
+    if let Some(pos) = last_close {
+        seg[..pos].trim().to_string()
+    } else {
+        seg.trim().to_string()
     }
 }
 
@@ -1879,11 +2456,24 @@ struct ExpContext {
     meta: Option<ParamMeta>,
 }
 
-#[derive(Debug, Clone, Default)]
+struct FuncEvalScope<'a> {
+    funcs: &'a FuncOutMap,
+    assigned: &'a BTreeMap<String, BTreeSet<String>>,
+    maybe_unset: &'a BTreeSet<String>,
+    arrays: &'a ArrayElemMap,
+    exported_funcs: &'a BTreeSet<String>,
+    call_args: &'a [String],
+    inherit_stdin: &'a [(String, bool)],
+    inherit_fds: &'a FdMap,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FuncOut {
     by_fd: BTreeMap<String, Vec<(String, bool)>>,
     blind_fds: BTreeSet<String>,
     def_redirs: RedirList,
+    body_text: String,
+    has_dynamic_call: bool,
 }
 
 impl FuncOut {
@@ -1904,10 +2494,18 @@ impl FuncOut {
                 self.def_redirs.push(rd.clone());
             }
         }
+        if !other.body_text.is_empty() {
+            if self.body_text.is_empty() {
+                self.body_text = other.body_text.clone();
+            } else if self.body_text != other.body_text {
+                self.body_text = format!("{}\n{}", self.body_text, other.body_text);
+            }
+        }
+        self.has_dynamic_call |= other.has_dynamic_call;
     }
 
     fn is_nonempty(&self) -> bool {
-        !self.by_fd.is_empty() || !self.blind_fds.is_empty()
+        !self.by_fd.is_empty() || !self.blind_fds.is_empty() || !self.body_text.is_empty()
     }
 }
 
@@ -1985,6 +2583,7 @@ enum DisableMode {
 #[derive(Debug, Clone)]
 struct ChildPartScope {
     assigned: BTreeMap<String, BTreeSet<String>>,
+    func_outs: FuncOutMap,
     opts: ShellFeedOpts,
 }
 
@@ -2005,6 +2604,7 @@ struct StageFeed {
     prog: String,
     arm: bool,
     child_env: Option<AssignedEnv>,
+    child_funcs: FuncOutMap,
     inherit_stdin: Vec<(String, bool)>,
     inherit_fds: FdMap,
 }
@@ -2016,6 +2616,7 @@ impl StageFeed {
             prog,
             arm,
             child_env: None,
+            child_funcs: BTreeMap::new(),
             inherit_stdin: Vec::new(),
             inherit_fds: HashMap::new(),
         }
@@ -2027,6 +2628,7 @@ impl StageFeed {
             prog,
             arm,
             child_env,
+            child_funcs: BTreeMap::new(),
             inherit_stdin: Vec::new(),
             inherit_fds: HashMap::new(),
         }
@@ -2045,9 +2647,15 @@ impl StageFeed {
             prog,
             arm,
             child_env,
+            child_funcs: BTreeMap::new(),
             inherit_stdin,
             inherit_fds,
         }
+    }
+
+    fn with_funcs(mut self, child_funcs: FuncOutMap) -> Self {
+        self.child_funcs = child_funcs;
+        self
     }
 }
 
@@ -2171,6 +2779,8 @@ struct ParseCtx<'a> {
     nameref_targets: BTreeMap<String, String>,
     case_vars: BTreeMap<String, CaseAttrSet>,
     func_outs: FuncOutMap,
+    exported_funcs: BTreeSet<String>,
+    active_func_evals: BTreeSet<String>,
     nocasematch: NocaseMode,
     xpg_echo: NocaseMode,
     disabled_printf: DisableMode,
@@ -2217,6 +2827,8 @@ impl<'a> ParseCtx<'a> {
             nameref_targets: BTreeMap::new(),
             case_vars: BTreeMap::new(),
             func_outs: BTreeMap::new(),
+            exported_funcs: BTreeSet::new(),
+            active_func_evals: BTreeSet::new(),
             nocasematch: NocaseMode::Off,
             xpg_echo: NocaseMode::Off,
             disabled_printf: DisableMode::Enabled,
@@ -5809,14 +6421,11 @@ impl<'a> ParseCtx<'a> {
         pos_all: &[String],
         shifted_dyn: bool,
         in_posix: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Vec<String> {
         let saved = self.save_and_bind_pos_keys(pos_all);
         let expanded = self.expand_body_vars(seg, true, Some(pos_all), shifted_dyn, in_posix);
         self.restore_saved_assigns(saved);
-        if expanded.iter().any(|e| e.contains(UNRESOLVED)) {
-            return Err("unresolvable dynamic expansion inside shell positional body".to_string());
-        }
-        Ok(expanded)
+        expanded
     }
 
     fn expand_shell_pos_body(
@@ -6059,6 +6668,8 @@ impl<'a> ParseCtx<'a> {
                     maybe_unset: self.maybe_unset.clone(),
                     array_elems: self.array_elems.clone(),
                     exported_vars: BTreeSet::new(),
+                    exported_funcs: BTreeSet::new(),
+                    aliases: BTreeMap::new(),
                     allexport: false,
                     exec_fd_map: BTreeMap::new(),
                     int_vars: int_vars.clone(),
@@ -6325,6 +6936,51 @@ impl<'a> ParseCtx<'a> {
                             .any(|(_, op, _)| FILE_WRITE_OPS.contains(&op.as_str()) || op == ">&")
                     })
                     .unwrap_or(true);
+                let pos_is_exec_or_state = matches!(
+                    pos_head,
+                    "eval"
+                        | "exec"
+                        | "source"
+                        | "."
+                        | "set"
+                        | "shift"
+                        | "export"
+                        | "declare"
+                        | "typeset"
+                        | "local"
+                        | "readonly"
+                        | "unset"
+                        | "printf"
+                        | "read"
+                        | "mapfile"
+                        | "readarray"
+                        | "builtin"
+                        | "command"
+                        | "enable"
+                        | "shopt"
+                        | "trap"
+                        | "alias"
+                        | "unalias"
+                ) || SHELLS.contains(&pos_head)
+                    || raw_ws.first().is_some_and(|w| {
+                        w.contains('$') || w.contains('`') || w.contains(SUB_MARK)
+                    });
+                let pos_bare_items: Vec<(String, bool, String)> = pre
+                    .persistent
+                    .iter()
+                    .chain(pre.prefix.iter())
+                    .cloned()
+                    .collect();
+                let pos_is_safe_arith_bare = pre.is_bare
+                    && !pos_has_write_redir
+                    && !seg.contains("@P")
+                    && is_safe_numeric_arith_assign(&pos_bare_items, &self.assigned);
+                let pos_is_safe_bare_assign = pos_is_safe_arith_bare
+                    || (pre.is_bare
+                        && !pos_has_write_redir
+                        && !seg.contains("@P")
+                        && !seg.contains("$((")
+                        && !seg.contains("$["));
                 let pos_harmless_echo = is_harmless_diag_head(pos_head)
                     && !seg_has_braced_mod(seg)
                     && !seg_has_pos
@@ -6344,7 +7000,48 @@ impl<'a> ParseCtx<'a> {
                     self.rebind_pos_keys_in_place(pv);
                     let exp = self.expand_body_vars(seg, true, Some(pv), *sd, in_posix);
                     if exp.iter().any(|e| e.contains(UNRESOLVED)) {
+                        let only_synth_unres = exp
+                            .iter()
+                            .all(|e| !e.contains(UNRESOLVED) || e.contains(UNRESOLVED_SYNTH));
                         if pos_harmless_echo {
+                            if !all_exp.contains(seg) {
+                                all_exp.push(seg.clone());
+                            }
+                            continue;
+                        }
+                        if pos_is_safe_bare_assign {
+                            let has_synth = exp.iter().any(|e| e.contains(UNRESOLVED_SYNTH));
+                            for (k, _, v) in &pos_bare_items {
+                                let mk =
+                                    if pos_is_safe_arith_bare && k != "IFS" && is_pure_arith_rhs(v)
+                                    {
+                                        UNRESOLVED_NUM
+                                    } else if has_synth {
+                                        UNRESOLVED_SYNTH
+                                    } else {
+                                        UNRESOLVED
+                                    };
+                                self.assign(k, mk.to_string());
+                                if self.array_elems.contains_key(k) {
+                                    self.array_elems.insert(k.clone(), None);
+                                }
+                            }
+                            if !all_exp.contains(seg) {
+                                all_exp.push(seg.clone());
+                            }
+                            continue;
+                        }
+                        if only_synth_unres
+                            && !pos_is_exec_or_state
+                            && !is_guarded_flag_sink(&raw_ws)
+                            && !seg_has_braced_mod(seg)
+                            && !seg_has_pos
+                            && !pos_has_write_redir
+                            && !matches!(next_join, Some("|" | "|&"))
+                            && !seg.contains("@P")
+                            && !seg.contains("$((")
+                            && !seg.contains("$[")
+                        {
                             if !all_exp.contains(seg) {
                                 all_exp.push(seg.clone());
                             }
@@ -6947,6 +7644,7 @@ impl<'a> ParseCtx<'a> {
         let mut variants = vec![body.to_string()];
         let mut any_expanded = false;
         let mut hit_cap = false;
+        let mut hit_synth = false;
         let mut dp_steps = 0usize;
         for step in 0..MAX_EXP_STEPS {
             let mut nxt = Vec::new();
@@ -6990,7 +7688,15 @@ impl<'a> ParseCtx<'a> {
                         sub_from = abs_end;
                         continue;
                     }
-                    if pvs.iter().any(|pv| pv.contains(UNRESOLVED)) {
+                    let has_synth_pv = pvs.iter().any(|pv| pv.contains(UNRESOLVED_SYNTH));
+                    let has_other_unres_pv = pvs
+                        .iter()
+                        .any(|pv| pv.contains(UNRESOLVED) && !pv.contains(UNRESOLVED_SYNTH));
+                    if has_synth_pv {
+                        hit_synth = true;
+                        any_expanded = true;
+                    }
+                    if has_other_unres_pv {
                         hit_cap = true;
                         any_expanded = true;
                     }
@@ -7107,7 +7813,15 @@ impl<'a> ParseCtx<'a> {
                         lit_from = abs_end;
                         continue;
                     }
-                    if pvs.iter().any(|pv| pv.contains(UNRESOLVED)) {
+                    let has_synth_pv = pvs.iter().any(|pv| pv.contains(UNRESOLVED_SYNTH));
+                    let has_other_unres_pv = pvs
+                        .iter()
+                        .any(|pv| pv.contains(UNRESOLVED) && !pv.contains(UNRESOLVED_SYNTH));
+                    if has_synth_pv {
+                        hit_synth = true;
+                        any_expanded = true;
+                    }
+                    if has_other_unres_pv {
                         hit_cap = true;
                         any_expanded = true;
                     }
@@ -8831,6 +9545,9 @@ impl<'a> ParseCtx<'a> {
         if hit_cap {
             variants.push(UNRESOLVED.to_string());
         }
+        if hit_synth {
+            variants.push(UNRESOLVED_SYNTH.to_string());
+        }
         if !any_expanded {
             return Vec::new();
         }
@@ -8853,6 +9570,13 @@ impl<'a> ParseCtx<'a> {
         let ws = peel_shell(raw_ws);
         let head = basename(&ws[0]);
         let mut bodies = inner_body_parts(&ws);
+        if SHELLS.contains(&head) {
+            for (_, fn_body) in extract_bash_func_exports(raw_args, assigns, raw_ws) {
+                if !bodies.contains(&fn_body) {
+                    bodies.push(fn_body);
+                }
+            }
+        }
         if head == "eval" || SHELLS.contains(&head) {
             let mut extra = Vec::new();
             let outer_posix = self.in_posix_sh;
@@ -8869,10 +9593,37 @@ impl<'a> ParseCtx<'a> {
                     };
                     // Isolate outer positional keys (`0`, `1`, ..., `__pos_all__`) during the
                     // outer named-var expansion pass so `set -- -rf /; bash -c 'rm "$1"' _ safe`
-                    // never leaks outer positionals into the child shell body.
+                    // never leaks outer positionals into the child shell body. Only run the outer
+                    // pass when the body actually references a tracked outer variable or outer
+                    // `SUB_MARK`, so literal inner `$(... | tr ...)` is evaluated per-segment in
+                    // `expand_shell_pos_body` below instead of failing closed as a whole body.
                     let saved_outer_pos = self.save_and_bind_pos_keys(&[]);
+                    let outer_has_synth_var = self
+                        .assigned
+                        .values()
+                        .any(|vs| vs.iter().any(|v| v.contains(UNRESOLVED_SYNTH)));
                     for b in &bodies {
-                        extra.extend(self.expand_body_vars(b, false, None, false, outer_posix));
+                        if b.contains(SUB_MARK)
+                            || ((!self.assigned.is_empty()
+                                || !self.array_elems.is_empty()
+                                || !self.nameref_targets.is_empty())
+                                && seg_references_tracked_var(
+                                    b,
+                                    &self.assigned,
+                                    &self.array_elems,
+                                    &self.nameref_targets,
+                                ))
+                        {
+                            for e in self.expand_body_vars(b, false, None, false, outer_posix) {
+                                if e == UNRESOLVED_SYNTH
+                                    && !b.contains(SUB_MARK)
+                                    && !outer_has_synth_var
+                                {
+                                    continue;
+                                }
+                                extra.push(e);
+                            }
+                        }
                     }
                     self.restore_saved_assigns(saved_outer_pos);
                     // Restrict child `bash -c` / `sh -c` named-var environment to ONLY exported
@@ -8880,6 +9631,13 @@ impl<'a> ParseCtx<'a> {
                     // vars (`x=5; bash -c '"${@:x}"'`, `p=--force; bash -c '${1#$p}'`) never leak.
                     let child_env = self.child_shell_assigned(raw_args, assigns, raw_ws);
                     let opts = child_shell_opts(&child_env, head, &inv);
+                    let child_funcs = self.child_bash_func_outs(
+                        raw_args,
+                        assigns,
+                        raw_ws,
+                        &self.func_outs.clone(),
+                        &self.exported_funcs.clone(),
+                    );
                     let child_nocase = if opts.nocasematch {
                         NocaseMode::On
                     } else {
@@ -8893,6 +9651,8 @@ impl<'a> ParseCtx<'a> {
                     let saved_ro = std::mem::take(&mut self.readonly_vars);
                     let saved_nr = std::mem::take(&mut self.nameref_targets);
                     let saved_case = std::mem::take(&mut self.case_vars);
+                    let saved_funcs = std::mem::replace(&mut self.func_outs, child_funcs);
+                    let saved_flow_out = std::mem::take(&mut self.flow_out);
                     let saved_dp =
                         std::mem::replace(&mut self.disabled_printf, DisableMode::Enabled);
                     let saved_de = std::mem::replace(&mut self.disabled_echo, DisableMode::Enabled);
@@ -8918,6 +9678,8 @@ impl<'a> ParseCtx<'a> {
                     self.readonly_vars = saved_ro;
                     self.nameref_targets = saved_nr;
                     self.case_vars = saved_case;
+                    self.func_outs = saved_funcs;
+                    self.flow_out = saved_flow_out;
                     self.disabled_printf = saved_dp;
                     self.disabled_echo = saved_de;
                     self.opaque_abort_state = saved_oa;
@@ -9122,6 +9884,135 @@ impl<'a> ParseCtx<'a> {
         Some((eff_kind, None, body))
     }
 
+    /// Dynamically re-evaluate a function body against the current function and variable
+    /// environment (handling forward-declared callees, redefined callees, and late-assigned
+    /// variables), cycle-guarded by `self.active_func_evals`.
+    fn eval_func_body_outs(
+        &mut self,
+        fn_name: &str,
+        body_text: &str,
+        scope: &FuncEvalScope<'_>,
+    ) -> Option<FuncOut> {
+        if body_text.trim().is_empty()
+            || self.active_func_evals.contains(fn_name)
+            || self.active_func_evals.len() >= 4
+        {
+            return None;
+        }
+        self.active_func_evals.insert(fn_name.to_string());
+        let trimmed = body_text.trim();
+        let wrapped = if trimmed.starts_with('{') || trimmed.starts_with('(') {
+            format!("__of_dyn_eval__() {trimmed}")
+        } else {
+            format!("__of_dyn_eval__() {{\n{trimmed}\n}}")
+        };
+        let saved_assigned = std::mem::replace(&mut self.assigned, scope.assigned.clone());
+        let saved_maybe_unset = std::mem::replace(&mut self.maybe_unset, scope.maybe_unset.clone());
+        let saved_arrays = std::mem::replace(&mut self.array_elems, scope.arrays.clone());
+        let saved_funcs = std::mem::replace(&mut self.func_outs, scope.funcs.clone());
+        let saved_exp_funcs =
+            std::mem::replace(&mut self.exported_funcs, scope.exported_funcs.clone());
+        let saved_pos_states = if !scope.call_args.is_empty() {
+            let clean_args: Vec<String> = scope
+                .call_args
+                .iter()
+                .map(|a| a.replace(QNL, "\n"))
+                .collect();
+            Some(std::mem::replace(
+                &mut self.pos_states,
+                vec![(clean_args, false)],
+            ))
+        } else {
+            None
+        };
+        let saved_flow_out = std::mem::take(&mut self.flow_out);
+        let saved_in_capture = std::mem::replace(&mut self.in_flow_out_capture, true);
+        let mut scratch = BTreeMap::new();
+        let _ = self
+            .substitution_bodies(
+                &wrapped,
+                SubScanOpts {
+                    depth: 1,
+                    stop_paren: false,
+                    flat: false,
+                },
+            )
+            .and_then(|sub| {
+                self.flow(
+                    &sub.surface,
+                    &sub.flow_surface,
+                    &sub.docs,
+                    scope.inherit_stdin,
+                    scope.inherit_fds,
+                    &mut scratch,
+                )
+            });
+        let result = self.func_outs.remove("__of_dyn_eval__");
+        self.in_flow_out_capture = saved_in_capture;
+        self.flow_out = saved_flow_out;
+        if let Some(prev_pos) = saved_pos_states {
+            self.pos_states = prev_pos;
+        }
+        self.exported_funcs = saved_exp_funcs;
+        self.func_outs = saved_funcs;
+        self.array_elems = saved_arrays;
+        self.maybe_unset = saved_maybe_unset;
+        self.assigned = saved_assigned;
+        self.active_func_evals.remove(fn_name);
+        result
+    }
+
+    /// Build the function-output map inherited by a child Bash process via `export -f` /
+    /// `declare -fx` and inline `BASH_FUNC_<name>%%=() { ... }` environment entries.
+    fn child_bash_func_outs(
+        &mut self,
+        raw_args: &[String],
+        assigns: &[String],
+        raw_ws: &[String],
+        parent_funcs: &FuncOutMap,
+        exported_funcs: &BTreeSet<String>,
+    ) -> FuncOutMap {
+        let mut out: FuncOutMap = BTreeMap::new();
+        for name in exported_funcs {
+            if let Some(info) = parent_funcs.get(name) {
+                out.insert(name.clone(), info.clone());
+            }
+        }
+        let env_funcs = extract_bash_func_exports(raw_args, assigns, raw_ws);
+        for (fn_name, fn_body) in env_funcs {
+            let eval_key = format!("__env_fn_{fn_name}");
+            let empty_assigned = BTreeMap::new();
+            let empty_mu = BTreeSet::new();
+            let empty_arr = BTreeMap::new();
+            let empty_exp = BTreeSet::new();
+            let empty_fds = HashMap::new();
+            let fscope = FuncEvalScope {
+                funcs: &out,
+                assigned: &empty_assigned,
+                maybe_unset: &empty_mu,
+                arrays: &empty_arr,
+                exported_funcs: &empty_exp,
+                call_args: &[],
+                inherit_stdin: &[],
+                inherit_fds: &empty_fds,
+            };
+            if let Some(mut fo) = self.eval_func_body_outs(&eval_key, &fn_body, &fscope) {
+                if fo.body_text.is_empty() {
+                    fo.body_text = fn_body;
+                    fo.has_dynamic_call = true;
+                }
+                out.insert(fn_name, fo);
+            } else {
+                let mut fo = FuncOut::default();
+                fo.blind_fds.insert("1".to_string());
+                fo.body_text = fn_body;
+                fo.has_dynamic_call = true;
+                out.insert(fn_name, fo);
+            }
+        }
+        out
+    }
+
     /// Extract concrete stdout variants emitted by an inline shell or `eval` invocation
     /// (`bash -c 'echo ...'`, `/bin/sh -c 'echo ...'`, `bash --posix -O xpg_echo -c 'echo ...'`,
     /// `eval 'echo ...'`) when its stdout feeds a pipe, group, `<(...)` substitution, or `>(...)`.
@@ -9183,66 +10074,74 @@ impl<'a> ParseCtx<'a> {
         } else {
             return None;
         };
-        let child_bodies: Vec<String> =
-            if raw_body.contains('$') || raw_body.contains('`') || raw_body.contains(SUB_MARK) {
-                if is_eval {
-                    let exps = self.expand_body_vars(&raw_body, false, None, false, opts.posix);
-                    if exps.is_empty() {
-                        vec![raw_body]
-                    } else {
-                        exps
-                    }
+        let child_funcs = if is_eval {
+            self.func_outs.clone()
+        } else {
+            let pfuncs = self.func_outs.clone();
+            let pexp = self.exported_funcs.clone();
+            self.child_bash_func_outs(raw_args, assigns, raw_ws, &pfuncs, &pexp)
+        };
+        let child_bodies: Vec<String> = if raw_body.contains('$')
+            || raw_body.contains('`')
+            || raw_body.contains(SUB_MARK)
+        {
+            if is_eval {
+                let exps = self.expand_body_vars(&raw_body, false, None, false, opts.posix);
+                if exps.is_empty() {
+                    vec![raw_body]
                 } else {
-                    let child_nocase = if opts.nocasematch {
-                        NocaseMode::On
-                    } else {
-                        NocaseMode::Off
-                    };
-                    let child_xpg = if opts.xpg_echo {
-                        NocaseMode::On
-                    } else {
-                        NocaseMode::Off
-                    };
-                    let saved_assigned = std::mem::replace(&mut self.assigned, child_env.clone());
-                    let saved_maybe_unset = std::mem::take(&mut self.maybe_unset);
-                    let saved_arrays = std::mem::take(&mut self.array_elems);
-                    let saved_int = std::mem::take(&mut self.int_vars);
-                    let saved_assoc = std::mem::take(&mut self.assoc_vars);
-                    let saved_ro = std::mem::take(&mut self.readonly_vars);
-                    let saved_nr = std::mem::take(&mut self.nameref_targets);
-                    let saved_case = std::mem::take(&mut self.case_vars);
-                    let saved_func_outs = std::mem::take(&mut self.func_outs);
-                    let saved_flow_out = std::mem::take(&mut self.flow_out);
-                    let saved_dp =
-                        std::mem::replace(&mut self.disabled_printf, DisableMode::Enabled);
-                    let saved_de = std::mem::replace(&mut self.disabled_echo, DisableMode::Enabled);
-                    let saved_oa = std::mem::replace(&mut self.opaque_abort_state, false);
-                    let saved_nocase = std::mem::replace(&mut self.nocasematch, child_nocase);
-                    let saved_xpg = std::mem::replace(&mut self.xpg_echo, child_xpg);
-                    let exp_res = self.expand_shell_pos_body(&raw_body, &pos_all, opts.posix);
-                    self.assigned = saved_assigned;
-                    self.maybe_unset = saved_maybe_unset;
-                    self.array_elems = saved_arrays;
-                    self.int_vars = saved_int;
-                    self.assoc_vars = saved_assoc;
-                    self.readonly_vars = saved_ro;
-                    self.nameref_targets = saved_nr;
-                    self.case_vars = saved_case;
-                    self.func_outs = saved_func_outs;
-                    self.flow_out = saved_flow_out;
-                    self.disabled_printf = saved_dp;
-                    self.disabled_echo = saved_de;
-                    self.opaque_abort_state = saved_oa;
-                    self.nocasematch = saved_nocase;
-                    self.xpg_echo = saved_xpg;
-                    match exp_res {
-                        Ok(v) if !v.is_empty() => v,
-                        _ => vec![raw_body],
-                    }
+                    exps
                 }
             } else {
-                vec![raw_body]
-            };
+                let child_nocase = if opts.nocasematch {
+                    NocaseMode::On
+                } else {
+                    NocaseMode::Off
+                };
+                let child_xpg = if opts.xpg_echo {
+                    NocaseMode::On
+                } else {
+                    NocaseMode::Off
+                };
+                let saved_assigned = std::mem::replace(&mut self.assigned, child_env.clone());
+                let saved_maybe_unset = std::mem::take(&mut self.maybe_unset);
+                let saved_arrays = std::mem::take(&mut self.array_elems);
+                let saved_int = std::mem::take(&mut self.int_vars);
+                let saved_assoc = std::mem::take(&mut self.assoc_vars);
+                let saved_ro = std::mem::take(&mut self.readonly_vars);
+                let saved_nr = std::mem::take(&mut self.nameref_targets);
+                let saved_case = std::mem::take(&mut self.case_vars);
+                let saved_func_outs = std::mem::replace(&mut self.func_outs, child_funcs.clone());
+                let saved_flow_out = std::mem::take(&mut self.flow_out);
+                let saved_dp = std::mem::replace(&mut self.disabled_printf, DisableMode::Enabled);
+                let saved_de = std::mem::replace(&mut self.disabled_echo, DisableMode::Enabled);
+                let saved_oa = std::mem::replace(&mut self.opaque_abort_state, false);
+                let saved_nocase = std::mem::replace(&mut self.nocasematch, child_nocase);
+                let saved_xpg = std::mem::replace(&mut self.xpg_echo, child_xpg);
+                let exp_res = self.expand_shell_pos_body(&raw_body, &pos_all, opts.posix);
+                self.assigned = saved_assigned;
+                self.maybe_unset = saved_maybe_unset;
+                self.array_elems = saved_arrays;
+                self.int_vars = saved_int;
+                self.assoc_vars = saved_assoc;
+                self.readonly_vars = saved_ro;
+                self.nameref_targets = saved_nr;
+                self.case_vars = saved_case;
+                self.func_outs = saved_func_outs;
+                self.flow_out = saved_flow_out;
+                self.disabled_printf = saved_dp;
+                self.disabled_echo = saved_de;
+                self.opaque_abort_state = saved_oa;
+                self.nocasematch = saved_nocase;
+                self.xpg_echo = saved_xpg;
+                match exp_res {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => vec![raw_body],
+                }
+            }
+        } else {
+            vec![raw_body]
+        };
 
         let mut all_outs: Vec<(String, bool)> = Vec::new();
         let mut any_blind = false;
@@ -9309,18 +10208,27 @@ impl<'a> ParseCtx<'a> {
                     body_blind = true;
                 }
             }
-            if (per_seg.is_empty() || body_blind) && self.scan_depth < 8 {
+            let body_needs_flow = cb.contains('$')
+                || cb.contains('`')
+                || cb.contains(SUB_MARK)
+                || !inherit_stdin.is_empty()
+                || !inherit_fds.is_empty()
+                || !child_funcs.is_empty();
+            if (per_seg.is_empty() || body_blind || body_needs_flow) && self.scan_depth < 8 {
+                self.scan_depth += 1;
                 let flow_vars = if is_eval {
                     self.flow_output_variants(cb, inherit_stdin, inherit_fds)
                 } else {
                     let sc = ChildPartScope {
                         assigned: child_env.clone(),
                         opts,
+                        func_outs: child_funcs.clone(),
                     };
                     self.with_isolated_child_scope(&sc, |this| {
                         this.flow_output_variants(cb, inherit_stdin, inherit_fds)
                     })
                 };
+                self.scan_depth -= 1;
                 if !flow_vars.is_empty() {
                     for fv in flow_vars {
                         let item = (fv, true);
@@ -9634,6 +10542,7 @@ impl<'a> ParseCtx<'a> {
         let init_flow_maybe_unset = self.maybe_unset.clone();
         let init_flow_arrays = self.array_elems.clone();
         let init_exported_vars = self.exported_vars.clone();
+        let init_exported_funcs = self.exported_funcs.clone();
         let init_allexport = self.allexport;
         let init_nocase = self.nocasematch;
         let init_xpg_echo = self.xpg_echo;
@@ -9662,6 +10571,7 @@ impl<'a> ParseCtx<'a> {
             local = written.clone();
             self.pos_states = init_pos_states.clone();
             self.exported_vars = init_exported_vars.clone();
+            self.exported_funcs = init_exported_funcs.clone();
             self.allexport = init_allexport;
             self.nocasematch = init_nocase;
             self.xpg_echo = init_xpg_echo;
@@ -9696,6 +10606,8 @@ impl<'a> ParseCtx<'a> {
             let mut flow_readonly_vars: BTreeSet<String> = init_readonly_vars.clone();
             let mut flow_nameref_targets: BTreeMap<String, String> = init_nameref_targets.clone();
             let mut flow_func_outs: FuncOutMap = init_func_outs.clone();
+            let mut flow_exported_funcs: BTreeSet<String> = init_exported_funcs.clone();
+            let mut flow_aliases: BTreeMap<String, String> = BTreeMap::new();
             let mut read_stream_tails: FdMap = HashMap::new();
             let mut proc_sub_chunks: ProcSubChunkMap = BTreeMap::new();
             let mut pipe_started_cond = false;
@@ -9922,6 +10834,8 @@ impl<'a> ParseCtx<'a> {
                         maybe_unset: flow_maybe_unset.clone(),
                         array_elems: flow_array_elems.clone(),
                         exported_vars: self.exported_vars.clone(),
+                        exported_funcs: flow_exported_funcs.clone(),
+                        aliases: flow_aliases.clone(),
                         allexport: self.allexport,
                         exec_fd_map: exec_fd_map.clone(),
                         int_vars: flow_int_vars.clone(),
@@ -9976,6 +10890,8 @@ impl<'a> ParseCtx<'a> {
                     &ws,
                     flow_is_cond || !flow_subshells.is_empty(),
                 );
+                apply_export_func_updates(&ws, &mut flow_exported_funcs, flow_is_cond);
+                apply_alias_updates(&ws, &mut flow_aliases, flow_is_cond);
                 apply_set_eu_opts(
                     &ws,
                     &mut flow_errexit,
@@ -9988,6 +10904,7 @@ impl<'a> ParseCtx<'a> {
                 apply_enable_printf(&ws, &mut flow_disabled_printf, flow_is_cond);
                 apply_enable_echo(&ws, &mut flow_disabled_echo, flow_is_cond);
                 if flow_subshells.is_empty() {
+                    apply_export_func_updates(&ws, &mut self.exported_funcs, flow_is_cond);
                     apply_set_eu_opts(
                         &ws,
                         &mut self.shell_errexit,
@@ -10001,6 +10918,7 @@ impl<'a> ParseCtx<'a> {
                     apply_enable_echo(&ws, &mut self.disabled_echo, flow_is_cond);
                 }
 
+                let prev_group_len = flow_group_outs.len();
                 for (gi, (is_fn, cond_delta, is_compound_ctrl, shape_fn_name)) in
                     flow_shape.open_groups.iter().enumerate()
                 {
@@ -10044,6 +10962,8 @@ impl<'a> ParseCtx<'a> {
                         opened_cond,
                         base_cond_depth: flow_cond_before + cond_delta,
                         base_brace_len: flow_cond_braces.len(),
+                        body_segs: Vec::new(),
+                        has_dynamic_call: false,
                     });
                     // Inside a group, commands write to group-local FDs (identity table); the
                     // enclosing `base_exec_fd_map`, pipe, and closer redirections compose at close.
@@ -10549,8 +11469,12 @@ impl<'a> ParseCtx<'a> {
                         peel_leading_kw(&w).first().map(|h| basename(h).to_string())
                     });
                 let is_set_or_shift = matches!(cleaned_head.as_deref(), Some("set" | "shift"));
-                let pipes_out_diag =
-                    matches!(next_join, Some("|" | "|&")) || self.in_flow_out_capture;
+                let exec_stdout_diverted = fd_table_get(&exec_fd_map, "1")
+                    .iter()
+                    .any(|d| d.as_deref() != Some("1"));
+                let pipes_out_diag = matches!(next_join, Some("|" | "|&"))
+                    || self.in_flow_out_capture
+                    || exec_stdout_diverted;
                 let has_write_redir_diag = seg_redirs
                     .iter()
                     .any(|(_, op, _)| FILE_WRITE_OPS.contains(&op.as_str()) || op == ">&");
@@ -10619,27 +11543,23 @@ impl<'a> ParseCtx<'a> {
                         std::mem::replace(&mut self.nocasematch, flow_nocasematch);
                     let saved_self_nr =
                         std::mem::replace(&mut self.nameref_targets, flow_nameref_targets.clone());
-                    let saved_flow_out = if saved_self_assigned != self.assigned {
+                    let saved_self_funcs =
+                        std::mem::replace(&mut self.func_outs, flow_func_outs.clone());
+                    let saved_self_exp_funcs =
+                        std::mem::replace(&mut self.exported_funcs, flow_exported_funcs.clone());
+                    let saved_flow_out = if saved_self_assigned != self.assigned
+                        || saved_self_funcs != self.func_outs
+                        || saved_self_exp_funcs != self.exported_funcs
+                    {
                         Some(std::mem::take(&mut self.flow_out))
                     } else {
                         None
                     };
-                    let mut raw_res: Result<(), String> = Ok(());
+                    let mut all_exps: Vec<String> = Vec::new();
                     for (pv, sd) in states {
-                        match self.expand_raw_pos_seg(seg, &pv, sd, is_px) {
-                            Ok(exps) => {
-                                for exp in exps {
-                                    if !pos_state_variants.contains(&exp) {
-                                        pos_state_variants.push(exp.clone());
-                                    }
-                                    if !is_set_or_shift && !pre.is_bare {
-                                        feeds.push(StageFeed::new(FeedKind::shell(), exp, false));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                raw_res = Err(e);
-                                break;
+                        for exp in self.expand_raw_pos_seg(seg, &pv, sd, is_px) {
+                            if !all_exps.contains(&exp) {
+                                all_exps.push(exp);
                             }
                         }
                     }
@@ -10651,7 +11571,104 @@ impl<'a> ParseCtx<'a> {
                     self.array_elems = saved_self_arrays;
                     self.nocasematch = saved_self_nocase;
                     self.nameref_targets = saved_self_nr;
-                    raw_res?;
+                    self.func_outs = saved_self_funcs;
+                    self.exported_funcs = saved_self_exp_funcs;
+                    let has_synth_exp = all_exps.iter().any(|e| e.contains(UNRESOLVED_SYNTH));
+                    let has_non_synth_unres = all_exps
+                        .iter()
+                        .any(|e| e.contains(UNRESOLVED) && !e.contains(UNRESOLVED_SYNTH));
+                    let shell_c_dyn = !ws.is_empty() && {
+                        let sh_ws = peel_shell(&ws);
+                        let sh_h = basename(&sh_ws[0]);
+                        SHELLS.contains(&sh_h) && {
+                            let inv = parse_shell_invocation(&sh_ws);
+                            inv.has_c
+                                && sh_ws
+                                    .get(inv.operand_idx)
+                                    .is_some_and(|c| c.contains('$') || c.contains(SUB_MARK))
+                        }
+                    };
+                    let must_check_unresolved = has_non_synth_unres
+                        || seg_has_braced
+                        || seg_has_pos_ref
+                        || seg_has_dyn_assign
+                        || is_state_builtin
+                        || shell_c_dyn
+                        || (is_guarded_flag_sink(&ws) && has_synth_exp)
+                        || ws
+                            .first()
+                            .is_some_and(|w| w.contains('$') || w.contains(SUB_MARK));
+                    if must_check_unresolved && all_exps.iter().any(|e| e.contains(UNRESOLVED)) {
+                        let bare_items: Vec<(String, bool, String)> = pre
+                            .persistent
+                            .iter()
+                            .chain(pre.prefix.iter())
+                            .cloned()
+                            .collect();
+                        let is_safe_arith_bare = pre.is_bare
+                            && !has_write_redir_diag
+                            && !seg.contains("@P")
+                            && is_safe_numeric_arith_assign(&bare_items, &flow_assigned);
+                        let is_safe_bare_assign = is_safe_arith_bare
+                            || ((pre.is_bare
+                                || (matches!(head, "for" | "select")
+                                    && ws.len() >= 2
+                                    && is_ident(&ws[1])
+                                    && !pipes_out_diag
+                                    && !group_stdout_observed))
+                                && !has_exec_expansion_diag
+                                && !has_write_redir_diag);
+                        if is_safe_bare_assign {
+                            for (k, _, v) in pre.persistent.iter().chain(pre.prefix.iter()) {
+                                let mk = if is_safe_arith_bare && k != "IFS" && is_pure_arith_rhs(v)
+                                {
+                                    UNRESOLVED_NUM
+                                } else if has_synth_exp {
+                                    UNRESOLVED_SYNTH
+                                } else {
+                                    UNRESOLVED
+                                };
+                                flow_assigned
+                                    .entry(k.clone())
+                                    .or_default()
+                                    .insert(mk.to_string());
+                                if flow_subshells.is_empty() {
+                                    self.assign(k, mk.to_string());
+                                }
+                                if flow_array_elems.contains_key(k) {
+                                    flow_array_elems.insert(k.clone(), None);
+                                }
+                            }
+                            if matches!(head, "for" | "select") && ws.len() >= 2 && is_ident(&ws[1])
+                            {
+                                let for_mk = if has_synth_exp {
+                                    UNRESOLVED_SYNTH
+                                } else {
+                                    UNRESOLVED
+                                };
+                                flow_assigned
+                                    .entry(ws[1].clone())
+                                    .or_default()
+                                    .insert(for_mk.to_string());
+                                if flow_subshells.is_empty() {
+                                    self.assign(&ws[1], for_mk.to_string());
+                                }
+                            }
+                        } else if !is_harmless_diag || seg_has_braced || seg_has_pos_ref {
+                            return Err(
+                                "unresolvable dynamic expansion inside shell positional body"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    for exp in all_exps {
+                        if !pos_state_variants.contains(&exp) {
+                            pos_state_variants.push(exp.clone());
+                        }
+                        if !is_set_or_shift && !pre.is_bare && !exp.contains(UNRESOLVED) {
+                            feeds.push(StageFeed::new(FeedKind::shell(), exp, false));
+                        }
+                    }
                 } else if seg_has_scalar_mod {
                     let is_px = self.in_posix_sh;
                     let saved_self_assigned =
@@ -10664,7 +11681,14 @@ impl<'a> ParseCtx<'a> {
                         std::mem::replace(&mut self.nocasematch, flow_nocasematch);
                     let saved_self_nr =
                         std::mem::replace(&mut self.nameref_targets, flow_nameref_targets.clone());
-                    let saved_flow_out = if saved_self_assigned != self.assigned {
+                    let saved_self_funcs =
+                        std::mem::replace(&mut self.func_outs, flow_func_outs.clone());
+                    let saved_self_exp_funcs =
+                        std::mem::replace(&mut self.exported_funcs, flow_exported_funcs.clone());
+                    let saved_flow_out = if saved_self_assigned != self.assigned
+                        || saved_self_funcs != self.func_outs
+                        || saved_self_exp_funcs != self.exported_funcs
+                    {
                         Some(std::mem::take(&mut self.flow_out))
                     } else {
                         None
@@ -10678,6 +11702,8 @@ impl<'a> ParseCtx<'a> {
                     self.array_elems = saved_self_arrays;
                     self.nocasematch = saved_self_nocase;
                     self.nameref_targets = saved_self_nr;
+                    self.func_outs = saved_self_funcs;
+                    self.exported_funcs = saved_self_exp_funcs;
                     let shell_c_dyn = !ws.is_empty() && {
                         let sh_ws = peel_shell(&ws);
                         let sh_h = basename(&sh_ws[0]);
@@ -10689,10 +11715,12 @@ impl<'a> ParseCtx<'a> {
                                     .is_some_and(|c| c.contains('$') || c.contains(SUB_MARK))
                         }
                     };
+                    let has_synth_exp = exps.iter().any(|e| e.contains(UNRESOLVED_SYNTH));
                     let must_check_unresolved = seg_has_braced
                         || seg_has_dyn_assign
                         || is_state_builtin
                         || shell_c_dyn
+                        || (is_guarded_flag_sink(&ws) && has_synth_exp)
                         || ws
                             .first()
                             .is_some_and(|w| w.contains('$') || w.contains(SUB_MARK));
@@ -10721,6 +11749,8 @@ impl<'a> ParseCtx<'a> {
                                 let mk = if is_safe_arith_bare && k != "IFS" && is_pure_arith_rhs(v)
                                 {
                                     UNRESOLVED_NUM
+                                } else if has_synth_exp {
+                                    UNRESOLVED_SYNTH
                                 } else {
                                     UNRESOLVED
                                 };
@@ -10737,12 +11767,17 @@ impl<'a> ParseCtx<'a> {
                             }
                             if matches!(head, "for" | "select") && ws.len() >= 2 && is_ident(&ws[1])
                             {
+                                let for_mk = if has_synth_exp {
+                                    UNRESOLVED_SYNTH
+                                } else {
+                                    UNRESOLVED
+                                };
                                 flow_assigned
                                     .entry(ws[1].clone())
                                     .or_default()
-                                    .insert(UNRESOLVED.to_string());
+                                    .insert(for_mk.to_string());
                                 if flow_subshells.is_empty() {
-                                    self.assign(&ws[1], UNRESOLVED.to_string());
+                                    self.assign(&ws[1], for_mk.to_string());
                                 }
                             }
                         } else if !is_harmless_diag {
@@ -10757,6 +11792,16 @@ impl<'a> ParseCtx<'a> {
                         }
                         if !is_set_or_shift && !pre.is_bare && !exp.contains(UNRESOLVED) {
                             feeds.push(StageFeed::new(FeedKind::shell(), exp, false));
+                        }
+                    }
+                }
+                if !flow_aliases.is_empty() && !matches!(head, "alias" | "unalias") {
+                    if let Some(alias_exp) = expand_aliases_in_seg(seg, &flow_aliases) {
+                        if !pos_state_variants.contains(&alias_exp) {
+                            pos_state_variants.push(alias_exp.clone());
+                        }
+                        if !is_set_or_shift && !pre.is_bare {
+                            feeds.push(StageFeed::new(FeedKind::shell(), alias_exp, false));
                         }
                     }
                 }
@@ -10834,8 +11879,7 @@ impl<'a> ParseCtx<'a> {
                     }
                     (outs, bld)
                 } else if PASS_THROUGH.contains(&head) {
-                    let ops: Vec<&String> =
-                        ws[1..].iter().filter(|a| !a.starts_with('-')).collect();
+                    let ops = pass_through_operands(head, &ws[1..]);
                     let append = ws[1..]
                         .iter()
                         .any(|a| a == "--append" || is_short_cluster_with(a, 'a'));
@@ -10845,7 +11889,7 @@ impl<'a> ParseCtx<'a> {
                     } else {
                         (stdin.clone(), blind || stdin.is_empty())
                     };
-                    for f in ops {
+                    for f in &ops {
                         if head == "tee" {
                             write_file(&mut local, f, &stdin_texts, append);
                             if let Some(sub_idx) = extract_sub_mark_idx(f) {
@@ -10885,9 +11929,20 @@ impl<'a> ParseCtx<'a> {
                     }
                     (cur_out, cur_blind)
                 } else if !ws.is_empty() {
-                    if let Some((so, sb)) =
-                        self.shell_c_stdout_outputs(args, &seg_assigns, &ws, &stdin, &fds)
+                    let saved_sc_funcs =
+                        std::mem::replace(&mut self.func_outs, flow_func_outs.clone());
+                    let saved_sc_exp_funcs =
+                        std::mem::replace(&mut self.exported_funcs, flow_exported_funcs.clone());
+                    let saved_sc_fo = if saved_sc_funcs != self.func_outs
+                        || saved_sc_exp_funcs != self.exported_funcs
                     {
+                        Some(std::mem::take(&mut self.flow_out))
+                    } else {
+                        None
+                    };
+                    let shell_c_res =
+                        self.shell_c_stdout_outputs(args, &seg_assigns, &ws, &stdin, &fds);
+                    let res_pair = if let Some((so, sb)) = shell_c_res {
                         (so, sb)
                     } else if !pos_state_variants.is_empty() {
                         let mut exp_outs: Vec<(String, bool)> = Vec::new();
@@ -10943,43 +11998,106 @@ impl<'a> ParseCtx<'a> {
                         }
                     } else {
                         (Vec::new(), true)
+                    };
+                    if let Some(prev_fo) = saved_sc_fo {
+                        self.flow_out = prev_fo;
                     }
+                    self.func_outs = saved_sc_funcs;
+                    self.exported_funcs = saved_sc_exp_funcs;
+                    res_pair
                 } else {
                     (Vec::new(), true)
                 };
+                if out.is_empty() && head == "trap" && self.scan_depth < 8 {
+                    if let Some(action) = extract_trap_action(&ws) {
+                        let saved_t_assigned =
+                            std::mem::replace(&mut self.assigned, flow_assigned.clone());
+                        let saved_t_mu =
+                            std::mem::replace(&mut self.maybe_unset, flow_maybe_unset.clone());
+                        let saved_t_arr =
+                            std::mem::replace(&mut self.array_elems, flow_array_elems.clone());
+                        let saved_t_funcs =
+                            std::mem::replace(&mut self.func_outs, flow_func_outs.clone());
+                        let saved_t_exp_funcs = std::mem::replace(
+                            &mut self.exported_funcs,
+                            flow_exported_funcs.clone(),
+                        );
+                        let saved_t_fo = std::mem::take(&mut self.flow_out);
+                        self.scan_depth += 1;
+                        let trap_vars = self.flow_output_variants(&action, &stdin, &fds);
+                        self.scan_depth -= 1;
+                        self.flow_out = saved_t_fo;
+                        self.exported_funcs = saved_t_exp_funcs;
+                        self.func_outs = saved_t_funcs;
+                        self.array_elems = saved_t_arr;
+                        self.maybe_unset = saved_t_mu;
+                        self.assigned = saved_t_assigned;
+                        if !trap_vars.is_empty() {
+                            out = trap_vars
+                                .into_iter()
+                                .filter(|v| !v.is_empty())
+                                .map(|v| (v, true))
+                                .collect();
+                            out_blind = out.iter().any(|(v, _)| v.contains(UNRESOLVED));
+                        } else {
+                            let all_silent = split_segments(&action).iter().all(|(_, sseg)| {
+                                try_tokenize_seg(sseg)
+                                    .ok()
+                                    .and_then(|(a, _)| try_command_words_with_assigns(&a).ok())
+                                    .is_some_and(|(_, sws)| {
+                                        let sh = sws.first().map(|w| basename(w)).unwrap_or("");
+                                        sh.is_empty() || is_truly_silent_group_cmd(sh, &sws)
+                                    })
+                            });
+                            out_blind = !all_silent;
+                        }
+                    }
+                }
                 if out.is_empty()
-                    && OPAQUE_FILTERS.contains(&head)
+                    && !ws.is_empty()
+                    && head != "trap"
+                    && !is_truly_silent_group_cmd(head, &ws)
                     && !flow_func_outs.contains_key(head)
                     && !self.func_outs.contains_key(head)
                 {
-                    let filter_has_input = !stdin.is_empty()
-                        || ws[1..].iter().any(|a| {
-                            !a.starts_with('-')
-                                && (is_stdin_path(a)
-                                    || fd_path_redir(a)
-                                        .and_then(|fk| fds.get(&fk))
-                                        .is_some_and(|v| !v.is_empty())
-                                    || !self.file_texts_with_io(a, &local, &stdin, &fds).is_empty())
-                        })
-                        || (matches!(
-                            head,
-                            "awk"
-                                | "gawk"
-                                | "mawk"
-                                | "nawk"
-                                | "jq"
-                                | "perl"
-                                | "python"
-                                | "python3"
-                                | "ruby"
-                                | "node"
-                                | "nodejs"
-                                | "php"
-                                | "lua"
-                        ) && ws.len() > 1
+                    let has_input_operand = ws[1..].iter().any(|a| {
+                        let candidate = if head == "dd" {
+                            a.strip_prefix("if=").unwrap_or("")
+                        } else if !a.starts_with('-') {
+                            a.as_str()
+                        } else {
+                            ""
+                        };
+                        !candidate.is_empty()
+                            && (is_stdin_path(candidate)
+                                || fd_path_redir(candidate)
+                                    .and_then(|fk| fds.get(&fk))
+                                    .is_some_and(|v| !v.is_empty())
+                                || !self
+                                    .file_texts_with_io(candidate, &local, &stdin, &fds)
+                                    .is_empty())
+                    });
+                    let is_text_synth = head == "compgen"
+                        || (head == "date"
+                            && ws[1..].iter().any(|a| {
+                                a.strip_prefix('+').is_some_and(|f| !is_safe_date_fmt(f))
+                            }))
+                        || (head == "seq"
+                            && ws[1..].iter().any(|a| {
+                                a == "-f"
+                                    || a.starts_with("-f")
+                                    || a == "--format"
+                                    || a.starts_with("--format=")
+                            }))
+                        || (head == "shuf"
+                            && ws[1..].iter().any(|a| {
+                                a == "-e" || a == "--echo" || is_short_cluster_with(a, 'e')
+                            }))
+                        || (INLINE_GEN_CMDS.contains(&head)
+                            && ws.len() > 1
                             && (pipes_next || self.in_flow_out_capture));
-                    if filter_has_input {
-                        out = vec![(UNRESOLVED.to_string(), false)];
+                    if !stdin.is_empty() || has_input_operand || is_text_synth {
+                        out = vec![(UNRESOLVED_SYNTH.to_string(), false)];
                         out_blind = true;
                     }
                 }
@@ -11101,7 +12219,25 @@ impl<'a> ParseCtx<'a> {
                         .get(head)
                         .or_else(|| self.func_outs.get(head))
                         .cloned();
-                    if let Some(fn_info) = fn_info_opt {
+                    if let Some(mut fn_info) = fn_info_opt {
+                        if fn_info.has_dynamic_call && !fn_info.body_text.is_empty() {
+                            let fscope = FuncEvalScope {
+                                funcs: &flow_func_outs,
+                                assigned: &flow_assigned,
+                                maybe_unset: &flow_maybe_unset,
+                                arrays: &flow_array_elems,
+                                exported_funcs: &flow_exported_funcs,
+                                call_args: &ws,
+                                inherit_stdin: &stdin,
+                                inherit_fds: &fds,
+                            };
+                            if let Some(dyn_out) =
+                                self.eval_func_body_outs(head, &fn_info.body_text, &fscope)
+                            {
+                                fn_info.by_fd = dyn_out.by_fd;
+                                fn_info.blind_fds = dyn_out.blind_fds;
+                            }
+                        }
                         handled_fn_call = true;
                         let pipe_merges_stderr_call = pipes_next
                             && group_closes == 0
@@ -11540,6 +12676,51 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
+                if !flow_group_outs.is_empty() {
+                    let total_groups = flow_group_outs.len();
+                    let first_closing_idx = total_groups.saturating_sub(group_closes);
+                    let seg_is_dyn_for_fn = !is_bare_closer
+                        && (seg.contains('$')
+                            || seg.contains('`')
+                            || seg.contains(SUB_MARK)
+                            || (!ws.is_empty()
+                                && !DATA_HEADS.contains(&head)
+                                && !is_truly_silent_group_cmd(head, &ws)));
+                    for (fi, fr) in flow_group_outs.iter_mut().enumerate() {
+                        if !fr.is_func_def || fr.func_name.is_none() {
+                            continue;
+                        }
+                        let opened_here = fi >= prev_group_len;
+                        let closed_here = fi >= first_closing_idx;
+                        let frag = if is_bare_closer && closed_here {
+                            String::new()
+                        } else if opened_here && closed_here {
+                            strip_func_def_close(&strip_func_def_open(seg))
+                        } else if opened_here {
+                            strip_func_def_open(seg)
+                        } else if closed_here {
+                            strip_func_def_close(seg)
+                        } else {
+                            seg.trim().to_string()
+                        };
+                        if !frag.is_empty() {
+                            if !fr.body_segs.is_empty() {
+                                let sep = match join.as_str() {
+                                    "|" | "|&" | "&&" | "||" | "&" => format!(" {join} "),
+                                    _ => "\n".to_string(),
+                                };
+                                fr.body_segs.push(format!("{sep}{frag}"));
+                            } else {
+                                fr.body_segs.push(frag.clone());
+                            }
+                            if seg_is_dyn_for_fn {
+                                fr.has_dynamic_call = true;
+                            }
+                        } else if !opened_here && !closed_here && seg_is_dyn_for_fn {
+                            fr.has_dynamic_call = true;
+                        }
+                    }
+                }
                 let mut closed_func_def = false;
                 let mut defined_func_outs: Vec<FuncOutEntry> = Vec::new();
                 if group_closes > 0 {
@@ -11648,6 +12829,8 @@ impl<'a> ParseCtx<'a> {
                                     fn_out.blind_fds.extend(frame.blind_fds.iter().cloned());
                                     fn_out.def_redirs =
                                         closer_redirs.get(close_idx).cloned().unwrap_or_default();
+                                    fn_out.body_text = frame.body_segs.concat();
+                                    fn_out.has_dynamic_call = frame.has_dynamic_call;
                                     if fn_out.is_nonempty() {
                                         defined_func_outs.push((fn_name.clone(), fn_out));
                                     }
@@ -12023,25 +13206,42 @@ impl<'a> ParseCtx<'a> {
                     } else {
                         None
                     };
+                    let stdin_child_funcs = if stdin_is_child_shell {
+                        self.child_bash_func_outs(
+                            args,
+                            &seg_assigns,
+                            &ws,
+                            &flow_func_outs,
+                            &flow_exported_funcs,
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
                     let stdin_posix = matches!(eff_kind, FeedKind::Shell(o) if o.posix);
                     let mut stdin_exp_res: Result<(), String> = Ok(());
                     for (t, a) in &stdin {
-                        feeds.push(StageFeed::with_env(
-                            eff_kind,
-                            t.clone(),
-                            *a,
-                            stdin_child_env_opt.clone(),
-                        ));
+                        feeds.push(
+                            StageFeed::with_env(
+                                eff_kind,
+                                t.clone(),
+                                *a,
+                                stdin_child_env_opt.clone(),
+                            )
+                            .with_funcs(stdin_child_funcs.clone()),
+                        );
                         for (pa, sd) in &stdin_pos_states {
                             match self.expand_shell_pos_body_dyn(t, pa, *sd, stdin_posix) {
                                 Ok(exps) => {
                                     for exp in exps {
-                                        feeds.push(StageFeed::with_env(
-                                            eff_kind,
-                                            exp,
-                                            *a,
-                                            stdin_child_env_opt.clone(),
-                                        ));
+                                        feeds.push(
+                                            StageFeed::with_env(
+                                                eff_kind,
+                                                exp,
+                                                *a,
+                                                stdin_child_env_opt.clone(),
+                                            )
+                                            .with_funcs(stdin_child_funcs.clone()),
+                                        );
                                     }
                                 }
                                 Err(e) => {
@@ -12057,22 +13257,28 @@ impl<'a> ParseCtx<'a> {
                     if stdin_exp_res.is_ok() && stdin.len() > 1 {
                         let combined: String = stdin.iter().map(|(t, _)| t.as_str()).collect();
                         let all_arm = stdin.iter().all(|(_, a)| *a);
-                        feeds.push(StageFeed::with_env(
-                            eff_kind,
-                            combined.clone(),
-                            all_arm,
-                            stdin_child_env_opt.clone(),
-                        ));
+                        feeds.push(
+                            StageFeed::with_env(
+                                eff_kind,
+                                combined.clone(),
+                                all_arm,
+                                stdin_child_env_opt.clone(),
+                            )
+                            .with_funcs(stdin_child_funcs.clone()),
+                        );
                         for (pa, sd) in &stdin_pos_states {
                             match self.expand_shell_pos_body_dyn(&combined, pa, *sd, stdin_posix) {
                                 Ok(exps) => {
                                     for exp in exps {
-                                        feeds.push(StageFeed::with_env(
-                                            eff_kind,
-                                            exp,
-                                            all_arm,
-                                            stdin_child_env_opt.clone(),
-                                        ));
+                                        feeds.push(
+                                            StageFeed::with_env(
+                                                eff_kind,
+                                                exp,
+                                                all_arm,
+                                                stdin_child_env_opt.clone(),
+                                            )
+                                            .with_funcs(stdin_child_funcs.clone()),
+                                        );
                                     }
                                 }
                                 Err(e) => {
@@ -12195,28 +13401,45 @@ impl<'a> ParseCtx<'a> {
                         } else {
                             None
                         };
+                        let script_child_funcs = if SHELLS.contains(&sh_head) {
+                            self.child_bash_func_outs(
+                                args,
+                                &seg_assigns,
+                                &ws,
+                                &flow_func_outs,
+                                &flow_exported_funcs,
+                            )
+                        } else {
+                            BTreeMap::new()
+                        };
                         let mut script_exp_res: Result<(), String> = Ok(());
                         for (t, a) in file_entries {
                             if is_source_cmd {
                                 sourced_bodies.push(t.clone());
                             }
-                            feeds.push(StageFeed::with_env(
-                                script_kind,
-                                t.clone(),
-                                a,
-                                script_child_env_opt.clone(),
-                            ));
+                            feeds.push(
+                                StageFeed::with_env(
+                                    script_kind,
+                                    t.clone(),
+                                    a,
+                                    script_child_env_opt.clone(),
+                                )
+                                .with_funcs(script_child_funcs.clone()),
+                            );
                             for (pa, sd) in &script_pos_states {
                                 match self.expand_shell_pos_body_dyn(&t, pa, *sd, script_opts.posix)
                                 {
                                     Ok(exps) => {
                                         for exp in exps {
-                                            feeds.push(StageFeed::with_env(
-                                                script_kind,
-                                                exp,
-                                                a,
-                                                script_child_env_opt.clone(),
-                                            ));
+                                            feeds.push(
+                                                StageFeed::with_env(
+                                                    script_kind,
+                                                    exp,
+                                                    a,
+                                                    script_child_env_opt.clone(),
+                                                )
+                                                .with_funcs(script_child_funcs.clone()),
+                                            );
                                         }
                                     }
                                     Err(e) => {
@@ -12236,12 +13459,15 @@ impl<'a> ParseCtx<'a> {
                                         if is_source_cmd {
                                             sourced_bodies.push(t.clone());
                                         }
-                                        feeds.push(StageFeed::with_env(
-                                            script_kind,
-                                            t.clone(),
-                                            *a,
-                                            script_child_env_opt.clone(),
-                                        ));
+                                        feeds.push(
+                                            StageFeed::with_env(
+                                                script_kind,
+                                                t.clone(),
+                                                *a,
+                                                script_child_env_opt.clone(),
+                                            )
+                                            .with_funcs(script_child_funcs.clone()),
+                                        );
                                         for (pa, sd) in &script_pos_states {
                                             match self.expand_shell_pos_body_dyn(
                                                 t,
@@ -12251,12 +13477,15 @@ impl<'a> ParseCtx<'a> {
                                             ) {
                                                 Ok(exps) => {
                                                     for exp in exps {
-                                                        feeds.push(StageFeed::with_env(
-                                                            script_kind,
-                                                            exp,
-                                                            *a,
-                                                            script_child_env_opt.clone(),
-                                                        ));
+                                                        feeds.push(
+                                                            StageFeed::with_env(
+                                                                script_kind,
+                                                                exp,
+                                                                *a,
+                                                                script_child_env_opt.clone(),
+                                                            )
+                                                            .with_funcs(script_child_funcs.clone()),
+                                                        );
                                                     }
                                                 }
                                                 Err(e) => {
@@ -12329,15 +13558,31 @@ impl<'a> ParseCtx<'a> {
                             }
                         }
                     }
-                    // Forward redirected/piped stdin and extra FDs into inline `bash -c` / `sh -c`
+                    // Forward redirected/piped stdin, extra FDs, and exported Bash functions
+                    // (`export -f` / `BASH_FUNC_<name>%%`) into inline `bash -c` / `sh -c`
                     // invocations (`bash -c 'eval "$(cat)"' <<< ...`, `bash -c 'read -r c; eval "$c"' <<< ...`,
-                    // `bash -c 'eval "$(cat <&3)"' 3<<< ...`).
+                    // `bash -c 'eval "$(cat <&3)"' 3<<< ...`, `env 'BASH_FUNC_f%%=...' bash -c 'eval "$(f)"'`).
                     let non_zero_fds: FdMap = fds
                         .iter()
                         .filter(|(k, v)| !k.is_zero() && !v.is_empty())
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    if SHELLS.contains(&phead) && (!stdin.is_empty() || !non_zero_fds.is_empty()) {
+                    let child_funcs = if SHELLS.contains(&phead) {
+                        self.child_bash_func_outs(
+                            args,
+                            &seg_assigns,
+                            &ws,
+                            &flow_func_outs,
+                            &flow_exported_funcs,
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
+                    if SHELLS.contains(&phead)
+                        && (!stdin.is_empty()
+                            || !non_zero_fds.is_empty()
+                            || !child_funcs.is_empty())
+                    {
                         let inv = parse_shell_invocation(&sh_ws);
                         if inv.has_c {
                             if let Some(raw_c) = sh_ws.get(inv.operand_idx) {
@@ -12349,14 +13594,17 @@ impl<'a> ParseCtx<'a> {
                                         .values()
                                         .flat_map(|vs| vs.iter())
                                         .all(|(_, a)| *a);
-                                feeds.push(StageFeed::with_io(
-                                    FeedKind::Shell(opts),
-                                    body.clone(),
-                                    arm,
-                                    Some(child_env.clone()),
-                                    stdin.clone(),
-                                    non_zero_fds.clone(),
-                                ));
+                                feeds.push(
+                                    StageFeed::with_io(
+                                        FeedKind::Shell(opts),
+                                        body.clone(),
+                                        arm,
+                                        Some(child_env.clone()),
+                                        stdin.clone(),
+                                        non_zero_fds.clone(),
+                                    )
+                                    .with_funcs(child_funcs.clone()),
+                                );
                                 if inv.operand_idx + 1 < sh_ws.len()
                                     && (body.contains('$') || body.contains('`'))
                                 {
@@ -12367,20 +13615,24 @@ impl<'a> ParseCtx<'a> {
                                     let sc = ChildPartScope {
                                         assigned: child_env.clone(),
                                         opts,
+                                        func_outs: child_funcs.clone(),
                                     };
                                     if let Ok(exps) = self.with_isolated_child_scope(&sc, |this| {
                                         this.expand_shell_pos_body(&body, &pos_all, opts.posix)
                                     }) {
                                         for exp in exps {
                                             if exp != body {
-                                                feeds.push(StageFeed::with_io(
-                                                    FeedKind::Shell(opts),
-                                                    exp,
-                                                    arm,
-                                                    Some(child_env.clone()),
-                                                    stdin.clone(),
-                                                    non_zero_fds.clone(),
-                                                ));
+                                                feeds.push(
+                                                    StageFeed::with_io(
+                                                        FeedKind::Shell(opts),
+                                                        exp,
+                                                        arm,
+                                                        Some(child_env.clone()),
+                                                        stdin.clone(),
+                                                        non_zero_fds.clone(),
+                                                    )
+                                                    .with_funcs(child_funcs.clone()),
+                                                );
                                             }
                                         }
                                     }
@@ -12529,6 +13781,12 @@ impl<'a> ParseCtx<'a> {
                                     &sv_ws,
                                     sv_cond || !flow_subshells.is_empty(),
                                 );
+                                apply_export_func_updates(
+                                    &sv_ws,
+                                    &mut flow_exported_funcs,
+                                    sv_cond,
+                                );
+                                apply_alias_updates(&sv_ws, &mut flow_aliases, sv_cond);
                                 apply_set_eu_opts(
                                     &sv_ws,
                                     &mut flow_errexit,
@@ -12541,6 +13799,11 @@ impl<'a> ParseCtx<'a> {
                                 apply_enable_printf(&sv_ws, &mut flow_disabled_printf, sv_cond);
                                 apply_enable_echo(&sv_ws, &mut flow_disabled_echo, sv_cond);
                                 if flow_subshells.is_empty() {
+                                    apply_export_func_updates(
+                                        &sv_ws,
+                                        &mut self.exported_funcs,
+                                        sv_cond,
+                                    );
                                     apply_set_eu_opts(
                                         &sv_ws,
                                         &mut self.shell_errexit,
@@ -12834,6 +14097,19 @@ impl<'a> ParseCtx<'a> {
                         {
                             let mut resolved_subs: Vec<String> = Vec::new();
                             if let Some(st) = self.sub_texts.get(sub_k).cloned() {
+                                let saved_sm_funcs =
+                                    std::mem::replace(&mut self.func_outs, flow_func_outs.clone());
+                                let saved_sm_exp_funcs = std::mem::replace(
+                                    &mut self.exported_funcs,
+                                    flow_exported_funcs.clone(),
+                                );
+                                let saved_sm_fo = if saved_sm_funcs != self.func_outs
+                                    || saved_sm_exp_funcs != self.exported_funcs
+                                {
+                                    Some(std::mem::take(&mut self.flow_out))
+                                } else {
+                                    None
+                                };
                                 for pv in self.printed_variants(&st) {
                                     if !resolved_subs.contains(&pv) {
                                         resolved_subs.push(pv);
@@ -12847,6 +14123,11 @@ impl<'a> ParseCtx<'a> {
                                         }
                                     }
                                 }
+                                if let Some(prev_fo) = saved_sm_fo {
+                                    self.flow_out = prev_fo;
+                                }
+                                self.func_outs = saved_sm_funcs;
+                                self.exported_funcs = saved_sm_exp_funcs;
                             }
                             if resolved_subs.is_empty() {
                                 resolved_subs.push(UNRESOLVED.to_string());
@@ -12998,6 +14279,8 @@ impl<'a> ParseCtx<'a> {
                                     &s_ws,
                                     s_cond || !flow_subshells.is_empty(),
                                 );
+                                apply_export_func_updates(&s_ws, &mut flow_exported_funcs, s_cond);
+                                apply_alias_updates(&s_ws, &mut flow_aliases, s_cond);
                                 apply_set_eu_opts(
                                     &s_ws,
                                     &mut flow_errexit,
@@ -13010,6 +14293,11 @@ impl<'a> ParseCtx<'a> {
                                 apply_enable_printf(&s_ws, &mut flow_disabled_printf, s_cond);
                                 apply_enable_echo(&s_ws, &mut flow_disabled_echo, s_cond);
                                 if flow_subshells.is_empty() {
+                                    apply_export_func_updates(
+                                        &s_ws,
+                                        &mut self.exported_funcs,
+                                        s_cond,
+                                    );
                                     apply_set_eu_opts(
                                         &s_ws,
                                         &mut self.shell_errexit,
@@ -13166,6 +14454,42 @@ impl<'a> ParseCtx<'a> {
                             s_cond,
                             flow_loop_depth > 0,
                         )?;
+                    }
+                }
+                if head == "getopts" && ws.len() == 3 {
+                    let mut optarg_vals: Vec<String> = Vec::new();
+                    let mut push_optarg = |raw: &str| {
+                        let s = raw.to_string();
+                        if !optarg_vals.contains(&s) {
+                            optarg_vals.push(s);
+                        }
+                        if raw.starts_with('-') && raw.len() > 2 && !raw.starts_with("--") {
+                            if let Some((byte_off, _)) = raw.char_indices().nth(2) {
+                                let suffix = raw[byte_off..].to_string();
+                                if !optarg_vals.contains(&suffix) {
+                                    optarg_vals.push(suffix);
+                                }
+                            }
+                        }
+                    };
+                    if let Some(pos_vals) = flow_assigned.get("__pos_all__").cloned() {
+                        for v in &pos_vals {
+                            push_optarg(v);
+                        }
+                    }
+                    for (pv, _) in &self.pos_states {
+                        for v in pv.get(1..).unwrap_or(&[]) {
+                            push_optarg(v);
+                        }
+                    }
+                    if !optarg_vals.is_empty() {
+                        let entry = flow_assigned.entry("OPTARG".to_string()).or_default();
+                        for v in optarg_vals {
+                            entry.insert(v.clone());
+                            if flow_subshells.is_empty() {
+                                self.assign("OPTARG", v);
+                            }
+                        }
                     }
                 }
                 if matches!(head, "read" | "mapfile" | "readarray") {
@@ -13480,6 +14804,8 @@ impl<'a> ParseCtx<'a> {
                         flow_maybe_unset = snap.maybe_unset;
                         flow_array_elems = snap.array_elems;
                         self.exported_vars = snap.exported_vars;
+                        flow_exported_funcs = snap.exported_funcs;
+                        flow_aliases = snap.aliases;
                         self.allexport = snap.allexport;
                         exec_fd_map = snap.exec_fd_map;
                         flow_int_vars = snap.int_vars;
@@ -13517,8 +14843,8 @@ impl<'a> ParseCtx<'a> {
                             .entry(fn_name)
                             .or_default()
                             .merge_from(&fn_out);
-                        self.flow_out.clear();
                     }
+                    self.flow_out.clear();
                 }
                 if (!stdin.is_empty() || !fds.is_empty()) && seg.contains(SUB_MARK) {
                     let all_arm = stdin.iter().all(|(_, a)| *a)
@@ -13780,6 +15106,7 @@ impl<'a> ParseCtx<'a> {
         }
 
         self.exported_vars = init_exported_vars;
+        self.exported_funcs = init_exported_funcs;
         self.allexport = init_allexport;
         written.extend(local);
         for (_, stages) in &pipes {
@@ -13901,6 +15228,7 @@ impl<'a> ParseCtx<'a> {
                         existing.kind == feed.kind
                             && existing.prog == feed.prog
                             && existing.child_env == feed.child_env
+                            && existing.child_funcs == feed.child_funcs
                             && existing.inherit_stdin == feed.inherit_stdin
                             && existing.inherit_fds == feed.inherit_fds
                     }) {
@@ -13932,6 +15260,8 @@ impl<'a> ParseCtx<'a> {
         let prev_assigned = std::mem::replace(&mut self.assigned, scope.assigned.clone());
         let child_exported: BTreeSet<String> = scope.assigned.keys().cloned().collect();
         let prev_exported = std::mem::replace(&mut self.exported_vars, child_exported);
+        let child_exported_funcs: BTreeSet<String> = scope.func_outs.keys().cloned().collect();
+        let prev_exported_funcs = std::mem::replace(&mut self.exported_funcs, child_exported_funcs);
         let prev_allexport = std::mem::replace(&mut self.allexport, scope.opts.allexport);
         let prev_maybe_unset = std::mem::take(&mut self.maybe_unset);
         let prev_pos_states = std::mem::take(&mut self.pos_states);
@@ -13941,7 +15271,7 @@ impl<'a> ParseCtx<'a> {
         let prev_ro = std::mem::take(&mut self.readonly_vars);
         let prev_nr = std::mem::take(&mut self.nameref_targets);
         let prev_case = std::mem::take(&mut self.case_vars);
-        let prev_func_outs = std::mem::take(&mut self.func_outs);
+        let prev_func_outs = std::mem::replace(&mut self.func_outs, scope.func_outs.clone());
         let prev_flow_out = std::mem::take(&mut self.flow_out);
         let prev_dp = std::mem::replace(&mut self.disabled_printf, DisableMode::Enabled);
         let prev_de = std::mem::replace(&mut self.disabled_echo, DisableMode::Enabled);
@@ -13969,6 +15299,7 @@ impl<'a> ParseCtx<'a> {
         let res = f(self);
         self.assigned = prev_assigned;
         self.exported_vars = prev_exported;
+        self.exported_funcs = prev_exported_funcs;
         self.allexport = prev_allexport;
         self.maybe_unset = prev_maybe_unset;
         self.pos_states = prev_pos_states;
@@ -14062,6 +15393,7 @@ impl<'a> ParseCtx<'a> {
                 let kind = feed.kind;
                 let code = feed.prog;
                 let child_env_opt = feed.child_env;
+                let child_funcs = feed.child_funcs;
                 let feed_stdin = feed.inherit_stdin;
                 let feed_fds = feed.inherit_fds;
                 match kind {
@@ -14076,6 +15408,7 @@ impl<'a> ParseCtx<'a> {
                             Some(ChildPartScope {
                                 assigned: child_env_opt.clone().unwrap_or_default(),
                                 opts,
+                                func_outs: child_funcs,
                             })
                         } else {
                             None
@@ -20001,6 +21334,8 @@ struct SubshellSnapshot {
     maybe_unset: BTreeSet<String>,
     array_elems: ArrayElemMap,
     exported_vars: BTreeSet<String>,
+    exported_funcs: BTreeSet<String>,
+    aliases: BTreeMap<String, String>,
     allexport: bool,
     exec_fd_map: FdTable,
     int_vars: BTreeSet<String>,
@@ -20042,6 +21377,8 @@ struct GroupOutFrame {
     opened_cond: bool,
     base_cond_depth: usize,
     base_brace_len: usize,
+    body_segs: Vec<String>,
+    has_dynamic_call: bool,
 }
 
 fn canon_fd_str(raw: &str) -> String {
@@ -21036,11 +22373,16 @@ fn is_truly_silent_group_cmd(head: &str, ws: &[String]) -> bool {
             | "continue"
             | "return"
             | "exit"
+            | "read"
+            | "getopts"
             | "[["
             | "["
             | "test"
     ) || head.starts_with("((")
     {
+        return true;
+    }
+    if matches!(head, "mapfile" | "readarray") && mapfile_callbacks(ws).is_empty() {
         return true;
     }
     if head == "exec" && ws.len() == 1 {
@@ -24977,10 +26319,34 @@ fn extract_seg_assigns_depth(
                     .push((var.clone(), false, UNRESOLVED.to_string()));
             }
         }
+        if ws.len() > 3 {
+            let mut any_dyn = false;
+            for w in &ws[3..] {
+                let clean = w.replace(QNL, "\n").replace(QCR, "\r");
+                if clean.contains('$') || clean.contains('`') || clean.contains(SUB_MARK) {
+                    any_dyn = true;
+                }
+                res.persistent.push(("OPTARG".to_string(), false, clean));
+                if w.starts_with('-') && w.len() > 2 && !w.starts_with("--") {
+                    if let Some((byte_off, _)) = w.char_indices().nth(2) {
+                        res.persistent.push((
+                            "OPTARG".to_string(),
+                            false,
+                            w[byte_off..].replace(QNL, "\n").replace(QCR, "\r"),
+                        ));
+                    }
+                }
+            }
+            if any_dyn {
+                res.persistent
+                    .push(("OPTARG".to_string(), false, UNRESOLVED.to_string()));
+            }
+        } else {
+            res.persistent
+                .push(("OPTARG".to_string(), false, UNRESOLVED.to_string()));
+        }
         res.persistent
-            .push(("OPTARG".to_string(), false, UNRESOLVED.to_string()));
-        res.persistent
-            .push(("OPTIND".to_string(), false, UNRESOLVED.to_string()));
+            .push(("OPTIND".to_string(), false, UNRESOLVED_NUM.to_string()));
     }
     if matches!(head, "read" | "mapfile" | "readarray") {
         let targets = parse_read_targets(ws);
@@ -28263,6 +29629,7 @@ fn normalize_tool(raw_tool: &str, ti: &Map<String, Value>) -> String {
 fn join_policy_words(assigns: &[String], ws: &[String]) -> String {
     assigns
         .iter()
+        .filter(|a| is_env_assign(a))
         .chain(ws.iter())
         .map(|w| policy_word(w))
         .collect::<Vec<_>>()

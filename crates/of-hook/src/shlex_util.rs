@@ -1665,6 +1665,66 @@ fn unquote_word(text: &str) -> Result<String, String> {
     }
 }
 
+fn has_balanced_arith_parens(chars: &[char], start: usize) -> bool {
+    let n = chars.len();
+    let mut j = start;
+    let mut d = 2usize;
+    let mut q: Option<char> = None;
+    while j < n && d > 0 {
+        let c = chars[j];
+        if let Some(qc) = q {
+            if c == '\\' && qc == DQ && j + 1 < n {
+                j += 2;
+                continue;
+            }
+            if c == qc {
+                q = None;
+            }
+        } else if c == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        } else if c == SQ || c == DQ {
+            q = Some(c);
+        } else if c == '(' {
+            d += 1;
+        } else if c == ')' {
+            d -= 1;
+        }
+        j += 1;
+    }
+    d == 0
+}
+
+fn has_balanced_arith_brackets(chars: &[char], start: usize) -> bool {
+    let n = chars.len();
+    let mut j = start;
+    let mut d = 1usize;
+    let mut q: Option<char> = None;
+    while j < n && d > 0 {
+        let c = chars[j];
+        if let Some(qc) = q {
+            if c == '\\' && qc == DQ && j + 1 < n {
+                j += 2;
+                continue;
+            }
+            if c == qc {
+                q = None;
+            }
+        } else if c == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        } else if c == SQ || c == DQ {
+            q = Some(c);
+        } else if c == '[' {
+            d += 1;
+        } else if c == ']' {
+            d -= 1;
+        }
+        j += 1;
+    }
+    d == 0
+}
+
 pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
     let chars: Vec<char> = seg.chars().collect();
     let n = chars.len();
@@ -1736,13 +1796,20 @@ pub(crate) fn try_shell_tokens(seg: &str) -> Result<Vec<ShellToken>, String> {
                     break;
                 }
             } else if ch == '$' {
-                if target && i + 2 < n && chars[i + 1] == '(' && chars[i + 2] == '(' {
+                if i + 2 < n
+                    && chars[i + 1] == '('
+                    && chars[i + 2] == '('
+                    && (target || has_balanced_arith_parens(&chars, i + 3))
+                {
                     arith_paren_depth = 2;
                     dollar = false;
                     i += 3;
                     continue;
                 }
-                if target && i + 1 < n && chars[i + 1] == '[' {
+                if i + 1 < n
+                    && chars[i + 1] == '['
+                    && (target || has_balanced_arith_brackets(&chars, i + 2))
+                {
                     arith_bracket_depth = 1;
                     dollar = false;
                     i += 2;
@@ -1934,59 +2001,87 @@ pub(crate) fn peel_wrapper(
     operand_flags: &[&str],
     is_env: bool,
 ) -> Result<(Vec<String>, bool), String> {
+    peel_wrapper_with_assigns(ws, operand_flags, is_env, None)
+}
+
+pub(crate) fn peel_wrapper_with_assigns(
+    ws: &[String],
+    operand_flags: &[&str],
+    is_env: bool,
+    mut assigns: Option<&mut Vec<String>>,
+) -> Result<(Vec<String>, bool), String> {
     let mut cur: Vec<String> = ws[1..].to_vec();
+    let mut past_opts = false;
     while !cur.is_empty() {
         let word = cur[0].clone();
-        if matches!(word.as_str(), "-V" | "--help" | "--version") {
-            return Ok((ws.to_vec(), true));
-        }
-        if word == "--" {
-            return Ok((cur[1..].to_vec(), false));
-        }
-        if is_env && matches!(word.as_str(), "-S" | "--split-string") && cur.len() > 1 {
-            let mut next = split_env_string(&cur[1])?;
-            next.extend_from_slice(&cur[2..]);
-            cur = next;
-            continue;
-        }
-        if is_env {
-            if let Some(val) = word.strip_prefix("--split-string=") {
-                let mut next = split_env_string(val)?;
-                next.extend_from_slice(&cur[1..]);
+        if !past_opts {
+            if matches!(word.as_str(), "-V" | "--help" | "--version") {
+                return Ok((ws.to_vec(), true));
+            }
+            if word == "--" {
+                if is_env {
+                    past_opts = true;
+                    cur = cur[1..].to_vec();
+                    continue;
+                }
+                return Ok((cur[1..].to_vec(), false));
+            }
+            if is_env && matches!(word.as_str(), "-S" | "--split-string") && cur.len() > 1 {
+                let mut next = split_env_string(&cur[1])?;
+                next.extend_from_slice(&cur[2..]);
                 cur = next;
                 continue;
             }
-            if let Some(val) = word.strip_prefix("-S") {
-                if !val.is_empty() {
+            if is_env {
+                if let Some(val) = word.strip_prefix("--split-string=") {
                     let mut next = split_env_string(val)?;
                     next.extend_from_slice(&cur[1..]);
                     cur = next;
                     continue;
                 }
+                if let Some(val) = word.strip_prefix("-S") {
+                    if !val.is_empty() {
+                        let mut next = split_env_string(val)?;
+                        next.extend_from_slice(&cur[1..]);
+                        cur = next;
+                        continue;
+                    }
+                }
+            }
+            if operand_flags.contains(&word.as_str()) && cur.len() > 1 {
+                cur = cur[2..].to_vec();
+                continue;
+            } else if is_env && word.starts_with('-') {
+                let allowed_exact = matches!(
+                    word.as_str(),
+                    "-" | "-i" | "--ignore-environment" | "-v" | "--debug"
+                );
+                let allowed_long_eq = operand_flags.iter().any(|flag| {
+                    flag.starts_with("--")
+                        && word
+                            .strip_prefix(*flag)
+                            .is_some_and(|rest| rest.starts_with('='))
+                });
+                if !allowed_exact && !allowed_long_eq {
+                    return Err("unsupported env option".to_string());
+                }
+                cur = cur[1..].to_vec();
+                continue;
+            } else if word.starts_with('-') {
+                cur = cur[1..].to_vec();
+                continue;
             }
         }
-        if operand_flags.contains(&word.as_str()) && cur.len() > 1 {
-            cur = cur[2..].to_vec();
-        } else if is_env && word.starts_with('-') {
-            let allowed_exact = matches!(
-                word.as_str(),
-                "-" | "-i" | "--ignore-environment" | "-v" | "--debug"
-            );
-            let allowed_long_eq = operand_flags.iter().any(|flag| {
-                flag.starts_with("--")
-                    && word
-                        .strip_prefix(*flag)
-                        .is_some_and(|rest| rest.starts_with('='))
-            });
-            if !allowed_exact && !allowed_long_eq {
-                return Err("unsupported env option".to_string());
+        // POSIX/GNU `env` treats ANY `NAME=VALUE` operand (including non-identifier keys such as
+        // `BASH_FUNC_f%%=() { ...; }` or `1=2`) as an environment assignment before the command.
+        if is_env && word.split_once('=').is_some_and(|(k, _)| !k.is_empty()) {
+            if let Some(ref mut target) = assigns {
+                target.push(word);
             }
             cur = cur[1..].to_vec();
-        } else if word.starts_with('-') {
-            cur = cur[1..].to_vec();
-        } else {
-            return Ok((cur, false));
+            continue;
         }
+        return Ok((cur, false));
     }
     Ok((cur, false))
 }
@@ -2647,7 +2742,8 @@ pub(crate) fn plain_words(
             }
             ws = peeled;
         } else if let Some(op_flags) = wrapper_operands(&head) {
-            let (peeled, stopped) = peel_wrapper(&ws, op_flags, head == "env")?;
+            let (peeled, stopped) =
+                peel_wrapper_with_assigns(&ws, op_flags, head == "env", assigns.as_deref_mut())?;
             if stopped {
                 return Ok(ws);
             }
