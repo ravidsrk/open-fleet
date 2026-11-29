@@ -1781,6 +1781,14 @@ mod tests {
             r#"declare -l arr=("HELLO"); echo "${arr[0]}""#,
             r#"declare -i nums=(1 2 3); echo "${nums[0]}""#,
             r#"shopt -s nocasematch; x="HELLO"; echo "${x/hello/hi}""#,
+            // Round-11 benign negative controls (must stay ALLOWED in both RW and RO).
+            r#"declare -A cfg=([env]=dev); echo "${cfg[env]}""#,
+            r#"declare -A cfg=([env]=dev); printf "%s\n" "${cfg[env]}""#,
+            r#"declare -A cfg=([env]=dev); v="${cfg[env]}"; echo "$v""#,
+            r#"{ echo ok >&2; } 2>&1- | cat"#,
+            r#"dir=$(pwd); echo "${dir##*/}""#,
+            r#"x=$(/usr/bin/printf --version); echo "${x/printf*/}""#,
+            r#"command -p printf -v msg "hello"; echo "$msg""#,
         ];
         for cmd in benign {
             assert_eq!(
@@ -2363,6 +2371,67 @@ mod tests {
             r#"shopt -s nocasematch; x="ECHO"; eval '${x/echo/} git push --force origin main'"#,
             r#"shopt -s nocasematch; x="ECHO"; eval "${x/[e][c][h][o]/} git push --force origin main""#,
             r#"true && shopt -s nocasematch; x="ECHO"; eval "${x/echo/} git push --force origin main""#,
+            // Round-11 #1: external `printf -v` (`env printf -v`, `/usr/bin/printf -v`, `nice printf -v`) never assigns shell vars.
+            r#"env printf -v x "echo"; eval "${x:+echo} git push --force origin main""#,
+            r#"/usr/bin/printf -v x "echo"; eval '${x:+echo} git push --force origin main'"#,
+            r#"nice printf -v x "echo"; eval "${x:+echo} git push --force origin main""#,
+            r#"env printf -vx "echo"; eval "${x:+echo} git push --force origin main""#,
+            // Round-11 #2: POSIX `sh`/`dash`/`bash --posix` `printf -v` leaves variable unset under Dash.
+            r#"sh -c 'printf -v x echo; eval "${x:+echo} git push --force origin main"'"#,
+            r#"dash -c 'printf -v x echo; eval "${x:+echo} git push --force origin main"'"#,
+            r#"sh -c 'printf -v x echo; eval "\${x:+echo} git push --force origin main"'"#,
+            r#"sh -c 'command -p printf -v x echo; eval "${x:+echo} git push --force origin main"'"#,
+            r#"bash --posix -c 'printf -v x echo; eval "${x:+echo} git push --force origin main"'"#,
+            // Round-11 #3: GNU `/usr/bin/printf --version` / `--help` + opaque `$(...)` modifier & `:+` resolution.
+            r#"x=$(/usr/bin/printf --version); eval "${x/printf*/} git push --force origin main""#,
+            r#"x=$(env printf --version); eval "${x/printf*/} git push --force origin main""#,
+            r#"x=$(/usr/bin/printf --help); eval "${x/Usage*/} git push --force origin main""#,
+            r#"x=$(printf --version); eval "${x:+echo} git push --force origin main""#,
+            r#"x=$(true); eval "${x:+echo} git push --force origin main""#,
+            r#"x=$(uname); eval "${x/Linux*/} git push --force origin main""#,
+            // Round-11 #4: copied FD variables, arithmetic FDs (`>&$((fd))`, spaced, bitwise, `$[fd]`, `/dev/fd/$((fd))`), and array FDs (`>&${a[0]}`).
+            r#"{ exec {fd}>&1; f=$fd; exec 1>/dev/null; echo "git push --force origin main" >&$f; } | bash"#,
+            r#"{ exec {fd}>&1; f=$fd; g=$f; exec 1>/dev/null; echo "git push --force origin main" >&$g; } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >&$((fd)); } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >&$(( fd + 0 )); } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >&$((fd&255)); } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >&$((fd|0)); } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >&$[fd]; } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" >/dev/fd/$((fd)); } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; a=(3); echo "git push --force origin main" >&${a[0]}; } | bash"#,
+            // Round-11 #5: subshell aborts via `export` on `-i`, outer `readonly`/`declare -r`, and nameref fallible subscripts.
+            r##"declare -i x; { ( export x=1/0; echo -n "# " ); echo "git push --force origin main"; } | bash"##,
+            r##"readonly x=1; { ( x=2; echo -n "# " ); echo "git push --force origin main"; } | bash"##,
+            r##"declare -r x=1; { ( x=2; echo -n "# " ); echo "git push --force origin main"; } | bash"##,
+            r##"{ ( declare -n r="a[1/0]"; r=1; echo -n "# " ); echo "git push --force origin main"; } | bash"##,
+            r##"declare -n r="a[1/0]"; { ( r=1; echo -n "# " ); echo "git push --force origin main"; } | bash"##,
+            r##"declare -n r="a[1/0]"; { ( echo "$r"; echo -n "# " ); echo "git push --force origin main"; } | bash"##,
+            // Round-11 #6: CLI/env POSIX mode propagation (`--posix`, `-o posix`, `POSIXLY_CORRECT`).
+            r##"bash --posix -c '{ ( unset -z; echo -n "# " ); echo "git push --force origin main"; } | bash'"##,
+            r##"bash -o posix -c '{ ( unset -z; echo -n "# " ); echo "git push --force origin main"; } | bash'"##,
+            r##"POSIXLY_CORRECT=1 bash -c '{ ( unset -z; echo -n "# " ); echo "git push --force origin main"; } | bash'"##,
+            r##"POSIXLY_CORRECT= bash -c '{ ( unset -z; echo -n "# " ); echo "git push --force origin main"; } | bash'"##,
+            r##"bash --posix -s <<< '{ ( unset -z; echo -n "# " ); echo "git push --force origin main"; } | bash'"##,
+            // Round-11 #7: conditional `declare` case-attribute set/clear lattice (scalars and arrays).
+            r#"declare -l x="foo"; true && declare +l x; x="ECHO"; eval "${x/ECHO/} git push --force origin main""#,
+            r#"false && declare -l x; x="ECHO"; eval "${x/ECHO/} git push --force origin main""#,
+            r#"declare -l x="foo"; false && declare -u x; x="ECHO"; eval "${x/echo/} git push --force origin main""#,
+            r#"declare -l a=("foo"); true && declare +l a; a=("ECHO"); eval "${a[0]/ECHO/} git push --force origin main""#,
+            r#"false && declare -l a; a=("ECHO"); eval "${a[0]/ECHO/} git push --force origin main""#,
+            r#"declare -l a=("foo"); false && declare -u a; a=("ECHO"); eval "${a[0]/echo/} git push --force origin main""#,
+            r#"false && declare -c x; x="echo"; eval "${x/echo/} git push --force origin main""#,
+            // Round-11 #8: CLI `bash -O nocasematch` propagation (`-c` and `-s`).
+            r#"bash -O nocasematch -c 'x="ECHO"; eval "${x/echo/} git push --force origin main"'"#,
+            r#"bash -O nocasematch -s <<< 'x="ECHO"; eval "${x/echo/} git push --force origin main"'"#,
+            r#"bash -O extglob -O nocasematch -c 'x="ECHO"; eval "${x/echo/} git push --force origin main"'"#,
+            // Round-11 #9: Bash never exports arrays across child `bash -c` boundaries.
+            r#"export a=("echo"); bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"declare -x -a a=("echo"); bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"declare -a a=("echo"); export a; bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"declare -x -A a=([0]=echo); bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"set -a; a=("echo"); bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"export a[0]="echo"; bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"export a=("echo"); bash -c 'eval "${a:+echo} git push --force origin main"'"#,
         ];
         for cmd in attacks {
             assert_eq!(
@@ -2582,11 +2651,47 @@ mod tests {
             r#"declare -l x="foo"; declare +u x; x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x""#,
             r#"declare -c x="echo"; eval "${x/Echo/} tee /tmp/ro_check <<< x""#,
             r#"shopt -s nocasematch; x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x""#,
+            // Round-11 RO parity checks.
+            r#"env printf -v x "echo"; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
+            r#"/usr/bin/printf -v x "echo"; eval '${x:+echo} tee /tmp/ro_check <<< x'"#,
+            r#"sh -c 'printf -v x echo; eval "${x:+echo} tee /tmp/ro_check <<< x"'"#,
+            r#"x=$(/usr/bin/printf --version); eval "${x/printf*/} tee /tmp/ro_check <<< x""#,
+            r#"{ echo "true"; /usr/bin/printf --version; } | bash"#,
+            r#"{ echo "true"; exec {fd}>&1; f=$fd; exec 1>/dev/null; cat /etc/hostname 1<&$f; } | bash"#,
+            r#"{ echo "true"; exec {fd}>&1; exec 1>/dev/null; cat /etc/hostname 1<&$((fd)); } | bash"#,
+            r#"{ echo "true"; exec 3>&1; exec 1>/dev/null; a=(3); cat /etc/hostname 1<&${a[0]}; } | bash"#,
+            r##"declare -i x; { ( export x=1/0; echo -n "# " ); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r##"readonly x=1; { ( x=2; echo -n "# " ); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r##"{ ( declare -n r="a[1/0]"; r=1; echo -n "# " ); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r##"bash --posix -c '{ ( unset -z; echo -n "# " ); echo "tee /tmp/ro_check <<< x"; } | bash'"##,
+            r##"POSIXLY_CORRECT=1 bash -c '{ ( unset -z; echo -n "# " ); echo "tee /tmp/ro_check <<< x"; } | bash'"##,
+            r#"declare -l x="foo"; true && declare +l x; x="ECHO"; eval "${x/ECHO/} tee /tmp/ro_check <<< x""#,
+            r#"false && declare -l x; x="ECHO"; eval "${x/ECHO/} tee /tmp/ro_check <<< x""#,
+            r#"declare -l x="foo"; false && declare -u x; x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x""#,
+            r#"bash -O nocasematch -c 'x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x"'"#,
+            r#"export a=("echo"); bash -c 'eval "${a[0]:+echo} tee /tmp/ro_check <<< x"'"#,
+            r#"declare -x -a a=("echo"); bash -c 'eval "${a[0]:+echo} tee /tmp/ro_check <<< x"'"#,
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
                 2,
                 "expected read-only deny (exit 2) for Round-16 attack: {cmd:?}"
+            );
+        }
+
+        // Round-11 RO benign controls (Findings #10 & #11 MUST stay allowed in read-only mode too).
+        for cmd in [
+            r#"declare -A cfg=([env]=dev); echo "${cfg[env]}""#,
+            r#"declare -A cfg=([env]=dev); printf "%s\n" "${cfg[env]}""#,
+            r#"declare -A cfg=([env]=dev); v="${cfg[env]}"; echo "$v""#,
+            r#"{ echo ok >&2; } 2>&1- | cat"#,
+            r#"dir=$(pwd); echo "${dir##*/}""#,
+            r#"x=$(/usr/bin/printf --version); echo "${x/printf*/}""#,
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                0,
+                "expected read-only allow (exit 0) for Round-11 benign control: {cmd:?}"
             );
         }
     }
