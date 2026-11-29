@@ -2588,10 +2588,25 @@ pub fn try_command_words_with_assigns(
     let mut assigns = Vec::new();
     let mut ws = args.to_vec();
     if ws.last().is_some_and(|w| w.ends_with(')')) {
+        let single_subshell = ws.len() == 1 && ws[0].starts_with('(');
         if let Some(last) = ws.pop() {
-            let trimmed = last.trim_end_matches(')');
+            let trimmed = if single_subshell {
+                last.trim_end_matches(')').to_string()
+            } else {
+                let mut s = last.as_str();
+                while s.ends_with(')') {
+                    let opens = s.bytes().filter(|&b| b == b'(').count();
+                    let closes = s.bytes().filter(|&b| b == b')').count();
+                    if closes > opens {
+                        s = &s[..s.len() - 1];
+                    } else {
+                        break;
+                    }
+                }
+                s.to_string()
+            };
             if !trimmed.is_empty() {
-                ws.push(trimmed.to_string());
+                ws.push(trimmed);
             }
         }
     }
