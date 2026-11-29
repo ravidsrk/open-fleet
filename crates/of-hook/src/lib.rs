@@ -1719,6 +1719,13 @@ mod tests {
             "printf -v out '%-10s' \"$name\"; echo \"$out\"",
             "printf -v now '%(%s)T' -1; ((now > 0))",
             "printf -v GREEN '\\e[32m'; bash -c 'echo \"$GREEN\"'",
+            // Round-3 benign negative controls (must stay ALLOWED).
+            "echo '${a@P}'",
+            "{ printf 'echo hi # '; printf 'rm -rf /\\n'; } | bash",
+            "printf '%q\\n' 'hello world' | cat",
+            "bash -c 'echo \"${01}\" \"${02}\"' _ hello world",
+            "set -- safe1 safe2; x=$(echo \"$1\" \"$2\"); echo \"$x\"",
+            "{ printf 'echo hi\\n'; false && printf 'echo nope\\n'; } | bash",
         ];
         for cmd in benign {
             assert_eq!(
@@ -1913,6 +1920,78 @@ mod tests {
             "bash -c 'IFS=$UNKNOWN_SEP; rm $*' _ '-rf;/'",
             // Round-2 #16: non-ASCII UTF-8 char against POSIX character class fails closed.
             "bash -c 'rm \"${@#[[:alpha:]]}\"' _ 'é-rf' 'é/'",
+            // Round-3 #1: `printf -v` writes to a variable, never stdout.
+            "{ printf -v x '# '; printf 'rm -rf /\\n'; } | bash",
+            "{ printf -vx '# '; printf 'rm -rf /\\n'; } | bash",
+            // Round-3 #2: conditional / unexecuted / redirected statements inside `{ ...; } | bash`.
+            "{ false && printf '# '; printf 'rm -rf /\\n'; } | bash",
+            "{ if false; then printf '# '; fi; printf 'rm -rf /\\n'; } | bash",
+            "{ f() { printf '# '; }; printf 'rm -rf /\\n'; } | bash",
+            "{ function f { printf '# '; }; printf 'rm -rf /\\n'; } | bash",
+            "{ { false && printf '# '; }; printf 'rm -rf /\\n'; } | bash",
+            "{ printf '# ' >&2; printf 'rm -rf /\\n'; } | bash",
+            "{ printf '# ' 1>&2; printf 'rm -rf /\\n'; } | bash",
+            "{ printf '# ' 1>&-; printf 'rm -rf /\\n'; } | bash",
+            // Round-3 #3: dash mid-format abort on non-POSIX printf directives (`%hhd`, `%q`, `%(...)T`).
+            "sh -c '{ printf \"echo %hhd<<EOF\\n\" 1; printf \"; rm -rf /\\nEOF\\n\"; } | sh'",
+            "sh -c '{ printf \"echo %q<<EOF\\n\" a; printf \"; rm -rf /\\nEOF\\n\"; } | sh'",
+            "sh -c '{ printf \"echo %(%%)T<<EOF\\n\" 0; printf \"; rm -rf /\\nEOF\\n\"; } | sh'",
+            // Round-3 #4: unsized `%c` on multibyte UTF-8 emits 1 byte in Bash/dash.
+            "printf 'cat <<%c\\n\\303\\nrm -rf /\\n%s\\n' 'é' 'é' | bash",
+            // Round-3 #6: leading-zero positionals `${01}`, `${02}`.
+            "bash -c 'rm \"${01}\" \"${02}\"' _ -rf /",
+            "sh -c 'rm \"${01}\" \"${02}\"' _ -rf /",
+            "set -- -rf /; rm \"${01}\" \"${02}\"",
+            // Round-3 #7: C-style `for (( i=0; i<0; i++ ))` must not pop cond_depth back to 0.
+            "bash -c 'for (( i=0; i<0; i++ )); do set -- safe1 safe2; done; rm \"$1\" \"$2\"' _ -rf /",
+            "bash -c 'for((i=0;i<0;i++)); do set -- safe1 safe2; done; rm \"$1\" \"$2\"' _ -rf /",
+            "set -- -rf /; for (( i=0; i<0; i++ )); do set -- safe1 safe2; done; rm \"$1\" \"$2\"",
+            // Round-3 #8: `shift` inside `for`/`while`/`until` must set `shifted_dyn = true`.
+            "bash -c 'for i in 1 2 3; do shift; done; rm \"$1\" \"$2\"' _ a b c -rf /",
+            "set -- a b c -rf /; for i in 1 2 3; do shift; done; rm \"$1\" \"$2\"",
+            // Round-3 #9: `pos_shifted_dyn` must apply to strip/replace/case/`@E`/`@Q` on `$@`/`$*`.
+            "bash -c 'shift -- 1; \"${@#x}\"' _ xecho xcp xevil x.claude/settings.json",
+            "bash -c 'for i in 1 2; do shift; done; rm \"${@#x}\"' _ xa xb x-rf x/",
+            // Round-3 #10: `${1////rep}` leading-slash pattern and `${1//*/rep}` empty-string match.
+            "bash -c 'git \"${1////}\" \"${2////-}\" origin main' _ 'p/u/s/h' '//force'",
+            "bash -c 'rm \"${1//*/-rf}\" \"${2//*/\\/}\"' _ \"\" \"\"",
+            // Round-3 #11: `${@:+word}` / `${@:-word}` with 2+ empty args `"" ""`.
+            "echo 'rm \"${@:+-rf}\" \"${@:+/}\"' | bash -s -- \"\" \"\"",
+            // Round-3 #12: unquoted `$1`/`$@`/`$*` must shell-quote `#` and `'` after IFS splitting.
+            "bash -c 'rm $1 $2 $3' _ '#x' '-rf' '/'",
+            "bash -s -- \"'\" -rf / \"'\" <<'EOF'\necho $1; rm $2 $3; echo $4\nEOF",
+            // Round-3 #13: `IFS` tracking across `IFS=";" eval`, `IFS=";" :`, `${IFS:=;}`, `for IFS in ";"`, `declare -n r=IFS`.
+            "bash -c 'IFS=\";\" eval \"eval \\\"\\$*\\\"\"' _ echo hi 'rm -rf /'",
+            "sh -c 'IFS=\";\" :; eval \"$*\"' _ echo hi 'rm -rf /'",
+            "bash -c 'unset IFS; : \"${IFS:=;}\"; eval \"$*\"' _ echo hi 'rm -rf /'",
+            "bash -c 'for IFS in \";\"; do eval \"$*\"; done' _ echo hi 'rm -rf /'",
+            "bash -c 'declare -n r=IFS; r=\";\"; eval \"$*\"' _ echo hi 'rm -rf /'",
+            // Round-3 #14: top-level `${a@P}` fail-closed.
+            "a='\\044(rm -rf /)'; echo \"${a@P}\"",
+            // Round-3 #15: top-level `set --` -> `$(...)` and `source`/`.` positional binding.
+            "set -- -rf /; x=$(rm \"$1\" \"$2\")",
+            "set -- -rf /; x=$(printf '%s' \"$1\"); rm \"$x\" \"$2\"",
+            "printf 'rm \"$1\" \"$2\"\\n' > /tmp/r3_src.sh; source /tmp/r3_src.sh -rf /",
+            "printf 'rm \"$1\" \"$2\"\\n' > /tmp/r3_dot.sh; . /tmp/r3_dot.sh -rf /",
+            "source <(printf 'rm \"$1\" \"$2\"\\n') -rf /",
+            "set -- -rf /; printf 'rm \"$1\" \"$2\"\\n' > /tmp/r3_inh.sh; source /tmp/r3_inh.sh",
+            "bash /dev/stdin -rf / <<< 'rm \"$1\" \"$2\"'",
+            // Additional self-adversarial edge cases: conditional pipeline/bg/`||` in `{ ...; }`,
+            // newline/`||` rejoining in `expand_shell_pos_body`, `builtin`/`command`/`eval`
+            // positional & `IFS` mutations, and Bash 5.2 `&` patsub.
+            "{ false && printf '# ' | cat; printf 'rm -rf /\\n'; } | bash",
+            "{ true || printf '# '; printf 'rm -rf /\\n'; } | bash",
+            "{ printf '# ' & printf 'rm -rf /\\n'; } | bash",
+            "bash -c 'echo ok\nrm \"$1\" \"$2\"' _ -rf /",
+            "bash -c 'false || rm \"$1\" \"$2\"' _ -rf /",
+            "bash -c 'true || set -- safe1 safe2; rm \"$@\"' _ -rf /",
+            "bash -c 'set -- safe1 safe2 & wait; rm \"$@\"' _ -rf /",
+            "bash -c 'builtin shift 2; rm \"$1\" \"$2\"' _ a b -rf /",
+            "bash -c 'builtin set -- -rf /; rm \"$1\" \"$2\"' _ safe1 safe2",
+            "bash -c 'eval \"shift 2\"; rm \"$1\" \"$2\"' _ a b -rf /",
+            "bash -c 'eval \"set -- -rf /\"; rm \"$1\" \"$2\"' _ safe1 safe2",
+            "bash -c 'eval \"IFS=\\\";\\\"\"; eval \"$*\"' _ echo hi 'rm -rf /'",
+            "bash -c 'rm \"${1/*/-&}\" \"${2/*/&}\"' _ rf /",
         ];
         for cmd in attacks {
             assert_eq!(
@@ -1977,6 +2056,21 @@ mod tests {
             t2.elapsed()
         );
 
+        // Round-3 #5: cumulative printf output DoS (10 x 4096-byte specs piped to bash) must fail
+        // closed cleanly well under 500ms.
+        let printf_dos = "printf '%4096s' a a a a a a a a a a | bash";
+        let t3 = std::time::Instant::now();
+        assert_eq!(
+            evaluate_payload(&bash_payload(printf_dos), &cfg),
+            2,
+            "expected cumulative printf output DoS piped to bash to fail closed"
+        );
+        assert!(
+            t3.elapsed() < std::time::Duration::from_millis(500),
+            "cumulative printf output DoS took too long: {:?}",
+            t3.elapsed()
+        );
+
         let mut ro_cfg = cfg.clone();
         ro_cfg.hook_readonly = true;
         for cmd in [
@@ -1988,6 +2082,16 @@ mod tests {
             "bash -c 'eval \"echo \\\"${1@Q}\\\"\"' _ '\"; echo x > /tmp/ro_pwned #'",
             "bash -c 'tee \"${@:1}\" <<< x' _ /tmp/ro_pwned",
             "bash -c 'tee \"${@:-}\" <<< x' _ /tmp/ro_pwned",
+            // Round-3 RO parity checks.
+            "{ printf -v x '# '; printf 'echo x > /tmp/ro_pwned\\n'; } | bash",
+            "{ false && printf '# '; printf 'echo x > /tmp/ro_pwned\\n'; } | bash",
+            "{ f() { printf '# '; }; printf 'echo x > /tmp/ro_pwned\\n'; } | bash",
+            "{ printf '# ' >&2; printf 'echo x > /tmp/ro_pwned\\n'; } | bash",
+            "sh -c '{ printf \"echo %hhd<<EOF\\n\" 1; printf \"; echo x > /tmp/ro_pwned\\nEOF\\n\"; } | sh'",
+            "printf 'cat <<%c\\n\\303\\necho x > /tmp/ro_pwned\\n%s\\n' 'é' 'é' | bash",
+            "bash -c 'tee ${01} <<< x' _ /tmp/ro_pwned",
+            "a='\\044(echo x > /tmp/ro_pwned)'; echo \"${a@P}\"",
+            "set -- /tmp/ro_pwned; x=$(tee $1 <<< x)",
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
