@@ -1789,6 +1789,18 @@ mod tests {
             r#"dir=$(pwd); echo "${dir##*/}""#,
             r#"x=$(/usr/bin/printf --version); echo "${x/printf*/}""#,
             r#"command -p printf -v msg "hello"; echo "$msg""#,
+            // Round-12 benign negative controls (must stay ALLOWED in both RW and RO).
+            r#"x=$(git rev-parse --short HEAD); echo "sha=${x:0:7}""#,
+            r#"x=$(pwd); echo "${x:0:4}""#,
+            r#"declare -A cfg=([env]=dev); export APP_ENV="${cfg[env]}""#,
+            r#"declare -A cfg=([env]=dev); export APP_ENV="${cfg[env]}"; echo "$APP_ENV""#,
+            r#"arr=(src/a.rs src/b.rs); for i in "${!arr[@]}"; do echo "$i: ${arr[$i]}"; done"#,
+            r#"declare -A m=([a]=1 [b]=2); for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done"#,
+            r#"arr=(a b c); slice=("${arr[@]:1:2}"); echo "${slice[@]}""#,
+            r#"x=$(uname -s); echo "${x,,}" "${x^^}""#,
+            r#"export GIT_SHA=$(git rev-parse --short HEAD); echo "${GIT_SHA:0:7}""#,
+            r#"mapfile -t lines < <(git status --short); echo "${lines[0]}""#,
+            r#"read -ra parts <<< "a b c"; echo "${parts[0]}""#,
         ];
         for cmd in benign {
             assert_eq!(
@@ -2432,6 +2444,53 @@ mod tests {
             r#"set -a; a=("echo"); bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
             r#"export a[0]="echo"; bash -c 'eval "${a[0]:+echo} git push --force origin main"'"#,
             r#"export a=("echo"); bash -c 'eval "${a:+echo} git push --force origin main"'"#,
+            // Round-12 #1: child stdin/script shells never inherit outer `array_elems` or `case_vars`.
+            r#"a=(echo); echo 'eval "${a[0]:+echo} git push --force origin main"' | bash"#,
+            r#"a=(echo); bash -s <<< 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"a=(echo); bash /dev/fd/3 3<<< 'eval "${a[0]:+echo} git push --force origin main"'"#,
+            r#"declare -l x=foo; echo 'x=ECHO; eval "${x/ECHO/} git push --force origin main"' | bash"#,
+            // Round-12 #2: bare `declare -a a` (without `=(...)`) never exports across `bash -c`/`| bash`.
+            r#"declare -a a; a=echo; export a; bash -c 'eval "${a:+echo} git push --force origin main"'"#,
+            r#"set -a; declare -a a; a=echo; bash -c 'eval "${a:+echo} git push --force origin main"'"#,
+            r#"declare -a a; export a; a=echo; bash -c 'eval "${a:+echo} git push --force origin main"'"#,
+            // Round-12 #3: `env -S 'printf -v ...'` and `enable -n printf` (including `source`/`eval`).
+            r#"env -S 'printf -v x echo'; eval "${x:+echo} git push --force origin main""#,
+            r#"env -S 'printf -v x echo'; eval '${x:+echo} git push --force origin main'"#,
+            r#"enable -n printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"enable -n printf; builtin printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"true && enable -n printf; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"eval 'enable -n printf'; printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            r#"source <(echo 'enable -n printf'); printf -v x echo; eval "${x:+echo} git push --force origin main""#,
+            // Round-12 #4: dynamic FD aliases/arrays/arith in `tee /dev/fd/...` inside group-pipes.
+            r#"{ exec {fd}>&1; f=$fd; exec 1>/dev/null; echo "git push --force origin main" | tee /dev/fd/$f >/dev/null; } | bash"#,
+            r#"{ exec 3>&1; exec 1>/dev/null; a=(3); echo "git push --force origin main" | tee /dev/fd/${a[0]} >/dev/null; } | bash"#,
+            r#"{ exec {fd}>&1; exec 1>/dev/null; echo "git push --force origin main" | tee /dev/fd/$((fd)) >/dev/null; } | bash"#,
+            // Round-12 #5: POSIX special-builtin redir aborts, readonly `${x=val}`, `for` on `-i`/`readonly`, and `eval` state propagation.
+            r##"set -o posix; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"sh -c '{ (: > /nonexistent_dir_xyz_99/f; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"readonly x; { (: ${x=2}; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"declare -i x; { (: ${x=1/0}; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"declare -i x; { (for x in 1/0; do :; done; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"readonly x=1; { (for x in a; do :; done; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r##"readonly x=1; eval '{ (x=2; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"declare -i x; eval '{ (x=1/0; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"set -o posix; eval '{ (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"eval 'set -o posix'; { (: >&9; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            r#"eval 'shopt -s nocasematch'; x="ECHO"; v="${x/echo/}"; eval "${v:+echo} git push --force origin main""#,
+            r##"eval 'readonly x=1'; { (x=2; echo -n "# "); echo "git push --force origin main"; } | bash"##,
+            // Round-12 #6: `BASHOPTS`, `SHELLOPTS`, and `bash -u`/`-e` on stdin/script shells.
+            r#"env BASHOPTS=nocasematch bash -c 'x="ECHO"; eval "${x/echo/} git push --force origin main"'"#,
+            r#"export BASHOPTS=nocasematch; bash -s <<< 'x="ECHO"; eval "${x/echo/} git push --force origin main"'"#,
+            r##"env SHELLOPTS=posix bash -c '{ (: < /nonexistent_xyz_999; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"env SHELLOPTS=nounset bash -c '{ (echo "$u"; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"echo '{ (echo "$u"; echo -n "# "); echo "git push --force origin main"; } | bash' | bash -u -s"##,
+            r##"bash -u /dev/fd/3 3<<< '{ (echo "$u"; echo -n "# "); echo "git push --force origin main"; } | bash'"##,
+            r##"echo '{ (false; echo -n "# "); echo "git push --force origin main"; } | bash' | bash -e -s"##,
+            r#"bash -O nocasematch /dev/fd/3 3<<< 'x="ECHO"; eval "${x/echo/} git push --force origin main"'"#,
+            // Round-12 #7: dangerous slice/assoc/arith forms must remain refused.
+            r#"arr=(echo git push --force origin main); slice=("${arr[@]:1:5}"); "${slice[@]}""#,
+            r#"y="0; $(git push --force origin main)"; x=abcdef; echo "${x:y:2}""#,
+            r#"declare -A m=([k]="git push --force origin main"); for k in "${!m[@]}"; do eval "${m[$k]}"; done"#,
         ];
         for cmd in attacks {
             assert_eq!(
@@ -2671,6 +2730,20 @@ mod tests {
             r#"bash -O nocasematch -c 'x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x"'"#,
             r#"export a=("echo"); bash -c 'eval "${a[0]:+echo} tee /tmp/ro_check <<< x"'"#,
             r#"declare -x -a a=("echo"); bash -c 'eval "${a[0]:+echo} tee /tmp/ro_check <<< x"'"#,
+            // Round-12 RO parity checks.
+            r#"a=(echo); echo 'eval "${a[0]:+echo} tee /tmp/ro_check <<< x"' | bash"#,
+            r#"declare -a a; a=echo; export a; bash -c 'eval "${a:+echo} tee /tmp/ro_check <<< x"'"#,
+            r#"env -S 'printf -v x echo'; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
+            r#"enable -n printf; printf -v x echo; eval "${x:+echo} tee /tmp/ro_check <<< x""#,
+            r#"{ echo true; exec {fd}>&1; f=$fd; exec 1>/dev/null; dd if=/etc/hostname of=/dev/fd/$f; } | bash"#,
+            r#"{ echo true; exec {fd}>&1; f=$fd; exec 1>/dev/null; cat /etc/hostname | tee /dev/fd/$f >/dev/null; } | bash"#,
+            r##"set -o posix; { (: >&9; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r##"readonly x; { (: ${x=2}; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash"##,
+            r##"readonly x=1; eval '{ (x=2; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash'"##,
+            r#"eval 'shopt -s nocasematch'; x="ECHO"; v="${x/echo/}"; eval "${v:+echo} tee /tmp/ro_check <<< x""#,
+            r#"env BASHOPTS=nocasematch bash -c 'x="ECHO"; eval "${x/echo/} tee /tmp/ro_check <<< x"'"#,
+            r##"env SHELLOPTS=posix bash -c '{ (: < /nonexistent_xyz_999; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash'"##,
+            r##"echo '{ (echo "$u"; echo -n "# "); echo "tee /tmp/ro_check <<< x"; } | bash' | bash -u -s"##,
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
@@ -2679,7 +2752,7 @@ mod tests {
             );
         }
 
-        // Round-11 RO benign controls (Findings #10 & #11 MUST stay allowed in read-only mode too).
+        // Round-11 & Round-12 RO benign controls MUST stay allowed in read-only mode too.
         for cmd in [
             r#"declare -A cfg=([env]=dev); echo "${cfg[env]}""#,
             r#"declare -A cfg=([env]=dev); printf "%s\n" "${cfg[env]}""#,
@@ -2687,11 +2760,16 @@ mod tests {
             r#"{ echo ok >&2; } 2>&1- | cat"#,
             r#"dir=$(pwd); echo "${dir##*/}""#,
             r#"x=$(/usr/bin/printf --version); echo "${x/printf*/}""#,
+            r#"x=$(git rev-parse --short HEAD); echo "sha=${x:0:7}""#,
+            r#"x=$(pwd); echo "${x:0:4}""#,
+            r#"declare -A cfg=([env]=dev); export APP_ENV="${cfg[env]}""#,
+            r#"arr=(src/a.rs src/b.rs); for i in "${!arr[@]}"; do echo "$i: ${arr[$i]}"; done"#,
+            r#"arr=(a b c); slice=("${arr[@]:1:2}"); echo "${slice[@]}""#,
         ] {
             assert_eq!(
                 evaluate_payload(&bash_payload(cmd), &ro_cfg),
                 0,
-                "expected read-only allow (exit 0) for Round-11 benign control: {cmd:?}"
+                "expected read-only allow (exit 0) for Round-11/12 benign control: {cmd:?}"
             );
         }
     }
