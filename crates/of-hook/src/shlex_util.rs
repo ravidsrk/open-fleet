@@ -359,6 +359,9 @@ pub(crate) fn canon_interp(head: &str) -> &str {
         ("ruby", "ruby"),
         ("php", "php"),
         ("perl", "perl"),
+        ("tclsh", "tclsh"),
+        ("wish", "wish"),
+        ("expect", "expect"),
     ] {
         if let Some(rest) = head.strip_prefix(prefix) {
             if rest.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -2227,6 +2230,9 @@ pub(crate) struct ShellInvocation {
     pub nocasematch: bool,
     pub xpg_echo: bool,
     pub extdebug: bool,
+    pub keyword: bool,
+    pub cdable_vars: bool,
+    pub autocd: bool,
 }
 
 pub(crate) fn is_shell_short_opts(word: &str) -> bool {
@@ -2248,6 +2254,9 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut nocasematch = false;
     let mut xpg_echo = false;
     let mut extdebug = false;
+    let mut keyword = false;
+    let mut cdable_vars = false;
+    let mut autocd = false;
     let mut i = 1usize;
     while i < ws.len() {
         let word = ws[i].as_str();
@@ -2303,6 +2312,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                         nounset = enable;
                     } else if opt_name == "posix" {
                         posix = enable;
+                    } else if opt_name == "keyword" {
+                        keyword = enable;
                     }
                 } else if opt_name == "nocasematch" {
                     nocasematch = enable;
@@ -2310,6 +2321,10 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                     xpg_echo = enable;
                 } else if opt_name == "extdebug" {
                     extdebug = enable;
+                } else if opt_name == "cdable_vars" {
+                    cdable_vars = enable;
+                } else if opt_name == "autocd" {
+                    autocd = enable;
                 }
             }
             i += 2;
@@ -2329,6 +2344,9 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             if word[1..].contains('u') {
                 nounset = enable;
             }
+            if word[1..].contains('k') {
+                keyword = enable;
+            }
             let mut o_count = 0usize;
             for b in word[1..].bytes() {
                 if b == b'o' || b == b'O' {
@@ -2341,6 +2359,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                                 nounset = enable;
                             } else if opt_name == "posix" {
                                 posix = enable;
+                            } else if opt_name == "keyword" {
+                                keyword = enable;
                             }
                         } else if opt_name == "nocasematch" {
                             nocasematch = enable;
@@ -2348,6 +2368,10 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                             xpg_echo = enable;
                         } else if opt_name == "extdebug" {
                             extdebug = enable;
+                        } else if opt_name == "cdable_vars" {
+                            cdable_vars = enable;
+                        } else if opt_name == "autocd" {
+                            autocd = enable;
                         }
                     }
                 }
@@ -2372,6 +2396,9 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
         nocasematch,
         xpg_echo,
         extdebug,
+        keyword,
+        cdable_vars,
+        autocd,
     }
 }
 
