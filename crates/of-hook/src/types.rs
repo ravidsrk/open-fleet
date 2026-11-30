@@ -319,6 +319,7 @@ pub struct ParsedPayload {
     pub unreceipted_egress: bool,
     pub rline: String,
     pub ro_write_kind: Option<RoWriteKind>,
+    pub dotglob_active: bool,
     pub payload_json: Value,
 }
 

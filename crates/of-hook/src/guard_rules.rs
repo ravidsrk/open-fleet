@@ -169,7 +169,7 @@ const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh",
     "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh", "awk",
     "gawk", "mawk", "nawk", "tclsh", "wish", "expect", "guile", "racket", "Rscript", "julia",
-    "octave", "gnuplot", "dc", "lua", "luajit",
+    "octave", "gnuplot", "dc", "lua", "luajit", "erb", "irb", "rake", "jshell",
 ];
 
 const DIR_LONGS: &[&str] = &["--directory", "--cd", "--chdir"];
@@ -295,15 +295,105 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
         if let Some(why) = awk_program_file(&view.words) {
             report.hard_denies.push(why);
         }
+        if view.words.first().is_some_and(|w| cmd_base(w) == "cmake")
+            && view
+                .words
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w == "-P" || (w.starts_with("-P") && w.len() > 2))
+        {
+            report.hard_denies.push(
+                "cmake -P runs an external CMake script this hook cannot statically verify; run standard build/test commands instead."
+                    .to_string(),
+            );
+        }
     }
     let mut exported_assigns: Vec<String> = Vec::new();
     let mut shell_vars: HashMap<String, String> = HashMap::new();
+    let mut allexport = false;
     for view in &parsed.all_views {
+        if let Some(first) = view.words.first() {
+            let head = cmd_base(first);
+            if head == "set" {
+                let mut si = 1usize;
+                while si < view.words.len() {
+                    let sw = view.words[si].as_str();
+                    if matches!(sw, "--" | "-" | "+") {
+                        break;
+                    }
+                    if sw == "-o" {
+                        if view.words.get(si + 1).map(String::as_str) == Some("allexport") {
+                            allexport = true;
+                        }
+                        si += 2;
+                        continue;
+                    }
+                    if sw == "+o" {
+                        if view.words.get(si + 1).map(String::as_str) == Some("allexport") {
+                            allexport = false;
+                        }
+                        si += 2;
+                        continue;
+                    }
+                    if sw.starts_with('-') && sw.len() > 1 {
+                        if sw[1..].contains('a') {
+                            allexport = true;
+                        }
+                        si += 1 + sw[1..].bytes().filter(|&b| b == b'o').count();
+                        continue;
+                    }
+                    if sw.starts_with('+') && sw.len() > 1 {
+                        if sw[1..].contains('a') {
+                            allexport = false;
+                        }
+                        si += 1 + sw[1..].bytes().filter(|&b| b == b'o').count();
+                        continue;
+                    }
+                    break;
+                }
+            } else if head == "shopt" {
+                let mut has_o = false;
+                let mut has_s = false;
+                let mut has_u = false;
+                let mut mentions_allexport = false;
+                let mut after_dd = false;
+                for sw in &view.words[1..] {
+                    if !after_dd && sw == "--" {
+                        after_dd = true;
+                        continue;
+                    }
+                    if !after_dd && sw.starts_with('-') && !sw.starts_with("--") && sw.len() > 1 {
+                        if sw[1..].contains('o') {
+                            has_o = true;
+                        }
+                        if sw[1..].contains('s') {
+                            has_s = true;
+                        }
+                        if sw[1..].contains('u') {
+                            has_u = true;
+                        }
+                    } else if sw == "allexport" {
+                        mentions_allexport = true;
+                    }
+                }
+                if has_o && mentions_allexport {
+                    if has_s {
+                        allexport = true;
+                    } else if has_u {
+                        allexport = false;
+                    }
+                }
+            }
+        }
         if view.words.is_empty() {
             for a in &view.assigns {
                 if let Some((k, v)) = a.split_once('=') {
                     let k_clean = k.strip_suffix('+').unwrap_or(k);
                     shell_vars.insert(k_clean.to_string(), v.to_string());
+                    if allexport {
+                        exported_assigns.push(format!("{k_clean}={v}"));
+                    }
                 }
             }
         } else if view
@@ -316,6 +406,9 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
                     if let Some((k, v)) = w.split_once('=') {
                         let k_clean = k.strip_suffix('+').unwrap_or(k);
                         shell_vars.insert(k_clean.to_string(), v.to_string());
+                        if allexport {
+                            exported_assigns.push(format!("{k_clean}={v}"));
+                        }
                     }
                 }
             }
@@ -332,23 +425,24 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
     }
 
     // --- G: Self-guard ---
+    let dotglob = parsed.dotglob_active;
     if matches!(
         parsed.norm_tool.as_str(),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
     ) {
         for p in &parsed.target_paths {
-            if guarded(p, false, None, cfg) {
+            if guarded_opts(p, false, None, cfg, dotglob) {
                 report.guard_hits.push(p.clone());
             }
         }
     }
     for p in &parsed.heredoc_targets {
-        if guarded(p, false, None, cfg) {
+        if guarded_opts(p, false, None, cfg, dotglob) {
             report.guard_hits.push(p.clone());
         }
     }
     for p in &parsed.w_records {
-        if guarded(p, false, None, cfg) {
+        if guarded_opts(p, false, None, cfg, dotglob) {
             report.guard_hits.push(p.clone());
         }
     }
@@ -356,7 +450,7 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
     for code in &parsed.fed_interp {
         if seen_interp.insert(code.as_str()) {
             for (p, deleting) in code_guard_targets(code, 0, cfg) {
-                if guarded(&p, deleting, None, cfg) {
+                if guarded_opts(&p, deleting, None, cfg, dotglob) {
                     report.guard_hits.push(p);
                 }
             }
@@ -376,8 +470,8 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
         let mut targets: Vec<(String, bool)> = writes.iter().map(|w| (w.clone(), false)).collect();
         targets.extend(guard_targets(args, 0, cfg));
         for (p, deleting) in targets {
-            let hit = guarded(&p, deleting, None, cfg)
-                || guarded(&p, deleting, Some(&vcwd), cfg)
+            let hit = guarded_opts(&p, deleting, None, cfg, dotglob)
+                || guarded_opts(&p, deleting, Some(&vcwd), cfg, dotglob)
                 || (vlost
                     && !p.starts_with(['/', '~'])
                     && GUARD_BASENAMES.contains(&posix_basename(p.trim_end_matches('/'))));
@@ -394,7 +488,7 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
                 view.writes.iter().map(|w| (w.clone(), false)).collect();
             targets.extend(guard_targets(&view.words, 1, cfg));
             for (p, deleting) in targets {
-                if guarded(&p, deleting, None, cfg) {
+                if guarded_opts(&p, deleting, None, cfg, dotglob) {
                     report.guard_hits.push(p);
                 }
             }
@@ -412,7 +506,7 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
             writes
         };
         for p in body_writes {
-            if guarded(&p, false, None, cfg) {
+            if guarded_opts(&p, false, None, cfg, dotglob) {
                 report.guard_hits.push(p);
             }
         }
@@ -971,7 +1065,42 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
         }
     }
     let sub = rest.get(i..).unwrap_or(&[]);
-    if sub.first().map(String::as_str) != Some("config") {
+    let sub_name = sub.first().map(String::as_str).unwrap_or("");
+    if matches!(sub_name, "clone" | "init" | "submodule" | "worktree") {
+        let mut sj = 1usize;
+        while sj < sub.len() {
+            let sw = sub[sj].as_str();
+            if sw == "--" {
+                break;
+            }
+            if matches!(sw, "-c" | "--config") && sj + 1 < sub.len() {
+                let next = sub[sj + 1].as_str();
+                let (k, v) = match next.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (next, None),
+                };
+                if let Some(why) = git_config_key_reason(k, v, true) {
+                    return Some(why);
+                }
+                sj += 2;
+                continue;
+            }
+            if let Some(tail) = sw
+                .strip_prefix("--config=")
+                .or_else(|| (sw.starts_with("-c") && sw.len() > 2).then_some(&sw[2..]))
+            {
+                let (k, v) = match tail.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (tail, None),
+                };
+                if let Some(why) = git_config_key_reason(k, v, true) {
+                    return Some(why);
+                }
+            }
+            sj += 1;
+        }
+    }
+    if sub_name != "config" {
         return None;
     }
     let mut operands: Vec<&str> = Vec::new();
@@ -1099,6 +1228,23 @@ fn extglob_segment_to_regex(pat: &str, depth: usize) -> Option<String> {
                     j += 1;
                 }
                 while j < n && bytes[j] != b']' {
+                    if bytes[j] == b'\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    // Scan POSIX character classes (`[:lower:]`), equivalence classes (`[=a=]`),
+                    // and collating symbols (`[.ch.]`) intact without stopping at the inner `]`.
+                    if bytes[j] == b'[' && j + 1 < n && matches!(bytes[j + 1], b':' | b'=' | b'.') {
+                        let delim = bytes[j + 1];
+                        let mut k = j + 2;
+                        while k + 1 < n && !(bytes[k] == delim && bytes[k + 1] == b']') {
+                            k += 1;
+                        }
+                        if k + 1 < n {
+                            j = k + 2;
+                            continue;
+                        }
+                    }
                     j += 1;
                 }
                 if j < n {
@@ -1137,31 +1283,68 @@ fn segment_glob_matches(sample: &str, pat: &str) -> bool {
     if shlex_util::fnmatchcase(&s_lc, &p_lc) {
         return true;
     }
-    if p_lc.contains('(') {
-        if let Some(rx_body) = extglob_segment_to_regex(&p_lc, 0) {
-            if let Ok(rx) = Regex::new(&format!("^{rx_body}$")) {
-                if rx.is_match(&s_lc) {
-                    return true;
-                }
-            }
+    let needs_regex = p_lc.contains("@(")
+        || p_lc.contains("+(")
+        || p_lc.contains("*(")
+        || p_lc.contains("?(")
+        || p_lc.contains("!(")
+        || p_lc.contains("[:")
+        || p_lc.contains("[=")
+        || p_lc.contains("[.");
+    if needs_regex {
+        match extglob_segment_to_regex(&p_lc, 0) {
+            Some(rx_body) => match Regex::new(&format!("^{rx_body}$")) {
+                Ok(rx) => return rx.is_match(&s_lc),
+                Err(_) => return true, // Fail-closed on unparseable glob/extglob regex
+            },
+            None => return true, // Fail-closed when extglob nesting exceeds depth limit
         }
     }
     false
 }
 
-fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool) -> bool {
-    if op_segs.len() > sample_segs.len() || (!prefix_ok && op_segs.len() != sample_segs.len()) {
-        return false;
-    }
-    for (o, g) in op_segs.iter().zip(sample_segs.iter()) {
-        if g.starts_with('.') && !o.starts_with('.') {
-            return false;
+fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool, dotglob: bool) -> bool {
+    let m = op_segs.len();
+    let n = sample_segs.len();
+    // DP table: `dp[i][j]` is true iff `op_segs[..i]` matches `sample_segs[..j]`.
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        let o = op_segs[i - 1];
+        if o == "**" {
+            // `**` matches zero segments (`dp[i - 1][j]`) or advances across one segment
+            // (`dp[i][j - 1]`) when allowed by `dotglob`.
+            for j in 0..=n {
+                if dp[i - 1][j] {
+                    dp[i][j] = true;
+                }
+                if j > 0 && dp[i][j - 1] {
+                    let g = sample_segs[j - 1];
+                    if dotglob || !g.starts_with('.') {
+                        dp[i][j] = true;
+                    }
+                }
+            }
+            continue;
         }
-        if !segment_glob_matches(g, o) {
-            return false;
+        for j in 1..=n {
+            if !dp[i - 1][j - 1] {
+                continue;
+            }
+            let g = sample_segs[j - 1];
+            if !dotglob && g.starts_with('.') && !o.starts_with('.') {
+                continue;
+            }
+            if segment_glob_matches(g, o) {
+                dp[i][j] = true;
+            }
         }
     }
-    true
+    if prefix_ok {
+        (0..=n).any(|j| dp[m][j])
+    } else {
+        dp[m][n]
+    }
 }
 
 fn fold_guard_case(p: &str) -> String {
@@ -1173,14 +1356,24 @@ fn fold_guard_case(p: &str) -> String {
 }
 
 fn guarded(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) -> bool {
+    guarded_opts(p, deleting, base, cfg, false)
+}
+
+fn guarded_opts(
+    p: &str,
+    deleting: bool,
+    base: Option<&str>,
+    cfg: &HookConfig,
+    dotglob: bool,
+) -> bool {
     if p.is_empty() {
         return false;
     }
     let folded = fold_guard_case(p);
-    if folded != p && guarded_exact(&folded, deleting, base, cfg) {
+    if folded != p && guarded_exact(&folded, deleting, base, cfg, dotglob) {
         return true;
     }
-    guarded_exact(p, deleting, base, cfg)
+    guarded_exact(p, deleting, base, cfg, dotglob)
 }
 
 fn is_cache_dir_var_ref(p: &str) -> bool {
@@ -1217,7 +1410,13 @@ fn protected_external_roots(cfg: &HookConfig) -> Vec<String> {
     roots
 }
 
-fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) -> bool {
+fn guarded_exact(
+    p: &str,
+    deleting: bool,
+    base: Option<&str>,
+    cfg: &HookConfig,
+    dotglob: bool,
+) -> bool {
     if p.is_empty() {
         return false;
     }
@@ -1255,10 +1454,10 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
                 let r_segs: Vec<&str> = root.split('/').filter(|x| !x.is_empty()).collect();
                 if !r_segs.is_empty() && !c_segs.is_empty() {
                     if c_segs.len() <= r_segs.len() {
-                        if glob_segments(&c_segs, &r_segs, deleting) {
+                        if glob_segments(&c_segs, &r_segs, deleting, dotglob) {
                             return true;
                         }
-                    } else if glob_segments(&c_segs[..r_segs.len()], &r_segs, false) {
+                    } else if glob_segments(&c_segs[..r_segs.len()], &r_segs, false, dotglob) {
                         return true;
                     }
                 }
@@ -1277,7 +1476,7 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
             if deleting || has_glob_meta(rel) {
                 for sample in GUARD_SAMPLES {
                     let sample_segs: Vec<&str> = sample.split('/').collect();
-                    if glob_segments(&segs, &sample_segs, deleting) {
+                    if glob_segments(&segs, &sample_segs, deleting, dotglob) {
                         return true;
                     }
                 }
@@ -1290,7 +1489,7 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
                 let s_segs: Vec<&str> = sample.split('/').collect();
                 if c_segs.len() >= s_segs.len() {
                     let tail = &c_segs[c_segs.len() - s_segs.len()..];
-                    if glob_segments(tail, &s_segs, false) {
+                    if glob_segments(tail, &s_segs, false, dotglob) {
                         return true;
                     }
                 }
