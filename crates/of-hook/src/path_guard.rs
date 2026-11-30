@@ -45,16 +45,14 @@ fn is_win_drive_abs(s: &str) -> bool {
 }
 
 pub(crate) fn is_abs_path(s: &str) -> bool {
-    if s.starts_with('/') {
-        return true;
-    }
     #[cfg(windows)]
     {
-        if s.starts_with('\\') || is_win_drive_abs(s) {
-            return true;
-        }
+        s.starts_with('/') || s.starts_with('\\') || is_win_drive_abs(s)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        s.starts_with('/')
+    }
 }
 
 fn trim_trailing_slashes(s: &str) -> &str {

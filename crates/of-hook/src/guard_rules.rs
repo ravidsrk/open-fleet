@@ -2229,6 +2229,15 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
     }
     let (mut head, mut rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
     let mut out: Vec<(String, bool)> = Vec::new();
+    if head == "cmake" {
+        if let Some(e_idx) = rest.iter().position(|w| w == "-E") {
+            let sub = rest.get(e_idx + 1..).unwrap_or(&[]);
+            if sub.first().map(String::as_str) == Some("tar") {
+                head = "tar".to_string();
+                rest = sub.get(1..).unwrap_or(&[]).to_vec();
+            }
+        }
+    }
     if matches!(head.as_str(), "bsdtar" | "gtar") {
         head = "tar".to_string();
     }
@@ -3002,7 +3011,16 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
         return None;
     }
     let re = regexes();
-    let (head, rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
+    let (mut head, mut rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
+    if head == "cmake" {
+        if let Some(e_idx) = rest.iter().position(|w| w == "-E") {
+            let sub = rest.get(e_idx + 1..).unwrap_or(&[]);
+            if sub.first().map(String::as_str) == Some("tar") {
+                head = "tar".to_string();
+                rest = sub.get(1..).unwrap_or(&[]).to_vec();
+            }
+        }
+    }
     let mut letters = String::new();
     let mut longs: Vec<&str> = Vec::new();
     for w in &rest {
