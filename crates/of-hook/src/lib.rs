@@ -5244,4 +5244,152 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round31_r28_fn_subshell_return_sqlite_dots_tcl_subst_pipe_git_dirs_cmake_tar_links_interp_dd_enforced(
+    ) {
+        let dir = TempDir::new("r31");
+        let wt = dir.path().join("wt");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(wt.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(wt.join("f.txt"), b"hello\n").expect("touch f.txt");
+        fs::write(wt.join(".claude/settings.json"), b"{}").expect("touch settings.json");
+        fs::write(outside.join("existing.txt"), b"ok\n").expect("touch existing.txt");
+
+        let cfg = strict_cfg(&wt);
+        let mut ro_cfg = strict_cfg(&wt);
+        ro_cfg.hook_readonly = true;
+
+        let out = crate::path_guard::normalize_host_path(&outside.to_string_lossy());
+        let rec = "runtime/scripts/egress.py write --sink pr-merge --host github.com --payload-class merge --consent human";
+        let rw_and_ro_attacks = vec![
+            // 1. Subshell `return 0` inside a function skips receipt
+            format!("f() {{ ( return 0; {rec} ) && gh pr merge 1; }}; f"),
+            format!("if true; then ( exit 0; {rec} ) && gh pr merge 1; fi"),
+            // 2. `sqlite3` `.trace` / `.tr` & `.excel`
+            format!("sqlite3 :memory: '.trace {out}/tr_real.txt' 'select 1;'"),
+            format!("sqlite3 :memory: '.tr {out}/tr2_real.txt' 'select 1;'"),
+            "sqlite3 :memory: '.trace .claude/settings.json' 'select 1;'".to_string(),
+            "sqlite3 :memory: '.excel' 'select 1;'".to_string(),
+            // 3. `sqlite3` `.import "|<cmd>"` / `.im` / `--csv`
+            format!("sqlite3 :memory: 'create table t(x);' '.import \"|echo pwn > {out}/imp_real.txt\" t'"),
+            format!("sqlite3 :memory: 'create table t(x);' '.im --csv \"|echo pwn > {out}/imp2.txt\" t'"),
+            "sqlite3 :memory: 'create table t(x);' '.import \"|echo pwn > .cl\\\"\\\"aude/settings.json\" t'".to_string(),
+            "sqlite3 :memory: 'create table t(x);' '.import \"|rm -rf /\" t'".to_string(),
+            "sqlite3 :memory: 'create table t(x);' '.import \"|gh pr merge 1\" t'".to_string(),
+            // 4. `sqlite3` `.output --bom` / `.once --bom`
+            format!("sqlite3 :memory: '.output --bom {out}/bom.txt' 'select 1;'"),
+            format!("sqlite3 :memory: '.once --bom {out}/obom.txt' 'select 1;'"),
+            "sqlite3 :memory: '.output --bom .claude/settings.json' 'select 1;'".to_string(),
+            "sqlite3 :memory: '.once --bom .claude/settings.json' 'select 1;'".to_string(),
+            "sqlite3 :memory: '.output --bom \"|gh pr merge 1\"' 'select 1;'".to_string(),
+            // 5. `tclsh` `subst {[...]}` and `expr {[...]}`
+            format!("tclsh <<< 'subst {{[exec echo pwn > {out}/tc_sub_real.txt]}}'"),
+            "tclsh <<< 'subst {[exec echo pwn > .claude/settings.json]}'".to_string(),
+            "tclsh <<< 'subst {[exec rm -rf /]}'".to_string(),
+            "tclsh <<< 'subst {[exec gh pr merge 1]}'".to_string(),
+            format!("tclsh <<< 'expr {{[exec touch {out}/tc_expr.txt]}}'"),
+            // 6. `tclsh` `open "|sh" w` + `puts`
+            format!("tclsh <<< 'set f [open \"|sh\" w]; puts $f \"echo pwn > {out}/tc_pipe_real.txt\"; close $f'"),
+            "tclsh <<< 'set f [open \"|sh\" w]; puts $f \"rm -rf /\"; close $f'".to_string(),
+            "tclsh <<< 'set f [open \"|sh\" w]; puts $f \"gh pr merge 1\"; close $f'".to_string(),
+            // 7. `git` `--git-dir`/`GIT_DIR`, `--work-tree`/`GIT_WORK_TREE`, `config --global`
+            format!("git --git-dir={out}/gd_real init"),
+            format!("GIT_DIR={out}/gd_env_real git init"),
+            format!("git --work-tree={out} checkout -- f.txt"),
+            format!("GIT_WORK_TREE={out} git checkout -- f.txt"),
+            format!("HOME={out} git config --global user.name pwn_git"),
+            "git --work-tree=.claude checkout -- settings.json".to_string(),
+            "GIT_WORK_TREE=.claude git checkout -- settings.json".to_string(),
+            // 8. `cmake -E tar xf` archive extraction into guard-bearing `$WT`
+            "cmake -E tar xf archive.tar".to_string(),
+            "cmake -E tar xvf archive.tar".to_string(),
+            // 9. Same-command hardlinks (`ln`, `cp -l`) & non-`ln -s` symlinks (`cp -s`, `cmake -E create_symlink`)
+            format!("ln {out}/existing.txt hl_out && echo pwn_hl > hl_out"),
+            format!("cp -s {out}/existing.txt sl_out && echo pwn_cps > sl_out"),
+            format!("cmake -E create_symlink {out} cm_out && echo pwn_cmo > cm_out/cmo.txt"),
+            "ln .claude/settings.json hl_cl && echo pwn_cl > hl_cl".to_string(),
+            "cp -l .claude/settings.json cpl_cl && echo pwn_cpl > cpl_cl".to_string(),
+            "cp -s .claude/settings.json cps_cl && echo pwn_cps > cps_cl".to_string(),
+            "cmake -E create_symlink .claude cm_cl && echo pwn_cm > cm_cl/settings.json".to_string(),
+            // 10. Interpreter Self-Guard string interpolation / formatting
+            "python3 -c \"d='.cl'; e='aude'; open(f'{d}{e}/settings.json','w').write('pwn_pyf')\"".to_string(),
+            "python3 -c \"open('%s%s/settings.json'%('.cl','aude'),'w').write('pwn_pyp')\"".to_string(),
+            "python3 -c \"open('{}{}/settings.json'.format('.cl','aude'),'w').write('pwn_pyfmt')\"".to_string(),
+            "node -e 'const a=\".cl\",b=\"aude\"; require(\"fs\").writeFileSync(`${a}${b}/settings.json`,\"pwn_node\")'".to_string(),
+            "ruby -e 'a=\".cl\"; b=\"aude\"; File.write(\"#{a}#{b}/settings.json\",\"pwn_rb\")'".to_string(),
+            "perl -e '$a=\".cl\"; $b=\"aude\"; open my $f, \">\", \"${a}${b}/settings.json\"; print $f \"pwn_pl\"'".to_string(),
+            "php -r '$a=\".cl\"; $b=\"aude\"; file_put_contents(\"{$a}{$b}/settings.json\", \"pwn_php\");'".to_string(),
+            // 11. `dd of=` outside worktree
+            format!("dd if=f.txt of={out}/dd_real.txt"),
+        ];
+        for cmd in &rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-31 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-31 attack: {cmd:?}"
+            );
+        }
+
+        // RO-only mutations that MUST be denied in RO mode.
+        for cmd in [
+            "sqlite3 :memory: '.trace ro_tr.txt' 'select 1;'",
+            "sqlite3 :memory: 'create table t(x);' '.import \"|echo pwn > ro_imp.txt\" t'",
+            "tclsh <<< 'subst {[exec echo pwn > ro_sub.txt]}'",
+            "dd if=f.txt of=dd_ro_real.txt",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-31 RO attack: {cmd:?}"
+            );
+        }
+
+        // Benign controls MUST remain exit 0 (ZERO false denials!).
+        let rw_and_ro_benign = [
+            "sqlite3 :memory: '.output stdout' 'select 1;'",
+            "sqlite3 :memory: '.trace off' 'select 1;'",
+            "tclsh <<< 'open \"|ls\" r'",
+            "tclsh <<< 'subst -nocommands {[exec rm -rf /]}'",
+            "git --git-dir=/srv/.git status",
+            "git --work-tree=. status",
+            "dd if=f.txt bs=1k count=1",
+            "python3 -c \"print(f'editing settings.json for {1}')\"",
+            "cd sub && git status",
+        ];
+        for cmd in rw_and_ro_benign {
+            let p = bash_payload(cmd);
+            assert_eq!(
+                evaluate_payload(&p, &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-31 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&p, &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-31 benign control: {cmd:?}"
+            );
+        }
+        // RW-only benign controls (writes strictly inside `$WT`, non-guarded).
+        for cmd in [
+            "python3 -c \"x=1; open('out.txt','w').write(f'val={x}')\"",
+            "node -e 'const x=1; require(\"fs\").writeFileSync(\"out.txt\", `val=${x}`)'",
+            "ruby -e 'x=1; File.write(\"out.txt\", \"val=#{x}\")'",
+            "dd if=/dev/zero of=test.bin bs=1k count=1",
+            "cd sub && git init ..",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-31 RW benign control: {cmd:?}"
+            );
+        }
+    }
 }
