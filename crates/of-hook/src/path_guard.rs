@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_SYMLINK_HOPS: usize = 32;
 const MAX_GLOB_MATCHES: usize = 64;
+const MAX_GLOB_VISITS: usize = 2048;
+const MAX_GLOB_META_SEGS: usize = 8;
 
 const SYMLINK_CYCLE_ERR: &str =
     "deny-hook: the write target is a symlink chain over 32 links deep, or a cycle. Fail-closed.";
@@ -210,8 +212,13 @@ fn expand_glob_dfs(
     dir: &Path,
     segs: &[&str],
     trailing_slash: bool,
+    visits: &mut usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    *visits += 1;
+    if *visits > MAX_GLOB_VISITS {
+        return Err(GLOB_CAP_ERR.to_string());
+    }
     if segs.is_empty() {
         if trailing_slash && !dir.is_dir() {
             return Ok(());
@@ -230,10 +237,10 @@ fn expand_glob_dfs(
         let next = dir.join(seg);
         if seg == "." || seg == ".." {
             if dir.is_dir() {
-                expand_glob_dfs(&next, rest, trailing_slash, out)?;
+                expand_glob_dfs(&next, rest, trailing_slash, visits, out)?;
             }
         } else if fs::symlink_metadata(&next).is_ok() || (rest.is_empty() && dir.is_dir()) {
-            expand_glob_dfs(&next, rest, trailing_slash, out)?;
+            expand_glob_dfs(&next, rest, trailing_slash, visits, out)?;
         }
         return Ok(());
     }
@@ -241,10 +248,16 @@ fn expand_glob_dfs(
     let Ok(rd) = fs::read_dir(dir) else {
         return Ok(());
     };
-    let mut names: Vec<String> = rd
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for entry in rd {
+        *visits += 1;
+        if *visits > MAX_GLOB_VISITS {
+            return Err(GLOB_CAP_ERR.to_string());
+        }
+        if let Ok(e) = entry {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
     names.sort();
 
     for name in names {
@@ -253,18 +266,26 @@ fn expand_glob_dfs(
         }
         if fnmatchcase(&name, seg) {
             let next = dir.join(&name);
-            expand_glob_dfs(&next, rest, trailing_slash, out)?;
+            expand_glob_dfs(&next, rest, trailing_slash, visits, out)?;
         }
     }
     Ok(())
 }
 
-fn expand_glob_abs(pattern: &str) -> Result<Vec<PathBuf>, String> {
+fn expand_glob_from(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
     let trailing_slash = pattern.len() > 1 && pattern.ends_with('/');
     let segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.iter().filter(|s| has_glob_meta(s)).count() > MAX_GLOB_META_SEGS {
+        return Err(GLOB_CAP_ERR.to_string());
+    }
     let mut out = Vec::new();
-    expand_glob_dfs(Path::new("/"), &segs, trailing_slash, &mut out)?;
+    let mut visits = 0usize;
+    expand_glob_dfs(root, &segs, trailing_slash, &mut visits, &mut out)?;
     Ok(out)
+}
+
+fn expand_glob_abs(pattern: &str) -> Result<Vec<PathBuf>, String> {
+    expand_glob_from(Path::new("/"), pattern)
 }
 
 fn check_bash_single(target: &str, bound: &Path, cwd: &Path) -> Result<(), String> {
@@ -278,8 +299,9 @@ fn check_bash_single(target: &str, bound: &Path, cwd: &Path) -> Result<(), Strin
     }
 }
 
-/// Verifies an absolute Bash redirect or `tee` destination against `bound`, allowlisting
-/// standard streams/bit-bucket devices and expanding filesystem globs (capped at 64 matches).
+/// Verifies an absolute or relative Bash redirect or `tee` destination against `bound`,
+/// allowlisting standard streams/bit-bucket devices, resolving pre-existing symlinks inside the
+/// worktree, and expanding filesystem globs (capped at 64 matches and bounded DFS visits).
 pub fn check_bash_write_target(
     target: &str,
     bound: Option<&Path>,
@@ -289,17 +311,24 @@ pub fn check_bash_write_target(
         return Ok(());
     };
     if !target.starts_with('/') {
-        if target.split('/').any(|seg| seg == "..") {
-            let bound_real = fs::canonicalize(bound).unwrap_or_else(|_| bound.to_path_buf());
-            let cwd_real = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let eff_cwd = if cwd_real == bound_real || cwd_real.starts_with(&bound_real) {
-                cwd
-            } else {
-                bound
-            };
-            return check_bash_single(target, bound, eff_cwd);
+        if target.is_empty() || target == "-" {
+            return Ok(());
         }
-        return Ok(());
+        let bound_real = fs::canonicalize(bound).unwrap_or_else(|_| bound.to_path_buf());
+        let cwd_real = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let eff_cwd = if cwd_real == bound_real || cwd_real.starts_with(&bound_real) {
+            cwd
+        } else {
+            bound
+        };
+        if has_glob_meta(target) {
+            let matches = expand_glob_from(eff_cwd, target)?;
+            for m in &matches {
+                let ms = m.to_string_lossy();
+                check_bash_single(&ms, bound, eff_cwd)?;
+            }
+        }
+        return check_bash_single(target, bound, eff_cwd);
     }
     if has_glob_meta(target) {
         let matches = expand_glob_abs(target)?;
