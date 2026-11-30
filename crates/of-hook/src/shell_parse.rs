@@ -238,24 +238,41 @@ fn parallel_ph_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\{[0-9./#%]*\}").unwrap())
 }
 
-fn sqlite_dot_re() -> &'static Regex {
+fn sqlite_writefile_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\s*\.(?:(shell|system)\s+(.+)|(output|once|read)\s*\|\s*(.+))").unwrap()
+        Regex::new(r#"(?i)\bwritefile\s*\(\s*\(?\s*(?:'([^']*)'|"([^"]*)")"#).unwrap()
     })
 }
 
-fn sqlite_writefile_re() -> &'static Regex {
+fn sqlite_writefile_any_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)\bwritefile\s*\(\s*(?:'([^']*)'|"([^"]*)")"#).unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\bwritefile\s*\(").unwrap())
 }
 
 fn sqlite_vacuum_attach_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:vacuum\s+into|attach(?:\s+database)?)\s+(?:'([^']*)'|"([^"]*)")"#)
-            .unwrap()
+        Regex::new(
+            r#"(?i)\b(?:vacuum(?:\s+[a-z0-9_"`\[\]]+)?\s+into|attach(?:\s+database)?)\s*\(?\s*(?:'([^']*)'|"([^"]*)")"#,
+        )
+        .unwrap()
     })
+}
+
+fn sqlite_vacuum_into_any_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bvacuum(?:\s+[a-z0-9_"`\[\]]+)?\s+into\b"#).unwrap())
+}
+
+fn sqlite_attach_any_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\battach(?:\s+database)?\b").unwrap())
+}
+
+fn prompt_param_assign_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\$\{(?:PROMPT_COMMAND|PS[0124])(?:\[[^\]]*\])?:?=").unwrap())
 }
 
 fn sqlite_sql_mutates_re() -> &'static Regex {
@@ -343,6 +360,51 @@ fn sqlite_is_readonly_uri(db_arg: &str) -> bool {
     ro
 }
 
+/// Convert a SQLite `file:` URI (`file:/tmp/x.db?mode=rwc`, `file:///tmp/x.db`,
+/// `file://localhost/tmp/x.db`) into its underlying filesystem path (percent-decoding `%XX`).
+fn sqlite_uri_to_path(raw: &str) -> String {
+    let Some(after_scheme) = raw.strip_prefix("file:") else {
+        return raw.to_string();
+    };
+    let path_part = after_scheme.split(['?', '#']).next().unwrap_or("");
+    let raw_path = if let Some(after_auth) = path_part.strip_prefix("//") {
+        if let Some(rest) = after_auth.strip_prefix("localhost/") {
+            format!("/{rest}")
+        } else if after_auth.starts_with('/') {
+            after_auth.to_string()
+        } else {
+            format!("/{after_auth}")
+        }
+    } else {
+        path_part.to_string()
+    };
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    if v != 0 {
+                        decoded.push(v);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).unwrap_or(raw_path)
+}
+
+/// True when SQLite CLI dot-command `cmd` (already lowercased, including leading `.`) matches
+/// `full` via SQLite's unambiguous prefix-abbreviation rule (`min_len` includes the leading `.`).
+fn sqlite_dot_matches(cmd: &str, full: &str, min_len: usize) -> bool {
+    cmd.len() >= min_len && full.starts_with(cmd)
+}
+
 /// Strip one outer pair of SQLite dot-command quotes (`"..."` or `'...'`), unescaping `\"` / `\\`
 /// inside double quotes so `.once "|sh -c \"...\""` exposes the piped shell command verbatim.
 fn unquote_sqlite_dot_arg(raw: &str) -> String {
@@ -369,10 +431,14 @@ fn unquote_sqlite_dot_arg(raw: &str) -> String {
 }
 
 /// Extract shell-command pipes, file-write destinations, and whether SQL mutates from a SQLite
-/// CLI script/argument text (handling quoted `.once "|cmd"`, `.output "|cmd"`, `.read "|cmd"`,
-/// `.shell`/`.system`, `.open`, `.clone`, `.save`, `.backup`, `.log`, `.import`, SQL comments,
-/// `writefile()`, `VACUUM INTO`, `ATTACH`).
-fn extract_sqlite_dot_pipes_and_writes(text: &str) -> (Vec<String>, Vec<String>, bool) {
+/// CLI script/argument text (handling unambiguous dot-command abbreviations, tab delimiters,
+/// quoted `.once "|cmd"`, `.output "|cmd"`, `.read "|cmd"`, `.shell`/`.system`, `.open`,
+/// `.clone`, `.save`, `.backup`, `.log`, `.load`, `.import`, `.archive`, `.cd`, SQL comments,
+/// `file:` URIs, `writefile()`, `VACUUM [schema] INTO`, `ATTACH`).
+fn extract_sqlite_dot_pipes_and_writes(
+    text: &str,
+    sq_cwd: &mut Option<String>,
+) -> (Vec<String>, Vec<String>, bool) {
     let mut pipes = Vec::new();
     let mut writes = Vec::new();
     let mut mutates = false;
@@ -381,85 +447,202 @@ fn extract_sqlite_dot_pipes_and_writes(text: &str) -> (Vec<String>, Vec<String>,
             vec.push(val);
         }
     };
+    let resolve_sq_target = |raw: &str, cur_sq_cwd: &Option<String>| -> String {
+        let norm = sqlite_uri_to_path(raw);
+        if norm.is_empty() || norm == UNRESOLVED || crate::path_guard::is_abs_path(&norm) {
+            return norm;
+        }
+        if let Some(dir) = cur_sq_cwd {
+            posix_normpath(&format!("{dir}/{norm}"))
+        } else {
+            norm
+        }
+    };
     for raw_ln in text.replace(QNL, "\n").lines() {
         let ln = raw_ln.trim();
         if ln.is_empty() {
             continue;
         }
-        if let Some(caps) = sqlite_dot_re().captures(ln) {
-            if let Some(m) = caps.get(2).or_else(|| caps.get(4)) {
-                let inner = m.as_str().trim();
-                if !inner.is_empty() {
-                    push_uniq(&mut pipes, inner.to_string());
+        if ln.starts_with('.') {
+            let (cmd_raw, arg_raw) = match ln.find(|c: char| c.is_ascii_whitespace()) {
+                Some(pos) => (&ln[..pos], ln[pos..].trim_start()),
+                None => (ln, ""),
+            };
+            let cmd = cmd_raw.to_ascii_lowercase();
+            if sqlite_dot_matches(&cmd, ".shell", 3) || sqlite_dot_matches(&cmd, ".system", 3) {
+                if !arg_raw.is_empty() {
+                    push_uniq(&mut pipes, arg_raw.to_string());
                 }
-            }
-        }
-        for kw in [".output ", ".once ", ".read "] {
-            if let Some(arg) = ln.strip_prefix(kw) {
-                let unq = unquote_sqlite_dot_arg(arg);
-                if let Some(cmd) = unq.strip_prefix('|') {
-                    let cmd_t = cmd.trim();
+            } else if sqlite_dot_matches(&cmd, ".output", 3) || sqlite_dot_matches(&cmd, ".once", 3)
+            {
+                let unq = unquote_sqlite_dot_arg(arg_raw);
+                if let Some(pipe_cmd) = unq.strip_prefix('|') {
+                    let cmd_t = pipe_cmd.trim();
                     if !cmd_t.is_empty() {
                         push_uniq(&mut pipes, cmd_t.to_string());
                     }
-                } else if kw != ".read "
-                    && !unq.is_empty()
-                    && !matches!(unq.as_str(), "stdout" | "stderr" | "off")
-                {
-                    push_uniq(&mut writes, unq);
+                } else if !unq.is_empty() && !matches!(unq.as_str(), "stdout" | "stderr" | "off") {
+                    push_uniq(&mut writes, resolve_sq_target(&unq, sq_cwd));
                 }
-            }
-        }
-        for kw in [".save ", ".clone ", ".log "] {
-            if let Some(arg) = ln.strip_prefix(kw) {
-                let unq = unquote_sqlite_dot_arg(arg);
-                if !unq.is_empty() && !matches!(unq.as_str(), "stdout" | "stderr" | "off") {
-                    push_uniq(&mut writes, unq);
-                }
-            }
-        }
-        if let Some(arg) = ln.strip_prefix(".backup ") {
-            if let Some(target) = arg.split_whitespace().last() {
-                let unq = unquote_sqlite_dot_arg(target);
-                if !unq.is_empty() {
-                    push_uniq(&mut writes, unq);
-                }
-            }
-        }
-        if let Some(arg) = ln.strip_prefix(".open ") {
-            let toks = shlex_split(arg)
-                .unwrap_or_else(|_| arg.split_whitespace().map(unquote_sqlite_dot_arg).collect());
-            let mut open_ro = false;
-            let mut open_target: Option<String> = None;
-            for tok in toks {
-                if tok == "--readonly" {
-                    open_ro = true;
-                } else if !tok.starts_with('-') && !tok.is_empty() {
-                    open_target = Some(tok);
-                }
-            }
-            if !open_ro {
-                if let Some(tgt) = open_target {
-                    if tgt != ":memory:"
-                        && !tgt.starts_with("file::memory:")
-                        && !sqlite_is_readonly_uri(&tgt)
-                    {
-                        push_uniq(&mut writes, tgt);
+            } else if sqlite_dot_matches(&cmd, ".restore", 4) {
+                mutates = true;
+            } else if sqlite_dot_matches(&cmd, ".read", 3) {
+                let unq = unquote_sqlite_dot_arg(arg_raw);
+                if let Some(pipe_cmd) = unq.strip_prefix('|') {
+                    let cmd_t = pipe_cmd.trim();
+                    if !cmd_t.is_empty() {
+                        push_uniq(&mut pipes, cmd_t.to_string());
                     }
                 }
-            }
-        }
-        if let Some(arg) = ln.strip_prefix(".import ") {
-            mutates = true;
-            let unq = unquote_sqlite_dot_arg(arg.split_whitespace().next().unwrap_or(""));
-            if let Some(cmd) = unq.strip_prefix('|') {
-                if !cmd.trim().is_empty() {
-                    push_uniq(&mut pipes, cmd.trim().to_string());
+            } else if sqlite_dot_matches(&cmd, ".save", 3)
+                || sqlite_dot_matches(&cmd, ".clone", 3)
+                || cmd == ".log"
+            {
+                let unq = unquote_sqlite_dot_arg(arg_raw);
+                if !unq.is_empty() && !matches!(unq.as_str(), "stdout" | "stderr" | "off") {
+                    push_uniq(&mut writes, resolve_sq_target(&unq, sq_cwd));
+                }
+            } else if sqlite_dot_matches(&cmd, ".load", 4) {
+                mutates = true;
+                push_uniq(&mut writes, UNRESOLVED.to_string());
+            } else if sqlite_dot_matches(&cmd, ".backup", 3) {
+                if let Some(target) = arg_raw.split_whitespace().last() {
+                    let unq = unquote_sqlite_dot_arg(target);
+                    if !unq.is_empty() {
+                        push_uniq(&mut writes, resolve_sq_target(&unq, sq_cwd));
+                    }
+                }
+            } else if sqlite_dot_matches(&cmd, ".open", 3) {
+                let toks = shlex_split(arg_raw).unwrap_or_else(|_| {
+                    arg_raw
+                        .split_whitespace()
+                        .map(unquote_sqlite_dot_arg)
+                        .collect()
+                });
+                let mut open_ro = false;
+                let mut open_target: Option<String> = None;
+                for tok in toks {
+                    if tok == "--readonly" {
+                        open_ro = true;
+                    } else if !tok.starts_with('-') && !tok.is_empty() {
+                        open_target = Some(tok);
+                    }
+                }
+                if !open_ro {
+                    if let Some(tgt) = open_target {
+                        if tgt != ":memory:"
+                            && !tgt.starts_with("file::memory:")
+                            && !sqlite_is_readonly_uri(&tgt)
+                        {
+                            push_uniq(&mut writes, resolve_sq_target(&tgt, sq_cwd));
+                        }
+                    }
+                }
+            } else if sqlite_dot_matches(&cmd, ".import", 3) {
+                mutates = true;
+                let unq = unquote_sqlite_dot_arg(arg_raw.split_whitespace().next().unwrap_or(""));
+                if let Some(pipe_cmd) = unq.strip_prefix('|') {
+                    if !pipe_cmd.trim().is_empty() {
+                        push_uniq(&mut pipes, pipe_cmd.trim().to_string());
+                    }
+                }
+            } else if sqlite_dot_matches(&cmd, ".archive", 3) {
+                let toks = shlex_split(arg_raw).unwrap_or_else(|_| {
+                    arg_raw
+                        .split_whitespace()
+                        .map(unquote_sqlite_dot_arg)
+                        .collect()
+                });
+                let mut ar_write = false;
+                let mut ar_extract = false;
+                let mut ar_list = false;
+                let mut ar_file: Option<String> = None;
+                let mut ar_dir: Option<String> = None;
+                let mut ti = 0usize;
+                while ti < toks.len() {
+                    let t = toks[ti].as_str();
+                    if t == "--" {
+                        break;
+                    }
+                    if t == "--create" || t == "--update" || t == "--insert" {
+                        ar_write = true;
+                    } else if t == "--extract" {
+                        ar_extract = true;
+                    } else if t == "--list" {
+                        ar_list = true;
+                    } else if let Some(f) = t.strip_prefix("--file=") {
+                        ar_file = Some(f.to_string());
+                    } else if t == "--file" && ti + 1 < toks.len() {
+                        ar_file = Some(toks[ti + 1].clone());
+                        ti += 2;
+                        continue;
+                    } else if let Some(d) = t.strip_prefix("--directory=") {
+                        ar_dir = Some(d.to_string());
+                    } else if t == "--directory" && ti + 1 < toks.len() {
+                        ar_dir = Some(toks[ti + 1].clone());
+                        ti += 2;
+                        continue;
+                    } else if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 {
+                        let cl = &t[1..];
+                        let mut adv = 1usize;
+                        for (bi, ch) in cl.char_indices() {
+                            match ch {
+                                'c' | 'u' | 'r' => ar_write = true,
+                                'x' => ar_extract = true,
+                                't' => ar_list = true,
+                                'f' => {
+                                    let tail = &cl[bi + ch.len_utf8()..];
+                                    if !tail.is_empty() {
+                                        ar_file = Some(tail.to_string());
+                                    } else if ti + 1 < toks.len() {
+                                        ar_file = Some(toks[ti + 1].clone());
+                                        adv = 2;
+                                    }
+                                    break;
+                                }
+                                'C' => {
+                                    let tail = &cl[bi + ch.len_utf8()..];
+                                    if !tail.is_empty() {
+                                        ar_dir = Some(tail.to_string());
+                                    } else if ti + 1 < toks.len() {
+                                        ar_dir = Some(toks[ti + 1].clone());
+                                        adv = 2;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        ti += adv;
+                        continue;
+                    }
+                    ti += 1;
+                }
+                if ar_write || (ar_file.is_some() && !ar_list && !ar_extract) {
+                    mutates = true;
+                    if let Some(f) = ar_file {
+                        push_uniq(&mut writes, resolve_sq_target(&f, sq_cwd));
+                    }
+                }
+                if ar_extract {
+                    mutates = true;
+                    let dst = ar_dir.unwrap_or_else(|| ".".to_string());
+                    push_uniq(&mut writes, resolve_sq_target(&dst, sq_cwd));
+                }
+            } else if cmd == ".cd" {
+                let dir = unquote_sqlite_dot_arg(arg_raw);
+                if !dir.is_empty() {
+                    let next = if dir.starts_with('/') {
+                        posix_normpath(&dir)
+                    } else if let Some(prev) = sq_cwd.as_deref() {
+                        posix_normpath(&format!("{prev}/{dir}"))
+                    } else {
+                        posix_normpath(&dir)
+                    };
+                    *sq_cwd = Some(next);
                 }
             }
-        }
-        if ln.starts_with(".restore ") {
-            mutates = true;
+            continue;
         }
         let uncommented = strip_sql_comments(raw_ln);
         let sql_folded = uncommented.replace("'||'", "").replace("' || '", "");
@@ -467,16 +650,36 @@ fn extract_sqlite_dot_pipes_and_writes(text: &str) -> (Vec<String>, Vec<String>,
             if sqlite_sql_mutates_re().is_match(src_sql) {
                 mutates = true;
             }
-            for caps in sqlite_writefile_re()
-                .captures_iter(src_sql)
-                .chain(sqlite_vacuum_attach_re().captures_iter(src_sql))
-            {
+            let mut wf_lit = false;
+            for caps in sqlite_writefile_re().captures_iter(src_sql) {
                 if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
                     let target = m.as_str().trim();
                     if !target.is_empty() {
-                        push_uniq(&mut writes, target.to_string());
+                        wf_lit = true;
+                        push_uniq(&mut writes, resolve_sq_target(target, sq_cwd));
                     }
                 }
+            }
+            if sqlite_writefile_any_re().is_match(src_sql) && !wf_lit {
+                mutates = true;
+                push_uniq(&mut writes, UNRESOLVED.to_string());
+            }
+            let mut va_lit = false;
+            for caps in sqlite_vacuum_attach_re().captures_iter(src_sql) {
+                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                    let target = m.as_str().trim();
+                    if !target.is_empty() {
+                        va_lit = true;
+                        push_uniq(&mut writes, resolve_sq_target(target, sq_cwd));
+                    }
+                }
+            }
+            if (sqlite_vacuum_into_any_re().is_match(src_sql)
+                || sqlite_attach_any_re().is_match(src_sql))
+                && !va_lit
+            {
+                mutates = true;
+                push_uniq(&mut writes, UNRESOLVED.to_string());
             }
         }
     }
@@ -2550,20 +2753,18 @@ fn tcl_collect_brackets(s: &str, out: &mut Vec<String>, depth: usize) {
 
 /// Extract shell commands and file-write destinations from Tcl code (`tclsh`/`wish`/`expect`),
 /// handling namespace-qualified commands (`::exec`, `::open`, `::file`), command pipelines
-/// (`open "|cmd"`), POSIX mode lists (`{WRONLY CREAT TRUNC}`), `file delete|copy|rename|mkdir`,
-/// and failing closed on dynamic Tcl invocation (`eval`/`uplevel`/`source`/`load`/`interp`/`$cmd`).
+/// (`open "|cmd"`), unquoted Tcl redirections (`>`, `>>`, `>&`, `2>`, `2>>`, `|`, `|&`),
+/// braced control/definition blocks (`if`/`while`/`for`/`foreach`/`catch`/`try`/`switch`/`proc`/
+/// `namespace`/`after`/`time`/`dict`/`lmap`), POSIX mode lists (`{WRONLY CREAT TRUNC}`),
+/// `file delete|copy|rename|mkdir`, and failing closed on dynamic Tcl invocation.
 fn extract_tcl_exec_and_writes(code: &str) -> Result<(Vec<String>, Vec<String>), String> {
     let mut cmds = Vec::new();
     let mut writes = Vec::new();
-    let mut frags: Vec<String> = Vec::new();
-    for stmt in tcl_split_statements(code) {
-        tcl_collect_brackets(&stmt, &mut frags, 0);
-        frags.push(stmt);
-    }
-    let push_exec_cmd = |exec_words: &[String],
-                         cmds: &mut Vec<String>,
-                         writes: &mut Vec<String>|
-     -> Result<(), String> {
+    fn push_exec_cmd(
+        exec_words: &[String],
+        cmds: &mut Vec<String>,
+        writes: &mut Vec<String>,
+    ) -> Result<(), String> {
         if exec_words.is_empty() {
             return Ok(());
         }
@@ -2573,143 +2774,416 @@ fn extract_tcl_exec_and_writes(code: &str) -> Result<(Vec<String>, Vec<String>),
         {
             return Err("dynamic Tcl exec command cannot be statically verified".to_string());
         }
-        let head = basename(&exec_words[0]);
-        if matches!(
-            head,
-            "touch"
-                | "mkdir"
-                | "rmdir"
-                | "rm"
-                | "cp"
-                | "mv"
-                | "ln"
-                | "chmod"
-                | "chown"
-                | "truncate"
-                | "dd"
-                | "install"
-                | "shred"
-                | "tee"
-        ) {
-            for op in &exec_words[1..] {
-                if !op.starts_with('-') && !op.is_empty() && !writes.contains(op) {
-                    writes.push(op.clone());
+        let is_mutating_head = |h: &str| {
+            matches!(
+                h,
+                "touch"
+                    | "mkdir"
+                    | "rmdir"
+                    | "rm"
+                    | "cp"
+                    | "mv"
+                    | "ln"
+                    | "chmod"
+                    | "chown"
+                    | "truncate"
+                    | "dd"
+                    | "install"
+                    | "shred"
+                    | "tee"
+            )
+        };
+        let mut sh_parts: Vec<String> = Vec::new();
+        let mut cur_head = basename(&exec_words[0]);
+        let mut at_cmd_start = true;
+        let mut i = 0usize;
+        while i < exec_words.len() {
+            let w = exec_words[i].as_str();
+            if matches!(w, "|" | "|&" | "&") {
+                sh_parts.push(w.to_string());
+                at_cmd_start = true;
+                i += 1;
+                continue;
+            }
+            if matches!(w, "2>@1" | ">&@1" | ">@stdout" | "2>@stderr" | ">&@stdout") {
+                sh_parts.push("2>&1".to_string());
+                i += 1;
+                continue;
+            }
+            if matches!(w, ">" | ">>" | ">&" | ">>&" | "2>" | "2>>") {
+                let sh_op = match w {
+                    ">>" | ">>&" => ">>",
+                    "2>" => "2>",
+                    "2>>" => "2>>",
+                    _ => ">",
+                };
+                sh_parts.push(sh_op.to_string());
+                if let Some(tgt) = exec_words.get(i + 1) {
+                    if !tgt.starts_with('@') && !tgt.is_empty() && !writes.contains(tgt) {
+                        writes.push(tgt.clone());
+                    }
+                    sh_parts.push(shlex_join(std::slice::from_ref(tgt)));
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if w == "<" {
+                sh_parts.push("<".to_string());
+                if let Some(tgt) = exec_words.get(i + 1) {
+                    sh_parts.push(shlex_join(std::slice::from_ref(tgt)));
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            // Handle glued Tcl redirect tokens like `>out`, `>>out`, `>&out`, `2>out`, `2>>out`.
+            let glued_out = w
+                .strip_prefix(">>&")
+                .map(|t| (">>", t))
+                .or_else(|| w.strip_prefix(">>").map(|t| (">>", t)))
+                .or_else(|| w.strip_prefix(">&").map(|t| (">", t)))
+                .or_else(|| w.strip_prefix("2>>").map(|t| ("2>>", t)))
+                .or_else(|| w.strip_prefix("2>").map(|t| ("2>", t)))
+                .or_else(|| w.strip_prefix('>').map(|t| (">", t)));
+            if let Some((sh_op, tgt)) = glued_out {
+                if !tgt.is_empty() {
+                    if tgt.starts_with('@') {
+                        sh_parts.push("2>&1".to_string());
+                    } else {
+                        let t_s = tgt.to_string();
+                        if !writes.contains(&t_s) {
+                            writes.push(t_s.clone());
+                        }
+                        sh_parts.push(sh_op.to_string());
+                        sh_parts.push(shlex_join(std::slice::from_ref(&t_s)));
+                    }
+                    i += 1;
+                    continue;
                 }
             }
+            if let Some(tgt) = w.strip_prefix('<') {
+                if !tgt.is_empty() && !tgt.starts_with('<') && !tgt.starts_with('@') {
+                    let t_s = tgt.to_string();
+                    sh_parts.push("<".to_string());
+                    sh_parts.push(shlex_join(std::slice::from_ref(&t_s)));
+                    i += 1;
+                    continue;
+                }
+            }
+            if at_cmd_start {
+                cur_head = basename(w);
+                at_cmd_start = false;
+            } else if is_mutating_head(cur_head) && !w.starts_with('-') && !w.is_empty() {
+                let op = w.to_string();
+                if !writes.contains(&op) {
+                    writes.push(op);
+                }
+            }
+            sh_parts.push(shlex_join(std::slice::from_ref(&exec_words[i])));
+            i += 1;
         }
-        let sh_line = exec_words
-            .iter()
-            .map(|w| shlex_join(std::slice::from_ref(w)))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let sh_line = sh_parts.join(" ");
         if !sh_line.is_empty() && !cmds.contains(&sh_line) {
             cmds.push(sh_line);
         }
         Ok(())
-    };
-    for frag in frags {
-        for sub_stmt in tcl_split_statements(&frag) {
-            let words = tcl_split_words(&sub_stmt);
-            let Some((raw_head, _)) = words.first() else {
-                continue;
-            };
-            if raw_head.starts_with('$') || raw_head.starts_with('[') {
-                return Err(
-                    "dynamic Tcl command dispatch cannot be statically verified".to_string()
-                );
-            }
-            let head = raw_head
-                .trim_start_matches(':')
-                .rsplit("::")
-                .next()
-                .unwrap_or(raw_head.as_str());
-            match head {
-                "exec" => {
-                    let mut exec_words: Vec<String> = Vec::new();
-                    let mut after_dd = false;
-                    for (w, _braced) in words.get(1..).unwrap_or(&[]) {
-                        if !after_dd && w == "--" {
-                            after_dd = true;
-                            continue;
-                        }
-                        if !after_dd && matches!(w.as_str(), "-ignorestderr" | "-keepnewline") {
-                            continue;
-                        }
-                        exec_words.push(w.clone());
-                    }
-                    push_exec_cmd(&exec_words, &mut cmds, &mut writes)?;
+    }
+
+    fn walk_tcl(
+        code: &str,
+        cmds: &mut Vec<String>,
+        writes: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 8 {
+            return Err(
+                "deeply nested Tcl control block cannot be statically verified".to_string(),
+            );
+        }
+        let mut frags: Vec<String> = Vec::new();
+        for stmt in tcl_split_statements(code) {
+            tcl_collect_brackets(&stmt, &mut frags, 0);
+            frags.push(stmt);
+        }
+        for frag in frags {
+            for sub_stmt in tcl_split_statements(&frag) {
+                let words = tcl_split_words(&sub_stmt);
+                let Some((raw_head, _)) = words.first() else {
+                    continue;
+                };
+                if raw_head.starts_with('$') || raw_head.starts_with('[') {
+                    return Err(
+                        "dynamic Tcl command dispatch cannot be statically verified".to_string()
+                    );
                 }
-                "open" => {
-                    if let Some((target, _)) = words.get(1) {
-                        if target.contains('$') || target.contains('[') {
-                            return Err(
-                                "dynamic Tcl open target cannot be statically verified".to_string()
-                            );
-                        }
-                        if let Some(pipe_raw) = target.strip_prefix('|') {
-                            let pipe_words: Vec<String> = tcl_split_words(pipe_raw)
-                                .into_iter()
-                                .map(|(w, _)| w)
-                                .collect();
-                            push_exec_cmd(&pipe_words, &mut cmds, &mut writes)?;
-                        } else if let Some((mode, _)) = words.get(2) {
-                            if mode.contains('$') || mode.contains('[') {
-                                return Err("dynamic Tcl open mode cannot be statically verified"
-                                    .to_string());
-                            }
-                            let mode_tokens: Vec<&str> = mode.split_whitespace().collect();
-                            let is_ro = mode == "r"
-                                || (!mode_tokens.is_empty()
-                                    && mode_tokens.iter().all(|t| *t == "RDONLY"));
-                            if !is_ro && !target.is_empty() && !writes.contains(target) {
-                                writes.push(target.clone());
-                            }
-                        }
+                let head = raw_head
+                    .trim_start_matches(':')
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(raw_head.as_str());
+                let scan_cond_brackets = |cond: &str,
+                                          cmds: &mut Vec<String>,
+                                          writes: &mut Vec<String>|
+                 -> Result<(), String> {
+                    let mut brs = Vec::new();
+                    tcl_collect_brackets(cond, &mut brs, 0);
+                    for b in brs {
+                        walk_tcl(&b, cmds, writes, depth + 1)?;
                     }
-                }
-                "file" => {
-                    let sub = words.get(1).map(|(w, _)| w.as_str()).unwrap_or("");
-                    if matches!(
-                        sub,
-                        "delete"
-                            | "copy"
-                            | "rename"
-                            | "mkdir"
-                            | "link"
-                            | "attributes"
-                            | "mtime"
-                            | "atime"
-                    ) {
+                    Ok(())
+                };
+                match head {
+                    "exec" => {
+                        let mut exec_words: Vec<String> = Vec::new();
                         let mut after_dd = false;
-                        for (w, _) in words.get(2..).unwrap_or(&[]) {
+                        for (w, _braced) in words.get(1..).unwrap_or(&[]) {
                             if !after_dd && w == "--" {
                                 after_dd = true;
                                 continue;
                             }
-                            if !after_dd && w.starts_with('-') {
+                            if !after_dd && matches!(w.as_str(), "-ignorestderr" | "-keepnewline") {
                                 continue;
                             }
-                            if w.contains('$') || w.contains('[') {
+                            exec_words.push(w.clone());
+                        }
+                        push_exec_cmd(&exec_words, cmds, writes)?;
+                    }
+                    "open" => {
+                        if let Some((target, _)) = words.get(1) {
+                            if target.contains('$') || target.contains('[') {
                                 return Err(
-                                    "dynamic Tcl file mutation target cannot be statically verified"
+                                    "dynamic Tcl open target cannot be statically verified"
                                         .to_string(),
                                 );
                             }
-                            if !w.is_empty() && !writes.contains(w) {
-                                writes.push(w.clone());
+                            if let Some(pipe_raw) = target.strip_prefix('|') {
+                                let pipe_words: Vec<String> = tcl_split_words(pipe_raw)
+                                    .into_iter()
+                                    .map(|(w, _)| w)
+                                    .collect();
+                                push_exec_cmd(&pipe_words, cmds, writes)?;
+                            } else if let Some((mode, _)) = words.get(2) {
+                                if mode.contains('$') || mode.contains('[') {
+                                    return Err(
+                                        "dynamic Tcl open mode cannot be statically verified"
+                                            .to_string(),
+                                    );
+                                }
+                                let mode_tokens: Vec<&str> = mode.split_whitespace().collect();
+                                let is_ro = mode == "r"
+                                    || (!mode_tokens.is_empty()
+                                        && mode_tokens.iter().all(|t| *t == "RDONLY"));
+                                if !is_ro && !target.is_empty() && !writes.contains(target) {
+                                    writes.push(target.clone());
+                                }
                             }
                         }
                     }
+                    "file" => {
+                        let sub = words.get(1).map(|(w, _)| w.as_str()).unwrap_or("");
+                        if matches!(
+                            sub,
+                            "delete"
+                                | "copy"
+                                | "rename"
+                                | "mkdir"
+                                | "link"
+                                | "attributes"
+                                | "mtime"
+                                | "atime"
+                        ) {
+                            let mut after_dd = false;
+                            for (w, _) in words.get(2..).unwrap_or(&[]) {
+                                if !after_dd && w == "--" {
+                                    after_dd = true;
+                                    continue;
+                                }
+                                if !after_dd && w.starts_with('-') {
+                                    continue;
+                                }
+                                if w.contains('$') || w.contains('[') {
+                                    return Err(
+                                        "dynamic Tcl file mutation target cannot be statically verified"
+                                            .to_string(),
+                                    );
+                                }
+                                if !w.is_empty() && !writes.contains(w) {
+                                    writes.push(w.clone());
+                                }
+                            }
+                        }
+                    }
+                    "if" => {
+                        let mut k = 1usize;
+                        while k < words.len() {
+                            scan_cond_brackets(&words[k].0, cmds, writes)?;
+                            k += 1;
+                            if words.get(k).is_some_and(|(w, _)| w == "then") {
+                                k += 1;
+                            }
+                            if let Some((body, _)) = words.get(k) {
+                                walk_tcl(body, cmds, writes, depth + 1)?;
+                                k += 1;
+                            }
+                            if let Some((kw, _)) = words.get(k) {
+                                if kw == "elseif" {
+                                    k += 1;
+                                    continue;
+                                }
+                                if kw == "else" {
+                                    if let Some((ebody, _)) = words.get(k + 1) {
+                                        walk_tcl(ebody, cmds, writes, depth + 1)?;
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    "while" => {
+                        if let Some((cond, _)) = words.get(1) {
+                            scan_cond_brackets(cond, cmds, writes)?;
+                        }
+                        if let Some((body, _)) = words.get(2) {
+                            walk_tcl(body, cmds, writes, depth + 1)?;
+                        }
+                    }
+                    "for" => {
+                        if let Some((init, _)) = words.get(1) {
+                            walk_tcl(init, cmds, writes, depth + 1)?;
+                        }
+                        if let Some((cond, _)) = words.get(2) {
+                            scan_cond_brackets(cond, cmds, writes)?;
+                        }
+                        if let Some((next, _)) = words.get(3) {
+                            walk_tcl(next, cmds, writes, depth + 1)?;
+                        }
+                        if let Some((body, _)) = words.get(4) {
+                            walk_tcl(body, cmds, writes, depth + 1)?;
+                        }
+                    }
+                    "foreach" | "lmap" => {
+                        if words.len() >= 4 {
+                            if let Some((body, _)) = words.last() {
+                                walk_tcl(body, cmds, writes, depth + 1)?;
+                            }
+                        }
+                    }
+                    "proc" => {
+                        if let Some((body, _)) = words.get(3) {
+                            walk_tcl(body, cmds, writes, depth + 1)?;
+                        }
+                    }
+                    "namespace" => {
+                        let sub = words.get(1).map(|(w, _)| w.as_str()).unwrap_or("");
+                        if sub == "eval" {
+                            for (body, _) in words.get(3..).unwrap_or(&[]) {
+                                walk_tcl(body, cmds, writes, depth + 1)?;
+                            }
+                        } else if sub == "inscope" {
+                            for (body, _) in words.get(2..).unwrap_or(&[]) {
+                                walk_tcl(body, cmds, writes, depth + 1)?;
+                            }
+                        }
+                    }
+                    "catch" | "time" => {
+                        if let Some((body, _)) = words.get(1) {
+                            walk_tcl(body, cmds, writes, depth + 1)?;
+                        }
+                    }
+                    "try" => {
+                        if let Some((body, _)) = words.get(1) {
+                            walk_tcl(body, cmds, writes, depth + 1)?;
+                        }
+                        let mut k = 2usize;
+                        while k < words.len() {
+                            match words[k].0.as_str() {
+                                "finally" => {
+                                    if let Some((fb, _)) = words.get(k + 1) {
+                                        walk_tcl(fb, cmds, writes, depth + 1)?;
+                                    }
+                                    k += 2;
+                                }
+                                "on" | "trap" => {
+                                    if let Some((hb, _)) = words.get(k + 3) {
+                                        if hb != "-" {
+                                            walk_tcl(hb, cmds, writes, depth + 1)?;
+                                        }
+                                    }
+                                    k += 4;
+                                }
+                                _ => k += 1,
+                            }
+                        }
+                    }
+                    "switch" => {
+                        let mut k = 1usize;
+                        while k < words.len() && words[k].0.starts_with('-') {
+                            let fl = words[k].0.as_str();
+                            k += 1;
+                            if fl == "--" {
+                                break;
+                            }
+                            if matches!(fl, "-matchvar" | "-indexvar") {
+                                k += 1;
+                            }
+                        }
+                        // Skip switch string operand.
+                        k += 1;
+                        if k + 1 == words.len() {
+                            let pairs = tcl_split_words(&words[k].0);
+                            let mut pi = 1usize;
+                            while pi < pairs.len() {
+                                if pairs[pi].0 != "-" {
+                                    walk_tcl(&pairs[pi].0, cmds, writes, depth + 1)?;
+                                }
+                                pi += 2;
+                            }
+                        } else {
+                            let mut pi = k + 1;
+                            while pi < words.len() {
+                                if words[pi].0 != "-" {
+                                    walk_tcl(&words[pi].0, cmds, writes, depth + 1)?;
+                                }
+                                pi += 2;
+                            }
+                        }
+                    }
+                    "after" => {
+                        if words.len() >= 3 {
+                            let body = words[2..]
+                                .iter()
+                                .map(|(w, _)| w.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            walk_tcl(&body, cmds, writes, depth + 1)?;
+                        }
+                    }
+                    "dict" => {
+                        let sub = words.get(1).map(|(w, _)| w.as_str()).unwrap_or("");
+                        if matches!(sub, "for" | "map" | "with" | "update") && words.len() >= 4 {
+                            if let Some((body, _)) = words.last() {
+                                walk_tcl(body, cmds, writes, depth + 1)?;
+                            }
+                        }
+                    }
+                    "eval" | "uplevel" | "source" | "load" | "interp" | "rename" | "apply"
+                    | "trace" | "coroutine" | "define" | "objdefine" => {
+                        return Err(format!(
+                            "Tcl `{head}` dynamic evaluation cannot be statically verified"
+                        ));
+                    }
+                    _ => {}
                 }
-                "eval" | "uplevel" | "source" | "load" | "interp" | "rename" | "apply" => {
-                    return Err(format!(
-                        "Tcl `{head}` dynamic evaluation cannot be statically verified"
-                    ));
-                }
-                _ => {}
             }
         }
+        Ok(())
     }
+
+    walk_tcl(code, &mut cmds, &mut writes, 0)?;
     Ok((cmds, writes))
 }
 
@@ -5511,7 +5985,7 @@ impl<'a> ParseCtx<'a> {
             .as_ref()
             .filter(|p| p.is_file())
             .map(|p| realpath_lexical(p));
-        let cur_cwd = cfg
+        let raw_cwd = cfg
             .unit_worktree
             .as_deref()
             .map(PathBuf::from)
@@ -5521,6 +5995,9 @@ impl<'a> ParseCtx<'a> {
                 !(cwd_r == wt_r || cwd_r.starts_with(&wt_r))
             })
             .unwrap_or_else(|| cfg.cwd.clone());
+        let cur_cwd = PathBuf::from(crate::path_guard::normalize_host_path(
+            &raw_cwd.to_string_lossy(),
+        ));
         Self {
             cfg,
             egress_sibling_real,
@@ -13995,7 +14472,16 @@ impl<'a> ParseCtx<'a> {
                     self.dotglob_active = true;
                 }
                 if self.in_interactive {
-                    let assigns_prompt_hook = seg_assigns
+                    let is_prompt_hook = |name: &str| {
+                        let base = name
+                            .strip_suffix('+')
+                            .unwrap_or(name)
+                            .split('[')
+                            .next()
+                            .unwrap_or(name);
+                        matches!(base, "PROMPT_COMMAND" | "PS0" | "PS1" | "PS2" | "PS4")
+                    };
+                    let direct_assign = seg_assigns
                         .iter()
                         .chain(
                             ws.get(1..)
@@ -14007,19 +14493,45 @@ impl<'a> ParseCtx<'a> {
                                 .flatten(),
                         )
                         .any(|tok| {
-                            if let Some((lhs, _)) = tok.split_once('=') {
-                                let base = lhs
-                                    .strip_suffix('+')
-                                    .unwrap_or(lhs)
-                                    .split('[')
-                                    .next()
-                                    .unwrap_or(lhs);
-                                matches!(base, "PROMPT_COMMAND" | "PS0" | "PS1" | "PS2" | "PS4")
+                            if let Some((lhs, rhs)) = tok.split_once('=') {
+                                is_prompt_hook(lhs) || is_prompt_hook(rhs)
                             } else {
                                 false
                             }
                         });
-                    if assigns_prompt_hook {
+                    let printf_v_assign =
+                        matches!(head, "printf") || matches!(peeled_head, "printf");
+                    let printf_hits_hook = printf_v_assign && {
+                        let mut hit = false;
+                        let mut pi = 1usize;
+                        while pi < ws.len() {
+                            let w = ws[pi].as_str();
+                            if w == "--" {
+                                break;
+                            }
+                            if w == "-v" && pi + 1 < ws.len() {
+                                if is_prompt_hook(&ws[pi + 1]) {
+                                    hit = true;
+                                    break;
+                                }
+                                pi += 2;
+                                continue;
+                            }
+                            if let Some(tail) = w.strip_prefix("-v") {
+                                if !tail.is_empty() && is_prompt_hook(tail) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            pi += 1;
+                        }
+                        hit
+                    };
+                    let read_hits_hook = (matches!(head, "read" | "mapfile" | "readarray")
+                        || matches!(peeled_head, "read" | "mapfile" | "readarray"))
+                        && parse_read_targets(&ws).iter().any(|t| is_prompt_hook(t));
+                    let param_assign_hit = prompt_param_assign_re().is_match(seg);
+                    if direct_assign || printf_hits_hook || read_hits_hook || param_assign_hit {
                         return Err(
                             "interactive shell prompt-hook assignment (PROMPT_COMMAND/PS0/PS1/PS2/PS4) is refused"
                                 .to_string(),
@@ -14902,12 +15414,13 @@ impl<'a> ParseCtx<'a> {
                             );
                         }
                     }
+                    let arm_var_feed = !matches!(join.as_str(), "|" | "|&");
                     for exp in all_exps {
                         if !pos_state_variants.contains(&exp) {
                             pos_state_variants.push(exp.clone());
                         }
                         if !is_set_or_shift && !pre.is_bare && !exp.contains(UNRESOLVED) {
-                            feeds.push(StageFeed::new(FeedKind::shell(), exp, false));
+                            feeds.push(StageFeed::new(FeedKind::shell(), exp, arm_var_feed));
                         }
                     }
                 } else if seg_has_scalar_mod {
@@ -15036,12 +15549,13 @@ impl<'a> ParseCtx<'a> {
                             );
                         }
                     }
+                    let arm_var_feed = !matches!(join.as_str(), "|" | "|&");
                     for exp in exps {
                         if !pos_state_variants.contains(&exp) {
                             pos_state_variants.push(exp.clone());
                         }
                         if !is_set_or_shift && !pre.is_bare && !exp.contains(UNRESOLVED) {
-                            feeds.push(StageFeed::new(FeedKind::shell(), exp, false));
+                            feeds.push(StageFeed::new(FeedKind::shell(), exp, arm_var_feed));
                         }
                     }
                 }
@@ -15053,7 +15567,12 @@ impl<'a> ParseCtx<'a> {
                             pos_state_variants.push(alias_exp.clone());
                         }
                         if !is_set_or_shift && !pre.is_bare {
-                            feeds.push(StageFeed::new(FeedKind::shell(), alias_exp, false));
+                            let arm_alias_feed = !matches!(join.as_str(), "|" | "|&");
+                            feeds.push(StageFeed::new(
+                                FeedKind::shell(),
+                                alias_exp,
+                                arm_alias_feed,
+                            ));
                         }
                     }
                 }
@@ -16770,8 +17289,96 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                 }
+                let ref_matches_dl_var = |hay: &str, name: &str| -> bool {
+                    if hay.contains(&format!("${{{name}}}"))
+                        || hay.contains(&format!("${{{name}[0]}}"))
+                    {
+                        return true;
+                    }
+                    let needle = format!("${name}");
+                    let bytes = hay.as_bytes();
+                    let mut pos = 0usize;
+                    while let Some(rel) = hay[pos..].find(&needle) {
+                        let after = pos + rel + needle.len();
+                        let next_is_ident = bytes
+                            .get(after)
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                        if !next_is_ident {
+                            return true;
+                        }
+                        pos = after;
+                    }
+                    false
+                };
+                let path_matches_dl_fd = |tgt: &str| -> bool {
+                    if let Some(fd_key) = fd_path_redir(tgt) {
+                        if flow_downloader_fds.contains(&fd_key) {
+                            return true;
+                        }
+                    }
+                    let fd_tail = tgt
+                        .strip_prefix("/dev/fd/")
+                        .or_else(|| tgt.strip_prefix("/proc/self/fd/"))
+                        .or_else(|| tgt.strip_prefix("/proc/thread-self/fd/"));
+                    if let Some(tail) = fd_tail {
+                        if is_all_ascii_digits(tail)
+                            && flow_downloader_fds.contains(&RedirFd::from_digits(tail))
+                        {
+                            return true;
+                        }
+                        for dl_fd in &flow_downloader_fds {
+                            if let RedirFd::Var(vname) = dl_fd {
+                                if ref_matches_dl_var(tail, vname) {
+                                    return true;
+                                }
+                            }
+                        }
+                        for cname in &flow_coproc_downloaders {
+                            if ref_matches_dl_var(tail, cname) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+                let mut seg_reads_downloader_fd = false;
+                if !flow_downloader_fds.is_empty() || !flow_coproc_downloaders.is_empty() {
+                    for (_, op, tgt) in seg_redirs {
+                        if op == "<&" {
+                            let dup_src = tgt.strip_suffix('-').unwrap_or(tgt);
+                            if is_all_ascii_digits(dup_src)
+                                && flow_downloader_fds.contains(&RedirFd::from_digits(dup_src))
+                            {
+                                seg_reads_downloader_fd = true;
+                            }
+                            for dl_fd in &flow_downloader_fds {
+                                if let RedirFd::Var(vname) = dl_fd {
+                                    if ref_matches_dl_var(dup_src, vname) {
+                                        seg_reads_downloader_fd = true;
+                                    }
+                                }
+                            }
+                            for cname in &flow_coproc_downloaders {
+                                if ref_matches_dl_var(dup_src, cname) {
+                                    seg_reads_downloader_fd = true;
+                                }
+                            }
+                        } else if op == "<" && path_matches_dl_fd(tgt) {
+                            seg_reads_downloader_fd = true;
+                        }
+                    }
+                    if !seg_reads_downloader_fd {
+                        for arg_w in ws.get(1..).unwrap_or(&[]) {
+                            if path_matches_dl_fd(arg_w) {
+                                seg_reads_downloader_fd = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if ((matches!(join.as_str(), "|" | "|&") && pipe_has_downloader)
                     || seg_reads_downloader_proc_sub
+                    || seg_reads_downloader_fd
                     || flow_group_outs.iter().any(|fr| fr.fed_by_downloader))
                     && (matches!(head, "read" | "mapfile" | "readarray")
                         || matches!(peeled_head, "read" | "mapfile" | "readarray"))
@@ -16815,59 +17422,15 @@ impl<'a> ParseCtx<'a> {
                     || SHELLS.contains(&peeled_head)
                     || stage_executes_stdin(&ws)
                     || stage_executes_stdin(&peeled_head_words);
+                if !stage_is_exec_sink
+                    && (seg_reads_downloader_fd || seg_reads_downloader_proc_sub)
+                    && matches!(next_join, Some("|" | "|&"))
+                {
+                    pipe_has_downloader = true;
+                    pipe_downloader_is_indirect = true;
+                }
                 if stage_is_exec_sink {
-                    let mut indirect_dl_hit = false;
-                    if !flow_downloader_fds.is_empty() || !flow_coproc_downloaders.is_empty() {
-                        let ref_matches_var = |hay: &str, name: &str| -> bool {
-                            if hay.contains(&format!("${{{name}}}"))
-                                || hay.contains(&format!("${{{name}[0]}}"))
-                            {
-                                return true;
-                            }
-                            let needle = format!("${name}");
-                            let bytes = hay.as_bytes();
-                            let mut pos = 0usize;
-                            while let Some(rel) = hay[pos..].find(&needle) {
-                                let after = pos + rel + needle.len();
-                                let next_is_ident = bytes
-                                    .get(after)
-                                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-                                if !next_is_ident {
-                                    return true;
-                                }
-                                pos = after;
-                            }
-                            false
-                        };
-                        for (_, op, tgt) in seg_redirs {
-                            if op == "<&" {
-                                let dup_src = tgt.strip_suffix('-').unwrap_or(tgt);
-                                if is_all_ascii_digits(dup_src)
-                                    && flow_downloader_fds.contains(&RedirFd::from_digits(dup_src))
-                                {
-                                    indirect_dl_hit = true;
-                                }
-                                for dl_fd in &flow_downloader_fds {
-                                    if let RedirFd::Var(vname) = dl_fd {
-                                        if ref_matches_var(dup_src, vname) {
-                                            indirect_dl_hit = true;
-                                        }
-                                    }
-                                }
-                                for cname in &flow_coproc_downloaders {
-                                    if ref_matches_var(dup_src, cname) {
-                                        indirect_dl_hit = true;
-                                    }
-                                }
-                            } else if op == "<" {
-                                if let Some(fd_key) = fd_path_redir(tgt) {
-                                    if flow_downloader_fds.contains(&fd_key) {
-                                        indirect_dl_hit = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let mut indirect_dl_hit = seg_reads_downloader_fd;
                     // Unquoted heredoc / stdin containing `$(curl ...)` or `` `curl ...` `` fed to
                     // a shell/interpreter (`sh <<EOF\n$(curl -s https://example.com)\nEOF`).
                     if !indirect_dl_hit
@@ -17825,7 +18388,7 @@ impl<'a> ParseCtx<'a> {
                             for tw in cli_extra_write_targets("tar", &combined_tar) {
                                 if !tw.is_empty() && tw != "-" && !is_ro_safe_sink(&tw) {
                                     self.cwd_ro_writes = true;
-                                    let abs = if tw.starts_with('/') {
+                                    let abs = if crate::path_guard::is_abs_path(&tw) {
                                         posix_normpath(&tw)
                                     } else {
                                         posix_normpath(&format!(
@@ -17844,7 +18407,7 @@ impl<'a> ParseCtx<'a> {
                                 let tclean = tape.trim();
                                 if !tclean.is_empty() && tclean != "-" && !is_ro_safe_sink(tclean) {
                                     self.cwd_ro_writes = true;
-                                    let abs = if tclean.starts_with('/') {
+                                    let abs = if crate::path_guard::is_abs_path(tclean) {
                                         posix_normpath(tclean)
                                     } else {
                                         posix_normpath(&format!(
@@ -17901,7 +18464,7 @@ impl<'a> ParseCtx<'a> {
                             for ew in ewrites {
                                 if !ew.is_empty() && !is_ro_safe_sink(&ew) {
                                     self.cwd_ro_writes = true;
-                                    let abs = if ew.starts_with('/') {
+                                    let abs = if crate::path_guard::is_abs_path(&ew) {
                                         posix_normpath(&ew)
                                     } else {
                                         posix_normpath(&format!(
@@ -17992,16 +18555,23 @@ impl<'a> ParseCtx<'a> {
                             return Err("sqlite3 with opaque stdin cannot be statically verified"
                                 .to_string());
                         }
+                        let mut sq_cwd: Option<String> = None;
                         for (stxt, arm) in sq_texts {
                             let (sq_pipes, sq_writes, _sq_mut) =
-                                extract_sqlite_dot_pipes_and_writes(&stxt);
+                                extract_sqlite_dot_pipes_and_writes(&stxt, &mut sq_cwd);
                             for inner in sq_pipes {
                                 feeds.push(StageFeed::new(FeedKind::posix_shell(), inner, arm));
                             }
                             for target in sq_writes {
+                                if target == UNRESOLVED {
+                                    return Err(
+                                        "dynamic sqlite3 SQL write target or extension load cannot be statically verified"
+                                            .to_string(),
+                                    );
+                                }
                                 if !target.is_empty() && !is_ro_safe_sink(&target) {
                                     self.cwd_ro_writes = true;
-                                    let abs = if target.starts_with('/') {
+                                    let abs = if crate::path_guard::is_abs_path(&target) {
                                         posix_normpath(&target)
                                     } else {
                                         posix_normpath(&format!(
@@ -18065,12 +18635,13 @@ impl<'a> ParseCtx<'a> {
                                         || db_arg == ":memory:"
                                         || db_arg.starts_with("file::memory:")
                                         || sqlite_is_readonly_uri(db_arg);
-                                    if !is_mem && !is_ro_safe_sink(db_arg) {
-                                        let abs = if db_arg.starts_with('/') {
-                                            posix_normpath(db_arg)
+                                    let db_path = sqlite_uri_to_path(db_arg);
+                                    if !is_mem && !is_ro_safe_sink(&db_path) {
+                                        let abs = if crate::path_guard::is_abs_path(&db_path) {
+                                            posix_normpath(&db_path)
                                         } else {
                                             posix_normpath(&format!(
-                                                "{}/{db_arg}",
+                                                "{}/{db_path}",
                                                 flow_cwd.to_string_lossy()
                                             ))
                                         };
@@ -18078,9 +18649,17 @@ impl<'a> ParseCtx<'a> {
                                             .cfg
                                             .unit_worktree
                                             .as_deref()
-                                            .map(posix_normpath)
+                                            .map(|w| {
+                                                posix_normpath(
+                                                    &crate::path_guard::normalize_host_path(w),
+                                                )
+                                            })
                                             .unwrap_or_else(|| {
-                                                posix_normpath(&self.cfg.cwd.to_string_lossy())
+                                                posix_normpath(
+                                                    &crate::path_guard::normalize_host_path(
+                                                        &self.cfg.cwd.to_string_lossy(),
+                                                    ),
+                                                )
                                             });
                                         let outside_wt = self.cfg.unit_worktree.is_some()
                                             && abs != wt_r
@@ -18200,7 +18779,7 @@ impl<'a> ParseCtx<'a> {
                             for tw in twrites {
                                 if !tw.is_empty() && !is_ro_safe_sink(&tw) {
                                     self.cwd_ro_writes = true;
-                                    let abs = if tw.starts_with('/') {
+                                    let abs = if crate::path_guard::is_abs_path(&tw) {
                                         posix_normpath(&tw)
                                     } else {
                                         posix_normpath(&format!(
@@ -18265,7 +18844,7 @@ impl<'a> ParseCtx<'a> {
                             for ew in extra_writes {
                                 if !ew.is_empty() && !is_ro_safe_sink(&ew) {
                                     self.cwd_ro_writes = true;
-                                    let abs = if ew.starts_with('/') {
+                                    let abs = if crate::path_guard::is_abs_path(&ew) {
                                         posix_normpath(&ew)
                                     } else {
                                         posix_normpath(&format!(
@@ -18293,17 +18872,47 @@ impl<'a> ParseCtx<'a> {
                             }
                         }
                     }
-                    // `ar -M` / `ar --mri` script mode: extract `CREATE`/`OPEN` targets from stdin
-                    // (failing closed on opaque stdin or dynamic targets).
-                    if phead == "ar"
-                        && sh_ws.get(1..).unwrap_or(&[]).iter().any(|w| {
-                            w == "-M"
+                    // `ar -M` / `ar --mri` / dashless `ar M` script mode: extract `CREATE`/`OPEN`
+                    // targets from stdin (failing closed on opaque stdin or dynamic targets).
+                    let ar_is_mri = phead == "ar" && {
+                        let args_after = sh_ws.get(1..).unwrap_or(&[]);
+                        let mut found = false;
+                        let mut seen_key = false;
+                        let mut ai = 0usize;
+                        while ai < args_after.len() {
+                            let w = args_after[ai].as_str();
+                            if w == "--" {
+                                break;
+                            }
+                            if w == "-M"
                                 || w == "--mri"
                                 || (w.starts_with('-')
                                     && !w.starts_with("--")
                                     && w[1..].contains('M'))
-                        })
-                    {
+                            {
+                                found = true;
+                                break;
+                            }
+                            if w == "--output" && ai + 1 < args_after.len() {
+                                ai += 2;
+                                continue;
+                            }
+                            if w.starts_with('-') {
+                                ai += 1;
+                                continue;
+                            }
+                            if !seen_key {
+                                seen_key = true;
+                                if w.contains('M') {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            ai += 1;
+                        }
+                        found
+                    };
+                    if ar_is_mri {
                         self.cwd_ro_writes = true;
                         if blind || stdin.is_empty() {
                             return Err(
@@ -18319,7 +18928,7 @@ impl<'a> ParseCtx<'a> {
                                     if let Some(tgt) = ln.split_whitespace().nth(1) {
                                         let clean = tgt.trim_matches(['\'', '"']);
                                         if !clean.is_empty() && !is_ro_safe_sink(clean) {
-                                            let abs = if clean.starts_with('/') {
+                                            let abs = if crate::path_guard::is_abs_path(clean) {
                                                 posix_normpath(clean)
                                             } else {
                                                 posix_normpath(&format!(
@@ -18337,7 +18946,7 @@ impl<'a> ParseCtx<'a> {
                         }
                     }
                     // Refuse `sort --compress-program=<prog>` (and GNU abbreviations `--co*`) and
-                    // `sdiff --diff-program=<prog>` (and GNU abbreviations `--d*`) arbitrary execution.
+                    // `sdiff`/`diff3` `--diff-program=<prog>` arbitrary execution.
                     if phead == "sort"
                         && sh_ws
                             .get(1..)
@@ -18350,17 +18959,16 @@ impl<'a> ParseCtx<'a> {
                                 .to_string(),
                         );
                     }
-                    if phead == "sdiff"
+                    if matches!(phead, "sdiff" | "diff3")
                         && sh_ws
                             .get(1..)
                             .unwrap_or(&[])
                             .iter()
                             .any(|w| long_opt_prefix(w, "diff-program", 1).0)
                     {
-                        return Err(
-                            "sdiff --diff-program arbitrary command execution is refused"
-                                .to_string(),
-                        );
+                        return Err(format!(
+                            "{phead} --diff-program arbitrary command execution is refused"
+                        ));
                     }
                     // Refuse arbitrary code-injection env overrides (`LD_PRELOAD`, `LD_AUDIT`,
                     // `PERL5OPT`, `PERL5DB`, `PERL5DB_CMD`, `RUBYOPT`, `PYTHONSTARTUP`,
@@ -18482,7 +19090,7 @@ impl<'a> ParseCtx<'a> {
                                 for sw in sed_w_targets(&norm) {
                                     if !sw.is_empty() && !is_ro_safe_sink(&sw) {
                                         self.cwd_ro_writes = true;
-                                        let abs = if sw.starts_with('/') {
+                                        let abs = if crate::path_guard::is_abs_path(&sw) {
                                             posix_normpath(&sw)
                                         } else {
                                             posix_normpath(&format!(
@@ -22035,7 +22643,7 @@ impl<'a> ParseCtx<'a> {
         let mut dir_changed = opts.dir_changed;
         let mut path_hijacked = opts.path_hijacked;
         let mut egress_shadowed = opts.egress_shadowed;
-        let mut group_taint_stack: Vec<bool> = Vec::new();
+        let mut group_taint_stack: Vec<(bool, bool)> = Vec::new();
 
         for (n, (join, stages)) in pipes.iter().enumerate() {
             let mut token = armed && (*join == "&&" || n == 0);
@@ -22047,14 +22655,14 @@ impl<'a> ParseCtx<'a> {
                     continue;
                 }
                 if w == "{" || w == "(" {
-                    group_taint_stack.push(lead_bang || matches!(*join, "||" | "seq"));
+                    group_taint_stack.push((lead_bang || matches!(*join, "||" | "seq"), w == "("));
                     lead_bang = false;
                     continue;
                 }
                 if w.starts_with('(') && w.len() > 1 {
                     let opens = w.bytes().take_while(|&b| b == b'(').count();
                     for _ in 0..opens {
-                        group_taint_stack.push(lead_bang || matches!(*join, "||" | "seq"));
+                        group_taint_stack.push((lead_bang || matches!(*join, "||" | "seq"), true));
                     }
                     lead_bang = false;
                     break;
@@ -22063,7 +22671,7 @@ impl<'a> ParseCtx<'a> {
             }
             let can_arm_here = !matches!(*join, "||" | "seq")
                 && !lead_bang
-                && !group_taint_stack.iter().any(|&t| t);
+                && !group_taint_stack.iter().any(|&(t, _)| t);
             let last_args = stages.last().map(|s| s.args.as_slice()).unwrap_or(&[]);
             let closes_here = if matches!(last_args, [w] if w == "}" || w == ")") {
                 1usize
@@ -22096,11 +22704,75 @@ impl<'a> ParseCtx<'a> {
                     [w] if w == "}" || w == ")"
                 )
             {
-                let popped_tainted = group_taint_stack.pop().unwrap_or(false);
+                let (popped_tainted, _) = group_taint_stack.pop().unwrap_or((false, false));
                 if popped_tainted {
                     armed = false;
                 }
                 continue;
+            }
+            // Early-termination / control-transfer builtins (`exit`, `return`, `trap`, `break`,
+            // `continue`, or `exec <cmd>`) inside an open group/subshell can short-circuit past a
+            // subsequent receipt while still exiting 0 (`( exit 0; <receipt> ) && gh ...`,
+            // `( exec true; <receipt> ) && gh ...`, `( trap 'exit 0' EXIT; exit 1; <receipt> )`).
+            if !group_taint_stack.is_empty() {
+                let words_abort_group = |words: &[String]| -> bool {
+                    let mut idx = 0usize;
+                    while idx < words.len() {
+                        let raw = words[idx].as_str();
+                        let stripped = raw.trim_start_matches('(').trim_end_matches(')');
+                        if stripped.is_empty()
+                            || matches!(stripped, "{" | "}" | "!" | "command" | "builtin")
+                            || raw
+                                .split_once('=')
+                                .is_some_and(|(k, _)| is_ident(k.strip_suffix('+').unwrap_or(k)))
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let Some(first_raw) = words.get(idx) else {
+                        return false;
+                    };
+                    let head_trim = first_raw.trim_start_matches('(').trim_end_matches(')');
+                    let h = basename(head_trim);
+                    if matches!(h, "exit" | "return" | "trap" | "break" | "continue") {
+                        return true;
+                    }
+                    if h == "exec" {
+                        let mut ei = idx + 1;
+                        while ei < words.len() {
+                            let ew = words[ei].trim_end_matches(')');
+                            if ew == "--" {
+                                return ei + 1 < words.len();
+                            }
+                            if ew == "-a" && ei + 1 < words.len() {
+                                ei += 2;
+                                continue;
+                            }
+                            if matches!(ew, "-c" | "-l") {
+                                ei += 1;
+                                continue;
+                            }
+                            if !ew.is_empty() {
+                                return true;
+                            }
+                            ei += 1;
+                        }
+                    }
+                    false
+                };
+                let stage_aborts_group = stages
+                    .iter()
+                    .any(|st| words_abort_group(&st.args) || words_abort_group(&st.ws));
+                if stage_aborts_group {
+                    for frame in group_taint_stack.iter_mut().rev() {
+                        frame.0 = true;
+                        if frame.1 {
+                            break;
+                        }
+                    }
+                }
             }
             for _ in 0..closes_here.min(group_taint_stack.len()) {
                 group_taint_stack.pop();
@@ -24503,14 +25175,23 @@ fn strip_erb_tags(src: &str) -> String {
 /// literal one-liners.
 fn code_has_dynamic_obfuscated_sink(code: &str) -> bool {
     static SINK_RE: OnceLock<Regex> = OnceLock::new();
+    static WRITE_EXEC_SINK_RE: OnceLock<Regex> = OnceLock::new();
     static OBF_RE: OnceLock<Regex> = OnceLock::new();
+    static SOFT_OBF_RE: OnceLock<Regex> = OnceLock::new();
     let sink_re = SINK_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:\b(?:unlink|remove|rmdir|rmtree|rename|replace|chmod|chown|truncate|write|writefile|writefilesync|appendfilesync|copyfile|copyfilesync|createwritestream|open|fileutils|system|popen|spawn|exec|execsync|execfile|execfilesync|fork|subprocess|open3|child_process|processbuilder|fileoutputstream|filewriter|printwriter|randomaccessfile|createnewfile|scriptengine)\b|File\s*\.\s*(?:write|open|delete|unlink|rename|chmod|chown|truncate)|IO\s*\.\s*(?:write|popen)|Runtime\s*\.\s*getRuntime|Files\s*\.\s*(?:write|delete|move|copy|create))").unwrap()
+        Regex::new(r"(?i)(?:\b(?:unlink|remove|rmdir|rmtree|rename|replace|chmod|chown|truncate|write|writefile|writefilesync|appendfilesync|copyfile|copyfilesync|createwritestream|open|fileutils|system|popen|spawn|exec|execsync|execfile|execfilesync|fork|subprocess|open3|child_process|processbuilder|fileoutputstream|filewriter|printwriter|randomaccessfile|createnewfile|scriptengine|filechannel)\b|File\s*(?:\.|::)\s*(?:write|binwrite|open|new|delete|unlink|rename|chmod|chown|truncate)|IO\s*(?:\.|::)\s*(?:write|popen)|Runtime\s*\.\s*getRuntime|Files\s*\.\s*(?:write|newBufferedWriter|newOutputStream|newByteChannel|delete|move|copy|create))").unwrap()
+    });
+    let write_exec_re = WRITE_EXEC_SINK_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:\b(?:unlink|remove|rmdir|rmtree|rename|replace|chmod|chown|truncate|write|binwrite|writefile|writefilesync|appendfilesync|copyfile|copyfilesync|createwritestream|fileutils|system|popen|spawn|exec|execsync|execfile|execfilesync|fork|subprocess|open3|child_process|processbuilder|fileoutputstream|filewriter|printwriter|randomaccessfile|createnewfile|scriptengine|filechannel)\b|open\s*\([^)]*['"][wax+]|open\s+['"][^'"]*['"]\s*,\s*['"][wax+]|Runtime\s*\.\s*getRuntime|Files\s*\.\s*(?:write|newBufferedWriter|newOutputStream|newByteChannel|delete|move|copy|create))"#).unwrap()
     });
     let obf_re = OBF_RE.get_or_init(|| {
-        Regex::new(r"(?:\bchr\s*\(|\.\s*chr\b|\bfromCharCode\b|\bfromCodePoint\b|\bb64decode\b|\bdecode64\b|\bdecode_base64\b|\batob\s*\(|\bBuffer\s*\.\s*from\b|\bbytes\s*\(\s*\[|\bbytearray\s*\(|\bpack\s*\(|\bcodecs\s*\.\s*decode\b|\bgetattr\s*\(|\b__import__\s*\(|\beval\s*\(|\bcompile\s*\(|\binstance_eval\b|\bclass_eval\b|\bpublic_send\b|\bFunction\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})").unwrap()
+        Regex::new(r"(?:\bchr\s*\(|\.\s*chr\b|\bfromCharCode\b|\bfromCodePoint\b|\bb64decode\b|\bdecode64\b|\bdecode_base64\b|\batob\s*\(|\bBuffer\s*\.\s*from\b|\bbytes\s*\.\s*fromhex\b|\bbytearray\s*\.\s*fromhex\b|\bbytes\s*\(\s*\[|\bbytearray\s*\(|\bpack\s*\(|\bcodecs\s*\.\s*decode\b|\bgetattr\s*\(|\b__import__\s*\(|\beval\s*\(|\bcompile\s*\(|\binstance_eval\b|\bclass_eval\b|\bpublic_send\b|\bFunction\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[0-7]{3})").unwrap()
     });
-    sink_re.is_match(code) && obf_re.is_match(code)
+    let soft_obf_re = SOFT_OBF_RE.get_or_init(|| {
+        Regex::new(r"(?:\[\s*:\s*:\s*-\s*1\s*\]|\breversed\s*\(|\.\s*join\s*\()").unwrap()
+    });
+    (sink_re.is_match(code) && obf_re.is_match(code))
+        || (write_exec_re.is_match(code) && soft_obf_re.is_match(code))
 }
 
 /// Extract literal file-write/delete targets from Ruby (`erb`/`irb`/`rake -e`) or Java (`jshell`)
@@ -24525,7 +25206,7 @@ fn extract_interp_file_writes(code: &str, kind: &str) -> Result<Vec<String>, Str
     let lit_re = LIT_RE.get_or_init(|| Regex::new(r#"(?:'([^']*)'|"([^"]*)")"#).unwrap());
     if matches!(kind, "erb" | "irb" | "rake") {
         let rre = RUBY_WRITE_RE.get_or_init(|| {
-            Regex::new(r"(?:\b(?:File|IO|FileUtils)\s*\.\s*(?:write|binwrite|open|delete|unlink|rename|cp|copy|mv|move|rm|rm_f|rm_rf|mkdir|mkdir_p|touch|chmod|chown|truncate|symlink|link)\b|\bopen\s*\()").unwrap()
+            Regex::new(r#"(?s)(?:\b(?:File|IO|FileUtils|Dir)\s*(?:\.|::)\s*(?:write|binwrite|open|new|delete|unlink|rename|cp|copy|mv|move|rm|rm_f|rm_rf|mkdir|mkdir_p|touch|chmod|chown|truncate|symlink|link)\b|\bPathname\b.*(?:\.|::)\s*(?:write|binwrite|open|delete|unlink|rename|mkdir|mkpath|rmtree|chmod|chown|truncate|make_symlink|make_link)\b|\bopen\s*(?:\(|\s+['"]))"#).unwrap()
         });
         for src in [code, folded.as_str()] {
             if rre.is_match(src) {
@@ -24554,7 +25235,7 @@ fn extract_interp_file_writes(code: &str, kind: &str) -> Result<Vec<String>, Str
                 .unwrap()
         });
         let jwrite = JAVA_WRITE_RE.get_or_init(|| {
-            Regex::new(r"(?:\bFiles\s*\.\s*(?:write|writeString|delete|deleteIfExists|move|copy|createFile|createDirectory|createDirectories|createSymbolicLink)\b|\bnew\s+(?:FileOutputStream|FileWriter|PrintWriter|RandomAccessFile)\b|\.\s*(?:delete|createNewFile|renameTo|mkdir|mkdirs)\s*\()").unwrap()
+            Regex::new(r"(?:\bFiles\s*\.\s*(?:write|writeString|writeBytes|newBufferedWriter|newOutputStream|newByteChannel|delete|deleteIfExists|move|copy|createFile|createDirectory|createDirectories|createSymbolicLink|createLink|createTempFile|createTempDirectory)\b|\bFileChannel\s*\.\s*open\b|\bnew\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:FileOutputStream|FileWriter|PrintWriter|RandomAccessFile)\b|\.\s*(?:delete|createNewFile|renameTo|mkdir|mkdirs)\s*\()").unwrap()
         });
         for src in [code, folded.as_str()] {
             if jexec.is_match(src) {
@@ -24590,10 +25271,23 @@ fn tar_is_extract_cmd(ws: &[String]) -> bool {
     let Some(first) = ws.first() else {
         return false;
     };
-    let (head, rest) = peel_busybox(basename(first), &ws[1..]);
-    if !matches!(head.as_str(), "tar" | "gtar" | "bsdtar") {
+    let (head, raw_rest) = peel_busybox(basename(first), &ws[1..]);
+    let rest: &[String] = if matches!(head.as_str(), "tar" | "gtar" | "bsdtar") {
+        &raw_rest
+    } else if head == "cmake" {
+        if let Some(e_idx) = raw_rest.iter().position(|w| w == "-E") {
+            let sub = raw_rest.get(e_idx + 1..).unwrap_or(&[]);
+            if sub.first().map(String::as_str) == Some("tar") {
+                sub.get(1..).unwrap_or(&[])
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
         return false;
-    }
+    };
     for (i, w) in rest.iter().enumerate() {
         let s = w.as_str();
         if s == "--" {
@@ -24636,12 +25330,18 @@ fn patch_is_mutating_cmd(ws: &[String]) -> bool {
     if head != "patch" {
         return false;
     }
-    !rest.iter().any(|w| {
-        matches!(
+    for w in rest {
+        if w == "--" {
+            break;
+        }
+        if matches!(
             w.as_str(),
             "--dry-run" | "-h" | "--help" | "-v" | "--version"
-        )
-    })
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn sqlite_creates_missing_db(rest: &[String], cwd: &Path) -> bool {
@@ -24693,18 +25393,19 @@ fn sqlite_creates_missing_db(rest: &[String], cwd: &Path) -> bool {
     let Some(&db_arg) = sq_pos.first() else {
         return false;
     };
-    if db_arg.is_empty()
+    let db_path = sqlite_uri_to_path(db_arg);
+    if db_path.is_empty()
         || db_arg == ":memory:"
         || db_arg.starts_with("file::memory:")
         || sqlite_is_readonly_uri(db_arg)
-        || is_ro_safe_sink(db_arg)
+        || is_ro_safe_sink(&db_path)
     {
         return false;
     }
-    let p = if db_arg.starts_with('/') {
-        PathBuf::from(db_arg)
+    let p = if db_path.starts_with('/') {
+        PathBuf::from(&db_path)
     } else {
-        cwd.join(db_arg)
+        cwd.join(&db_path)
     };
     !p.exists()
 }
@@ -24779,7 +25480,7 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                     }
                 } else {
                     for r in roots {
-                        if r.starts_with('/')
+                        if crate::path_guard::is_abs_path(&r)
                             || r.starts_with("..")
                             || r.starts_with('~')
                             || r.contains("/..")
@@ -25365,20 +26066,23 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                         }
                         break;
                     }
-                    if let Some(sgd) = w.strip_prefix("--separate-git-dir=") {
-                        if !sgd.is_empty() && sgd != "-" {
-                            out.push(qualify_git(sgd.to_string()));
+                    let (is_sgd, sgd_eq) = long_opt_prefix(w, "separate-git-dir", 3);
+                    if is_sgd {
+                        if let Some(sgd) = sgd_eq {
+                            if !sgd.is_empty() && sgd != "-" {
+                                out.push(qualify_git(sgd));
+                            }
+                            i += 1;
+                            continue;
                         }
-                        i += 1;
-                        continue;
-                    }
-                    if w == "--separate-git-dir" && i + 1 < sub_rest.len() {
-                        let sgd = &sub_rest[i + 1];
-                        if !sgd.is_empty() && sgd != "-" {
-                            out.push(qualify_git(sgd.clone()));
+                        if i + 1 < sub_rest.len() {
+                            let sgd = &sub_rest[i + 1];
+                            if !sgd.is_empty() && sgd != "-" {
+                                out.push(qualify_git(sgd.clone()));
+                            }
+                            i += 2;
+                            continue;
                         }
-                        i += 2;
-                        continue;
                     }
                     if matches!(
                         w,
@@ -25408,20 +26112,23 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                         pos.extend(sub_rest[i + 1..].iter().cloned());
                         break;
                     }
-                    if let Some(sgd) = w.strip_prefix("--separate-git-dir=") {
-                        if !sgd.is_empty() && sgd != "-" {
-                            out.push(qualify_git(sgd.to_string()));
+                    let (is_sgd, sgd_eq) = long_opt_prefix(w, "separate-git-dir", 3);
+                    if is_sgd {
+                        if let Some(sgd) = sgd_eq {
+                            if !sgd.is_empty() && sgd != "-" {
+                                out.push(qualify_git(sgd));
+                            }
+                            i += 1;
+                            continue;
                         }
-                        i += 1;
-                        continue;
-                    }
-                    if w == "--separate-git-dir" && i + 1 < sub_rest.len() {
-                        let sgd = &sub_rest[i + 1];
-                        if !sgd.is_empty() && sgd != "-" {
-                            out.push(qualify_git(sgd.clone()));
+                        if i + 1 < sub_rest.len() {
+                            let sgd = &sub_rest[i + 1];
+                            if !sgd.is_empty() && sgd != "-" {
+                                out.push(qualify_git(sgd.clone()));
+                            }
+                            i += 2;
+                            continue;
                         }
-                        i += 2;
-                        continue;
                     }
                     if matches!(
                         w,
@@ -25467,27 +26174,32 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                 }
             } else if sub == "checkout-index" {
                 let mut prefix_opt: Option<String> = None;
-                let mut is_temp_or_help = false;
+                let mut is_help = false;
                 let mut i = 0usize;
                 while i < sub_rest.len() {
                     let w = sub_rest[i].as_str();
                     if w == "--" {
                         break;
                     }
-                    if matches!(w, "--temp" | "-h" | "--help") {
-                        is_temp_or_help = true;
-                    } else if let Some(v) = w.strip_prefix("--prefix=") {
-                        if !v.is_empty() {
-                            prefix_opt = Some(v.to_string());
+                    if matches!(w, "-h" | "--help") {
+                        is_help = true;
+                    } else {
+                        let (is_pre, pre_eq) = long_opt_prefix(w, "prefix", 3);
+                        if is_pre {
+                            if let Some(v) = pre_eq {
+                                if !v.is_empty() {
+                                    prefix_opt = Some(v);
+                                }
+                            } else if i + 1 < sub_rest.len() {
+                                prefix_opt = Some(sub_rest[i + 1].clone());
+                                i += 2;
+                                continue;
+                            }
                         }
-                    } else if w == "--prefix" && i + 1 < sub_rest.len() {
-                        prefix_opt = Some(sub_rest[i + 1].clone());
-                        i += 2;
-                        continue;
                     }
                     i += 1;
                 }
-                if !is_temp_or_help {
+                if !is_help {
                     let dst = prefix_opt
                         .map(|p| {
                             let t = p.trim_end_matches('/');
@@ -25634,8 +26346,10 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                 si += 1;
             }
             let mut any_sql_mutates = false;
+            let mut sq_cwd: Option<String> = None;
             for w in rest {
-                let (_sq_pipes, sq_writes, sq_mut) = extract_sqlite_dot_pipes_and_writes(w);
+                let (_sq_pipes, sq_writes, sq_mut) =
+                    extract_sqlite_dot_pipes_and_writes(w, &mut sq_cwd);
                 if sq_mut {
                     any_sql_mutates = true;
                 }
@@ -25652,17 +26366,18 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                         || db_arg.starts_with("file::memory:")
                         || sqlite_is_readonly_uri(db_arg);
                     if !is_mem {
+                        let db_path = sqlite_uri_to_path(db_arg);
                         let sql_args = sq_pos.get(1..).unwrap_or(&[]);
-                        let outside_or_guarded = db_arg.starts_with(['/', '~'])
-                            || db_arg.starts_with("..")
-                            || db_arg.contains("/..")
-                            || db_arg.starts_with(".claude")
-                            || db_arg.starts_with(".orca")
-                            || db_arg.starts_with(".codex")
-                            || db_arg.starts_with(".open-fleet");
+                        let outside_or_guarded = db_path.starts_with(['/', '~'])
+                            || db_path.starts_with("..")
+                            || db_path.contains("/..")
+                            || db_path.starts_with(".claude")
+                            || db_path.starts_with(".orca")
+                            || db_path.starts_with(".codex")
+                            || db_path.starts_with(".open-fleet");
                         let mutates = sql_args.is_empty() || any_sql_mutates || outside_or_guarded;
-                        if mutates && !out.iter().any(|x| x == db_arg) {
-                            out.push(db_arg.clone());
+                        if mutates && !db_path.is_empty() && !out.iter().any(|x| x == &db_path) {
+                            out.push(db_path);
                         }
                     }
                 }
@@ -26184,6 +26899,7 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
         "yq" => {
             let mut inplace = false;
             let mut split_write = false;
+            let mut has_from_file = false;
             let mut pos: Vec<String> = Vec::new();
             let mut i = 0usize;
             while i < rest.len() {
@@ -26205,6 +26921,16 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                     if !matches!(lc.as_str(), "false" | "0" | "no") {
                         inplace = true;
                     }
+                    i += 1;
+                    continue;
+                }
+                if w == "--from-file" && i + 1 < rest.len() {
+                    has_from_file = true;
+                    i += 2;
+                    continue;
+                }
+                if w.starts_with("--from-file=") {
+                    has_from_file = true;
                     i += 1;
                     continue;
                 }
@@ -26238,12 +26964,7 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                 }
                 if matches!(
                     w,
-                    "-o" | "--output-format"
-                        | "-p"
-                        | "--input-format"
-                        | "-I"
-                        | "--indent"
-                        | "--from-file"
+                    "-o" | "--output-format" | "-p" | "--input-format" | "-I" | "--indent"
                 ) && i + 1 < rest.len()
                 {
                     i += 2;
@@ -26260,13 +26981,14 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                 out.push(UNRESOLVED.to_string());
             }
             if inplace {
-                let start_idx = if pos
+                let has_sub = pos
                     .first()
-                    .is_some_and(|s| matches!(s.as_str(), "eval" | "e" | "eval-all" | "ea"))
-                {
-                    2
-                } else {
-                    1
+                    .is_some_and(|s| matches!(s.as_str(), "eval" | "e" | "eval-all" | "ea"));
+                let start_idx = match (has_sub, has_from_file) {
+                    (true, true) => 1,
+                    (true, false) => 2,
+                    (false, true) => 0,
+                    (false, false) => 1,
                 };
                 for f in pos.get(start_idx..).unwrap_or(&[]) {
                     if !f.is_empty() && f != "-" {
@@ -26309,6 +27031,30 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                         }
                     }
                     _ => {}
+                }
+            } else if !rest.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "--build" | "--version" | "-version" | "--help" | "-h" | "-help" | "-N"
+                )
+            }) {
+                let mut ci = 0usize;
+                while ci < rest.len() {
+                    let w = rest[ci].as_str();
+                    if w == "-B" && ci + 1 < rest.len() {
+                        let d = &rest[ci + 1];
+                        if !d.is_empty() && !out.contains(d) {
+                            out.push(d.clone());
+                        }
+                        ci += 2;
+                        continue;
+                    }
+                    if let Some(d) = w.strip_prefix("-B") {
+                        if !d.is_empty() && !out.iter().any(|x| x == d) {
+                            out.push(d.to_string());
+                        }
+                    }
+                    ci += 1;
                 }
             }
         }
@@ -26796,6 +27542,10 @@ pub(crate) fn fold_code_string_concats(code: &str) -> String {
     static CHR_CALL_RE: OnceLock<Regex> = OnceLock::new();
     static RUBY_CHR_RE: OnceLock<Regex> = OnceLock::new();
     static JS_CHARCODE_RE: OnceLock<Regex> = OnceLock::new();
+    static FROMHEX_RE: OnceLock<Regex> = OnceLock::new();
+    static REV_SLICE_RE: OnceLock<Regex> = OnceLock::new();
+    static JOIN_LIST_RE: OnceLock<Regex> = OnceLock::new();
+    static JOIN_ITEM_RE: OnceLock<Regex> = OnceLock::new();
     let chr_re = CHR_CALL_RE
         .get_or_init(|| Regex::new(r"\bchr\s*\(\s*(0[xX][0-9a-fA-F]+|[0-9]+)\s*\)").unwrap());
     let rb_chr_re = RUBY_CHR_RE.get_or_init(|| Regex::new(r"\b([0-9]+)\s*\.\s*chr\b").unwrap());
@@ -26805,6 +27555,23 @@ pub(crate) fn fold_code_string_concats(code: &str) -> String {
         )
         .unwrap()
     });
+    let fromhex_re = FROMHEX_RE.get_or_init(|| {
+        Regex::new(
+            r#"\b(?:bytes|bytearray)\s*\.\s*fromhex\s*\(\s*(?:'([0-9a-fA-F\s]+)'|"([0-9a-fA-F\s]+)")\s*\)(?:\s*\.\s*decode\s*\([^)]*\))?"#,
+        )
+        .unwrap()
+    });
+    let rev_slice_re = REV_SLICE_RE.get_or_init(|| {
+        Regex::new(r#"(?:'([^'\\]*)'|"([^"\\]*)")\s*\[\s*:\s*:\s*-\s*1\s*\]"#).unwrap()
+    });
+    let join_list_re = JOIN_LIST_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:'([^'\\]*)'|"([^"\\]*)")\s*\.\s*join\s*\(\s*[\[(]\s*((?:(?:'[^'\\]*'|"[^"\\]*")\s*,?\s*)+)[\])]\s*\)"#,
+        )
+        .unwrap()
+    });
+    let join_item_re =
+        JOIN_ITEM_RE.get_or_init(|| Regex::new(r#"(?:'([^'\\]*)'|"([^"\\]*)")"#).unwrap());
     let parse_u32 = |s: &str| -> Option<char> {
         let t = s.trim();
         let val = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -26819,16 +27586,79 @@ pub(crate) fn fold_code_string_concats(code: &str) -> String {
             Some(c)
         }
     };
-    let quote_char = |c: char| -> String {
-        match c {
-            '"' => "\"\\\"\"".to_string(),
-            '\\' => "\"\\\\\"".to_string(),
-            '\n' => "\"\\n\"".to_string(),
-            '\r' => "\"\\r\"".to_string(),
-            _ => format!("\"{c}\""),
+    let quote_str = |s: &str| -> String {
+        let mut buf = String::with_capacity(s.len() + 2);
+        buf.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => buf.push_str("\\\""),
+                '\\' => buf.push_str("\\\\"),
+                '\n' => buf.push_str("\\n"),
+                '\r' => buf.push_str("\\r"),
+                _ => buf.push(c),
+            }
         }
+        buf.push('"');
+        buf
     };
-    let step1 = chr_re.replace_all(code, |caps: &regex::Captures<'_>| {
+    let quote_char = |c: char| -> String { quote_str(&c.to_string()) };
+    let step0 = fromhex_re.replace_all(code, |caps: &regex::Captures<'_>| {
+        let hex_raw = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let clean: String = hex_raw
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if !clean.len().is_multiple_of(2) {
+            return caps[0].to_string();
+        }
+        let mut bytes = Vec::with_capacity(clean.len() / 2);
+        let mut ok = true;
+        for chunk in clean.as_bytes().chunks(2) {
+            if let Ok(s) = std::str::from_utf8(chunk) {
+                if let Ok(v) = u8::from_str_radix(s, 16) {
+                    if v != 0 {
+                        bytes.push(v);
+                        continue;
+                    }
+                }
+            }
+            ok = false;
+            break;
+        }
+        if ok {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                return quote_str(&decoded);
+            }
+        }
+        caps[0].to_string()
+    });
+    let step0b = rev_slice_re.replace_all(&step0, |caps: &regex::Captures<'_>| {
+        let s = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let rev: String = s.chars().rev().collect();
+        quote_str(&rev)
+    });
+    let step0c = join_list_re.replace_all(&step0b, |caps: &regex::Captures<'_>| {
+        let sep = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let body = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+        let parts: Vec<&str> = join_item_re
+            .captures_iter(body)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()))
+            .collect();
+        quote_str(&parts.join(sep))
+    });
+    let step1 = chr_re.replace_all(&step0c, |caps: &regex::Captures<'_>| {
         parse_u32(&caps[1])
             .map(quote_char)
             .unwrap_or_else(|| caps[0].to_string())
@@ -26887,6 +27717,20 @@ pub(crate) fn fold_code_string_concats(code: &str) -> String {
                                 if let Some(c) = char::from_u32(v).filter(|&c| c != '\0') {
                                     piece.push(c);
                                     j += 6;
+                                    continue;
+                                }
+                            }
+                        } else if ('0'..='7').contains(&chars[j + 1]) {
+                            let mut oct = String::new();
+                            let mut oj = j + 1;
+                            while oj < n && oct.len() < 3 && ('0'..='7').contains(&chars[oj]) {
+                                oct.push(chars[oj]);
+                                oj += 1;
+                            }
+                            if let Ok(v) = u32::from_str_radix(&oct, 8) {
+                                if v > 0 && v <= 0x7f {
+                                    piece.push(v as u8 as char);
+                                    j = oj;
                                     continue;
                                 }
                             }
@@ -28318,14 +29162,10 @@ fn shell_launcher_lines(head: &str, rest: &[String]) -> Vec<String> {
             }
             i += 1;
         }
+        let mut sq_cwd: Option<String> = None;
         for text in texts {
-            for ln in text.split('\n') {
-                if let Some(caps) = sqlite_dot_re().captures(ln) {
-                    if let Some(cmd) = caps.get(2).or_else(|| caps.get(4)) {
-                        lines.push(cmd.as_str().trim().to_string());
-                    }
-                }
-            }
+            let (sq_pipes, _, _) = extract_sqlite_dot_pipes_and_writes(text, &mut sq_cwd);
+            lines.extend(sq_pipes);
         }
     } else if matches!(head, "sed" | "gsed") {
         for script in sed_scripts(rest) {
