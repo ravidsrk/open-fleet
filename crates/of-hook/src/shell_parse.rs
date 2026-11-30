@@ -182,7 +182,7 @@ fn exec_call_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(system|popen|spawn[A-Za-z]*|exec[A-Za-z]*|shell_exec|passthru|proc_open|pcntl_exec|run|call|check_output|check_call|Popen|Command)[ \t]*\(",
+            r"(system|popen[23]?e?|capture[23]e?|pipeline|spawn[A-Za-z]*|exec[A-Za-z]*|shell_exec|passthru|proc_open|pcntl_exec|call_user_func(?:_array)?|__send__|public_send|send|run|call|check_output|check_call|Popen|Command)[ \t]*\(",
         )
         .unwrap()
     })
@@ -268,6 +268,11 @@ fn sqlite_vacuum_into_any_re() -> &'static Regex {
 fn sqlite_attach_any_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\battach(?:\s+database)?\b").unwrap())
+}
+
+fn sqlite_edit_fn_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bedit\s*\(").unwrap())
 }
 
 fn prompt_param_assign_re() -> &'static Regex {
@@ -477,7 +482,7 @@ fn extract_sqlite_dot_pipes_and_writes(
                 || sqlite_dot_matches(&cmd, ".once", 3)
                 || sqlite_dot_matches(&cmd, ".trace", 3)
             {
-                let is_once = sqlite_dot_matches(&cmd, ".once", 3);
+                let is_trace = sqlite_dot_matches(&cmd, ".trace", 3);
                 if let Some(pipe_rest) = arg_raw.strip_prefix('|') {
                     let cmd_t = pipe_rest.trim();
                     if !cmd_t.is_empty() {
@@ -493,7 +498,7 @@ fn extract_sqlite_dot_pipes_and_writes(
                     let mut ti = 0usize;
                     let mut launches_viewer = false;
                     while ti < toks.len() && toks[ti].starts_with('-') {
-                        if is_once && matches!(toks[ti].as_str(), "-e" | "-x") {
+                        if !is_trace && matches!(toks[ti].as_str(), "-e" | "-x") {
                             launches_viewer = true;
                         }
                         ti += 1;
@@ -758,6 +763,10 @@ fn extract_sqlite_dot_pipes_and_writes(
                 || sqlite_attach_any_re().is_match(src_sql))
                 && !va_lit
             {
+                mutates = true;
+                push_uniq(&mut writes, UNRESOLVED.to_string());
+            }
+            if sqlite_edit_fn_re().is_match(src_sql) {
                 mutates = true;
                 push_uniq(&mut writes, UNRESOLVED.to_string());
             }
@@ -1978,10 +1987,18 @@ fn seg_has_unquoted_cmd_glob(
     false
 }
 
-/// Extract the directory argument from `env -C DIR` / `env --chdir=DIR` / `env --chdir DIR`
-/// in raw command `args`.
-fn extract_env_chdir(args: &[String]) -> Option<String> {
+/// Extract the directory argument from `env -C DIR` / `env --chdir=DIR` / `env --chdir DIR`,
+/// `cmake -E chdir DIR`, or `sudo -D DIR` / `sudo --chdir=DIR` in raw command `args`.
+pub(crate) fn extract_env_chdir(args: &[String]) -> Option<String> {
     let mut out: Option<String> = None;
+    let push_dir = |out: &mut Option<String>, dir: String| {
+        *out = Some(match out.take() {
+            Some(prev) if !crate::path_guard::is_abs_path(&dir) && !dir.starts_with('~') => {
+                format!("{prev}/{dir}")
+            }
+            _ => dir,
+        });
+    };
     let mut i = 0usize;
     while i < args.len() {
         if basename(&args[i]) == "cmake"
@@ -1989,9 +2006,55 @@ fn extract_env_chdir(args: &[String]) -> Option<String> {
             && args[i + 1] == "-E"
             && args[i + 2] == "chdir"
         {
-            out = Some(args[i + 3].clone());
+            push_dir(&mut out, args[i + 3].clone());
             i += 4;
             continue;
+        }
+        if basename(&args[i]) == "sudo" {
+            let mut j = i + 1;
+            while j < args.len() {
+                let w = args[j].as_str();
+                if w == "--" {
+                    break;
+                }
+                if w == "-D" && j + 1 < args.len() {
+                    push_dir(&mut out, args[j + 1].clone());
+                    j += 2;
+                    continue;
+                }
+                if let Some(dir) = w.strip_prefix("-D") {
+                    if !dir.is_empty() && !w.starts_with("--") {
+                        push_dir(&mut out, dir.to_string());
+                        j += 1;
+                        continue;
+                    }
+                }
+                let (is_ch, eq_ch) = long_opt_prefix(w, "chdir", 2);
+                if is_ch {
+                    if let Some(dir) = eq_ch {
+                        push_dir(&mut out, dir);
+                        j += 1;
+                        continue;
+                    } else if j + 1 < args.len() {
+                        push_dir(&mut out, args[j + 1].clone());
+                        j += 2;
+                        continue;
+                    }
+                }
+                if matches!(
+                    w,
+                    "-u" | "-g" | "-h" | "-p" | "-r" | "-t" | "-C" | "-T" | "-R"
+                ) && j + 1 < args.len()
+                {
+                    j += 2;
+                    continue;
+                }
+                if w.starts_with('-') || w.contains('=') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
         }
         if basename(&args[i]) == "env" {
             let mut j = i + 1;
@@ -2001,13 +2064,13 @@ fn extract_env_chdir(args: &[String]) -> Option<String> {
                     break;
                 }
                 if w == "-C" && j + 1 < args.len() {
-                    out = Some(args[j + 1].clone());
+                    push_dir(&mut out, args[j + 1].clone());
                     j += 2;
                     continue;
                 }
                 if let Some(dir) = w.strip_prefix("-C") {
                     if !dir.is_empty() && !w.starts_with("--") {
-                        out = Some(dir.to_string());
+                        push_dir(&mut out, dir.to_string());
                         j += 1;
                         continue;
                     }
@@ -2015,11 +2078,11 @@ fn extract_env_chdir(args: &[String]) -> Option<String> {
                 let (is_ch, eq_ch) = long_opt_prefix(w, "chdir", 2);
                 if is_ch {
                     if let Some(dir) = eq_ch {
-                        out = Some(dir);
+                        push_dir(&mut out, dir);
                         j += 1;
                         continue;
                     } else if j + 1 < args.len() {
-                        out = Some(args[j + 1].clone());
+                        push_dir(&mut out, args[j + 1].clone());
                         j += 2;
                         continue;
                     }
@@ -2706,6 +2769,11 @@ fn tcl_split_words(s: &str) -> Vec<(String, bool)> {
         if i >= n {
             break;
         }
+        if s[i..].starts_with("{*}") && i + 3 < n && !bytes[i + 3].is_ascii_whitespace() {
+            out.push(("{*}".to_string(), false));
+            i += 3;
+            continue;
+        }
         if bytes[i] == b'{' {
             let mut depth = 1usize;
             let wstart = i + 1;
@@ -3032,7 +3100,11 @@ fn extract_tcl_exec_and_writes(code: &str) -> Result<(Vec<String>, Vec<String>),
                 let Some((raw_head, _)) = words.first() else {
                     continue;
                 };
-                if raw_head.starts_with('$') || raw_head.starts_with('[') {
+                if raw_head.starts_with('$')
+                    || raw_head.starts_with('[')
+                    || raw_head.starts_with("{*}")
+                    || words.iter().any(|(w, _)| w.starts_with("{*}"))
+                {
                     return Err(
                         "dynamic Tcl command dispatch cannot be statically verified".to_string()
                     );
@@ -19130,12 +19202,14 @@ impl<'a> ParseCtx<'a> {
                         let env_prefix_len = ws.len().saturating_sub(sh_ws.len());
                         let mut eff_git_dir: Option<String> = None;
                         let mut eff_work_tree: Option<String> = None;
+                        let mut eff_git_index: Option<String> = None;
                         let mut eff_home: Option<String> = None;
                         let mut eff_xdg: Option<String> = None;
                         for src_map in [&self.assigned, &flow_assigned] {
                             for (key, slot) in [
                                 ("GIT_DIR", &mut eff_git_dir),
                                 ("GIT_WORK_TREE", &mut eff_work_tree),
+                                ("GIT_INDEX_FILE", &mut eff_git_index),
                                 ("HOME", &mut eff_home),
                                 ("XDG_CONFIG_HOME", &mut eff_xdg),
                             ] {
@@ -19156,6 +19230,7 @@ impl<'a> ParseCtx<'a> {
                                     match k {
                                         "GIT_DIR" => eff_git_dir = Some(v.to_string()),
                                         "GIT_WORK_TREE" => eff_work_tree = Some(v.to_string()),
+                                        "GIT_INDEX_FILE" => eff_git_index = Some(v.to_string()),
                                         "HOME" => eff_home = Some(v.to_string()),
                                         "XDG_CONFIG_HOME" => eff_xdg = Some(v.to_string()),
                                         _ => {}
@@ -19237,6 +19312,39 @@ impl<'a> ParseCtx<'a> {
                         if git_dir_mutating {
                             if let Some(ref gd) = eff_git_dir {
                                 let abs = format!("{}/HEAD", norm_git_path(gd));
+                                self.cwd_ro_writes = true;
+                                if !self.cwd_writes.contains(&abs) {
+                                    self.cwd_writes.push(abs);
+                                }
+                            }
+                        }
+                        let git_index_mutating = matches!(
+                            g_sub,
+                            "read-tree"
+                                | "update-index"
+                                | "add"
+                                | "rm"
+                                | "mv"
+                                | "reset"
+                                | "checkout"
+                                | "checkout-index"
+                                | "switch"
+                                | "restore"
+                                | "merge"
+                                | "rebase"
+                                | "cherry-pick"
+                                | "revert"
+                                | "stash"
+                                | "commit"
+                                | "apply"
+                                | "am"
+                                | "submodule"
+                                | "clone"
+                                | "init"
+                        );
+                        if git_index_mutating {
+                            if let Some(ref gidx) = eff_git_index {
+                                let abs = norm_git_path(gidx);
                                 self.cwd_ro_writes = true;
                                 if !self.cwd_writes.contains(&abs) {
                                     self.cwd_writes.push(abs);
@@ -23006,13 +23114,56 @@ impl<'a> ParseCtx<'a> {
 
         for (n, (join, stages)) in pipes.iter().enumerate() {
             let mut token = armed && (*join == "&&" || n == 0);
-            let first_args = stages.first().map(|s| s.args.as_slice()).unwrap_or(&[]);
+            let open_args = if stages.len() > 1
+                && stages
+                    .first()
+                    .and_then(|s| s.args.first())
+                    .map(String::as_str)
+                    == Some("case")
+            {
+                stages.last().map(|s| s.args.as_slice()).unwrap_or(&[])
+            } else {
+                stages.first().map(|s| s.args.as_slice()).unwrap_or(&[])
+            };
             let mut lead_bang = false;
             let mut fi = 0usize;
-            while fi < first_args.len() {
-                let w = first_args[fi].as_str();
+            while fi < open_args.len() {
+                let w = open_args[fi].as_str();
                 if w == "function" {
                     fi += 2;
+                    continue;
+                }
+                if w == "case" {
+                    if let Some(in_off) = open_args[fi + 1..].iter().position(|x| x == "in") {
+                        fi = fi + 1 + in_off + 1;
+                        while fi < open_args.len() {
+                            let pw = open_args[fi].as_str();
+                            fi += 1;
+                            if pw.ends_with(')') {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if w == "time" {
+                    fi += 1;
+                    while fi < open_args.len() && matches!(open_args[fi].as_str(), "-p" | "--") {
+                        fi += 1;
+                    }
+                    continue;
+                }
+                if w == "coproc" {
+                    // `coproc` forks asynchronously and immediately returns 0, so it can never
+                    // arm a receipt before a subsequent `&& gh ...`.
+                    lead_bang = true;
+                    fi += 1;
+                    if fi + 1 < open_args.len()
+                        && matches!(open_args[fi + 1].as_str(), "{" | "(")
+                        && !open_args[fi].starts_with(['-', '{', '('])
+                    {
+                        fi += 1;
+                    }
                     continue;
                 }
                 if (w.ends_with("()") && w.len() > 2 && !w.starts_with('('))
@@ -23020,7 +23171,9 @@ impl<'a> ParseCtx<'a> {
                         w,
                         "then" | "else" | "do" | "if" | "elif" | "while" | "until"
                     )
-                    || (w.ends_with(')') && !w.starts_with('(') && w.len() > 1)
+                    || (w.ends_with(')')
+                        && w.len() > 1
+                        && (!w.starts_with('(') || fi + 1 < open_args.len()))
                 {
                     fi += 1;
                     continue;
@@ -23091,7 +23244,9 @@ impl<'a> ParseCtx<'a> {
             // `continue`, or `exec <cmd>`) inside an open group/subshell can short-circuit past a
             // subsequent receipt while still exiting 0 (`( exit 0; <receipt> ) && gh ...`,
             // `( exec true; <receipt> ) && gh ...`, `( trap 'exit 0' EXIT; exit 1; <receipt> )`,
-            // `f() { ( return 0; <receipt> ) && gh ...; }; f`).
+            // `f() { ( return 0; <receipt> ) && gh ...; }; f`,
+            // `case x in x) ( exit 0; <receipt> ) && gh ...;; esac`,
+            // `time ( exit 0; <receipt> ) && gh ...`).
             if !group_taint_stack.is_empty() {
                 let words_abort_group = |words: &[String]| -> bool {
                     let mut idx = 0usize;
@@ -23101,12 +23256,34 @@ impl<'a> ParseCtx<'a> {
                             idx += 2;
                             continue;
                         }
+                        if raw == "case" {
+                            if let Some(in_off) = words[idx + 1..].iter().position(|x| x == "in") {
+                                idx = idx + 1 + in_off + 1;
+                                while idx < words.len() {
+                                    let pw = words[idx].as_str();
+                                    idx += 1;
+                                    if pw.ends_with(')') {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if matches!(raw, "time" | "coproc") {
+                            idx += 1;
+                            while idx < words.len() && matches!(words[idx].as_str(), "-p" | "--") {
+                                idx += 1;
+                            }
+                            continue;
+                        }
                         if (raw.ends_with("()") && raw.len() > 2 && !raw.starts_with('('))
                             || matches!(
                                 raw,
                                 "then" | "else" | "do" | "if" | "elif" | "while" | "until"
                             )
-                            || (raw.ends_with(')') && !raw.starts_with('(') && raw.len() > 1)
+                            || (raw.ends_with(')')
+                                && raw.len() > 1
+                                && (!raw.starts_with('(') || idx + 1 < words.len()))
                         {
                             idx += 1;
                             continue;
@@ -26123,7 +26300,7 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
                         i += 1;
                         continue;
                     }
-                    let (is_inc, eq_inc) = long_opt_prefix(w, "listed-incremental", 4);
+                    let (is_inc, eq_inc) = long_opt_prefix(w, "listed-incremental", 5);
                     if is_inc {
                         if let Some(v) = eq_inc {
                             if !v.is_empty() && v != "-" && !is_ro_safe_sink(&v) {
@@ -27662,6 +27839,73 @@ pub(crate) fn cli_extra_write_targets(head: &str, rest: &[String]) -> Vec<String
         }
         _ => {}
     }
+    if canon_interp(head) == "python" {
+        if let Some(m_idx) = rest.iter().position(|w| w == "-m") {
+            let mod_name = rest.get(m_idx + 1).map(String::as_str).unwrap_or("");
+            let mod_args = rest.get(m_idx + 2..).unwrap_or(&[]);
+            match mod_name {
+                "tarfile" | "zipfile" => {
+                    let mut mi = 0usize;
+                    while mi < mod_args.len() {
+                        let mw = mod_args[mi].as_str();
+                        if matches!(mw, "-c" | "--create") {
+                            if let Some(arc) = mod_args.get(mi + 1) {
+                                if !arc.is_empty() && arc != "-" {
+                                    out.push(arc.clone());
+                                }
+                            }
+                            break;
+                        }
+                        if matches!(mw, "-e" | "--extract") {
+                            // `tarfile -e <arc> [dest]`, `zipfile -e <arc> <dest>`
+                            let dst = mod_args
+                                .get(mi + 2)
+                                .filter(|d| !d.starts_with('-'))
+                                .cloned()
+                                .unwrap_or_else(|| ".".to_string());
+                            out.push(dst);
+                            break;
+                        }
+                        mi += 1;
+                    }
+                }
+                "cProfile" | "profile" => {
+                    let mut mi = 0usize;
+                    while mi < mod_args.len() {
+                        let mw = mod_args[mi].as_str();
+                        if mw == "--" {
+                            break;
+                        }
+                        if matches!(mw, "-o" | "--outfile") && mi + 1 < mod_args.len() {
+                            out.push(mod_args[mi + 1].clone());
+                            mi += 2;
+                            continue;
+                        }
+                        if let Some(dst) = mw.strip_prefix("--outfile=") {
+                            if !dst.is_empty() {
+                                out.push(dst.to_string());
+                            }
+                        } else if let Some(dst) = mw.strip_prefix("-o") {
+                            if !dst.is_empty() && !mw.starts_with("--") {
+                                out.push(dst.to_string());
+                            }
+                        }
+                        mi += 1;
+                    }
+                }
+                "json.tool" => {
+                    let pos: Vec<&String> = mod_args
+                        .iter()
+                        .filter(|w| !w.starts_with('-') || w.as_str() == "-")
+                        .collect();
+                    if pos.len() >= 2 && !pos[1].is_empty() && pos[1] != "-" {
+                        out.push(pos[1].clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     out
 }
 
@@ -27803,6 +28047,85 @@ pub(crate) fn inline_code(head: &str, rest: &[String]) -> Vec<String> {
                 }
                 if takes_next_or_glued.contains(ch) {
                     if key == "python" && ch == 'm' {
+                        let tail_mod: String = chars[idx + 1..].iter().collect();
+                        let (mod_name, mod_args) = if !tail_mod.is_empty() {
+                            (tail_mod, prest.get(i + 1..).unwrap_or(&[]))
+                        } else if i + 1 < prest.len() {
+                            (prest[i + 1].clone(), prest.get(i + 2..).unwrap_or(&[]))
+                        } else {
+                            (String::new(), &[][..])
+                        };
+                        if mod_name == "timeit" {
+                            let mut mi = 0usize;
+                            let mut after_dd = false;
+                            while mi < mod_args.len() {
+                                let mw = mod_args[mi].as_str();
+                                if !after_dd && mw == "--" {
+                                    after_dd = true;
+                                    mi += 1;
+                                    continue;
+                                }
+                                if !after_dd {
+                                    if matches!(mw, "-s" | "--setup") && mi + 1 < mod_args.len() {
+                                        codes.push(mod_args[mi + 1].clone());
+                                        mi += 2;
+                                        continue;
+                                    }
+                                    if let Some(sv) = mw.strip_prefix("--setup=") {
+                                        codes.push(sv.to_string());
+                                        mi += 1;
+                                        continue;
+                                    }
+                                    if let Some(sv) = mw.strip_prefix("-s") {
+                                        if !sv.is_empty() && !mw.starts_with("--") {
+                                            codes.push(sv.to_string());
+                                            mi += 1;
+                                            continue;
+                                        }
+                                    }
+                                    if matches!(
+                                        mw,
+                                        "-n" | "--number" | "-r" | "--repeat" | "-u" | "--unit"
+                                    ) && mi + 1 < mod_args.len()
+                                    {
+                                        mi += 2;
+                                        continue;
+                                    }
+                                    if mw.starts_with('-') {
+                                        mi += 1;
+                                        continue;
+                                    }
+                                }
+                                codes.push(mw.to_string());
+                                mi += 1;
+                            }
+                        } else if mod_name == "pdb" {
+                            let mut mi = 0usize;
+                            while mi < mod_args.len() {
+                                let mw = mod_args[mi].as_str();
+                                if mw == "--" {
+                                    break;
+                                }
+                                if matches!(mw, "-c" | "--command") && mi + 1 < mod_args.len() {
+                                    codes.push(mod_args[mi + 1].clone());
+                                    mi += 2;
+                                    continue;
+                                }
+                                if let Some(cv) = mw.strip_prefix("--command=") {
+                                    codes.push(cv.to_string());
+                                    mi += 1;
+                                    continue;
+                                }
+                                if let Some(cv) = mw.strip_prefix("-c") {
+                                    if !cv.is_empty() && !mw.starts_with("--") {
+                                        codes.push(cv.to_string());
+                                        mi += 1;
+                                        continue;
+                                    }
+                                }
+                                mi += 1;
+                            }
+                        }
                         stop_python = true;
                         break;
                     }
@@ -28485,6 +28808,20 @@ fn code_commands(code: &str) -> Vec<String> {
 fn code_commands_single(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let code_bytes = code.as_bytes();
+    let extract_lits = |s: &str| -> Vec<String> {
+        code_literal_re()
+            .captures_iter(s)
+            .map(|c| {
+                let a = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                let b_s = c.get(2).map(|m| m.as_str()).unwrap_or("");
+                if !a.is_empty() {
+                    unescape_code_literal(a)
+                } else {
+                    unescape_code_literal(b_s)
+                }
+            })
+            .collect()
+    };
     for m in exec_call_re().find_iter(code) {
         if m.start() > 0 {
             let prev = code_bytes[m.start() - 1];
@@ -28492,8 +28829,14 @@ fn code_commands_single(code: &str) -> Vec<String> {
                 continue;
             }
         }
+        let callee = m.as_str().trim_end_matches('(').trim();
         let argtext = call_args(code, m.end() - 1);
         let ab = argtext.as_bytes();
+        // Top-level literal list & `execFileSync("git", ["push", ...])` / `spawnSync("gh", [...])` /
+        // `system("git", "push", ...)` / `Open3.capture2("gh", "pr", "merge", "1")` /
+        // `call_user_func("system", "...")`.
+        let mut flat_items: Vec<String> = Vec::new();
+        let mut saw_bracket_list = false;
         let mut pos = 0;
         while pos < ab.len() {
             let b = ab[pos];
@@ -28509,18 +28852,11 @@ fn code_commands_single(code: &str) -> Vec<String> {
                 }
                 if end == ab.len() || matches!(ab[end], b']' | b')') {
                     let inner = &argtext[pos + 1..end];
-                    let items: Vec<String> = code_literal_re()
-                        .captures_iter(inner)
-                        .map(|c| {
-                            let a = c.get(1).map(|m| m.as_str()).unwrap_or("");
-                            let b_s = c.get(2).map(|m| m.as_str()).unwrap_or("");
-                            if !a.is_empty() {
-                                unescape_code_literal(a)
-                            } else {
-                                unescape_code_literal(b_s)
-                            }
-                        })
-                        .collect();
+                    let items = extract_lits(inner);
+                    if b == b'[' {
+                        saw_bracket_list = true;
+                        flat_items.extend(items.iter().cloned());
+                    }
                     if items.len() > 1 {
                         out.push(shlex_join(&items));
                     }
@@ -28528,7 +28864,90 @@ fn code_commands_single(code: &str) -> Vec<String> {
                     continue;
                 }
             }
+            if b == b'"' || b == b'\'' {
+                let q = b;
+                let start = pos + 1;
+                let mut j = start;
+                while j < ab.len() {
+                    if ab[j] == b'\\' && j + 1 < ab.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if ab[j] == q {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < ab.len() {
+                    let raw_lit = &argtext[start..j];
+                    let val = if q == b'"' {
+                        unescape_code_literal(raw_lit)
+                    } else {
+                        raw_lit.replace("\\'", "'").replace("\\\\", "\\")
+                    };
+                    flat_items.push(val);
+                    pos = j + 1;
+                    continue;
+                }
+            }
             pos += 1;
+        }
+        if matches!(
+            callee,
+            "call_user_func" | "call_user_func_array" | "send" | "__send__" | "public_send"
+        ) {
+            // Support both string first arg (`call_user_func("system", ...)`, `send("system", ...)`)
+            // and Ruby symbol first arg (`send(:system, ...)`).
+            let trimmed_arg = argtext.trim_start();
+            let sym_exec = trimmed_arg.strip_prefix(':').and_then(|rest| {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                matches!(
+                    name.as_str(),
+                    "system" | "exec" | "spawn" | "popen" | "syscall"
+                )
+                .then_some(name)
+            });
+            if sym_exec.is_some() {
+                for cmd_arg in &flat_items {
+                    if !cmd_arg.is_empty() {
+                        out.push(cmd_arg.clone());
+                    }
+                }
+                if flat_items.len() > 1 {
+                    out.push(shlex_join(&flat_items));
+                }
+            } else if let Some(first) = flat_items.first() {
+                let fn_lc = first.trim_start_matches('\\').to_ascii_lowercase();
+                if matches!(
+                    fn_lc.as_str(),
+                    "system"
+                        | "exec"
+                        | "spawn"
+                        | "shell_exec"
+                        | "passthru"
+                        | "popen"
+                        | "proc_open"
+                        | "pcntl_exec"
+                ) {
+                    for cmd_arg in flat_items.get(1..).unwrap_or(&[]) {
+                        if !cmd_arg.is_empty() {
+                            out.push(cmd_arg.clone());
+                        }
+                    }
+                    if flat_items.len() > 2 {
+                        out.push(shlex_join(&flat_items[1..]));
+                    }
+                }
+            }
+            continue;
+        } else if flat_items.len() > 1 {
+            // Handles BOTH `execFileSync("git", ["push", ...])` (`saw_bracket_list`) AND
+            // multi-arg list calls `system("git", "push", ...)`, `Open3.capture2("gh", ...)`.
+            let _ = saw_bracket_list;
+            out.push(shlex_join(&flat_items));
         }
         for lm in code_literal_re().captures_iter(argtext) {
             let val = lm
@@ -28539,6 +28958,44 @@ fn code_commands_single(code: &str) -> Vec<String> {
             out.push(unescape_code_literal(val));
         }
         out.extend(extract_delimited_literals(argtext, false));
+    }
+    // Ruby/Perl pipe `open("|cmd")`, `IO.read("|cmd")`, `IO.readlines("|cmd")`, `IO.foreach("|cmd")`,
+    // and Perl list-pipe `open(my $f, "|-", "sh", "-c", ...)` / `open(my $f, "|cmd")` /
+    // `open(my $f, "cmd|")`.
+    static PIPE_OPEN_CALL_RE: OnceLock<Regex> = OnceLock::new();
+    let pipe_open_re = PIPE_OPEN_CALL_RE.get_or_init(|| {
+        Regex::new(r"\b(?:(?:Kernel|IO|File)\s*(?:\.|::)\s*)?(?:open|read|readlines|foreach)\s*\(")
+            .unwrap()
+    });
+    for m in pipe_open_re.find_iter(code) {
+        let argtext = call_args(code, m.end() - 1);
+        let lits = extract_lits(argtext);
+        let mut li = 0usize;
+        while li < lits.len() {
+            let s = lits[li].as_str();
+            if matches!(s, "|-" | "-|") {
+                let tail = &lits[li + 1..];
+                if !tail.is_empty() {
+                    out.push(shlex_join(tail));
+                    if tail.len() == 1 {
+                        out.push(tail[0].clone());
+                    }
+                }
+                break;
+            }
+            if let Some(cmd) = s.strip_prefix('|') {
+                let t = cmd.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            } else if let Some(cmd) = s.strip_suffix('|') {
+                let t = cmd.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+            li += 1;
+        }
     }
     // Parenthesis-less Ruby/Perl exec calls (`system "rm -rf /"`, `system"rm -rf /"`,
     // `system ":; git push --force origin main"`, `system "rm", "-rf", "/"`, `system q{...}`):
@@ -30702,6 +31159,13 @@ fn stdin_kind(ws: &[String]) -> Option<&'static str> {
         if !has_script {
             return Some("interp");
         }
+    }
+    if key == "python"
+        && ws[1..]
+            .windows(2)
+            .any(|w| w[0] == "-m" && matches!(w[1].as_str(), "pdb" | "code"))
+    {
+        return Some("interp");
     }
     if key != "rake" && inline_flag_letters(key).is_some() && inline_code(head, &ws[1..]).is_empty()
     {
