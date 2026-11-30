@@ -1,7 +1,7 @@
 //! Worktree boundary, lexical normalization, symlink-chain resolution, and glob expansion
 //! for `of-hook` — native Rust port of `runtime/scripts/deny-hook.sh` `L5735-5829` & `L6690-6770`.
 
-use crate::shlex_util::fnmatchcase;
+use crate::guard_rules::{extglob_can_match_leading_dot, segment_glob_matches};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,10 +19,50 @@ const BASH_OUTSIDE_ERR: &str = "deny-hook: this worker may only write inside its
 const GLOB_CAP_ERR: &str =
     "deny-hook: glob write target expands to more than 64 paths; fail-closed.";
 
+/// Normalize host-OS path syntax into forward-slash form (stripping Windows `\\?\` verbatim
+/// prefixes on Windows while leaving Unix filenames untouched).
+pub(crate) fn normalize_host_path(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        let slash = s.replace('\\', "/");
+        if let Some(unc) = slash.strip_prefix("//?/UNC/") {
+            return format!("//{unc}");
+        }
+        if let Some(rest) = slash.strip_prefix("//?/") {
+            return rest.to_string();
+        }
+        slash
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
+fn is_win_drive_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+pub(crate) fn is_abs_path(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if s.starts_with('\\') || is_win_drive_abs(s) {
+            return true;
+        }
+    }
+    false
+}
+
 fn trim_trailing_slashes(s: &str) -> &str {
     let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty() && s.starts_with('/') {
         "/"
+    } else if is_win_drive_abs(s) && trimmed.len() == 2 && s.len() > 2 && s.as_bytes()[2] == b'/' {
+        &s[..3]
     } else {
         trimmed
     }
@@ -33,14 +73,21 @@ pub(crate) fn posix_dirname(s: &str) -> String {
     if s.is_empty() {
         return ".".to_string();
     }
-    let t = trim_trailing_slashes(s);
-    if t == "/" {
-        return "/".to_string();
+    let norm = normalize_host_path(s);
+    let t = trim_trailing_slashes(&norm);
+    if t == "/" || (is_win_drive_abs(t) && (t.len() == 2 || t.len() == 3)) {
+        return t.to_string();
     }
     match t.rfind('/') {
         None => ".".to_string(),
         Some(0) => "/".to_string(),
-        Some(pos) => trim_trailing_slashes(&t[..pos]).to_string(),
+        Some(pos) => {
+            if pos == 2 && is_win_drive_abs(t) {
+                t[..3].to_string()
+            } else {
+                trim_trailing_slashes(&t[..pos]).to_string()
+            }
+        }
     }
 }
 
@@ -49,9 +96,10 @@ pub(crate) fn posix_basename(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let t = trim_trailing_slashes(s);
-    if t == "/" {
-        return "/".to_string();
+    let norm = normalize_host_path(s);
+    let t = trim_trailing_slashes(&norm);
+    if t == "/" || (is_win_drive_abs(t) && (t.len() == 2 || t.len() == 3)) {
+        return t.to_string();
     }
     match t.rfind('/') {
         None => t.to_string(),
@@ -62,22 +110,33 @@ pub(crate) fn posix_basename(s: &str) -> String {
 /// Collapses `.` and `..` lexically into an absolute path without touching the filesystem
 /// or performing any glob expansion on path segments.
 pub fn lexical_abs(path: &str, cwd: &Path) -> PathBuf {
-    let full = if path.starts_with('/') {
-        path.to_string()
-    } else if cwd.is_absolute() {
-        format!("{}/{}", cwd.to_string_lossy(), path)
+    let p_norm = normalize_host_path(path);
+    let c_norm = normalize_host_path(&cwd.to_string_lossy());
+    let full = if is_abs_path(&p_norm) {
+        p_norm
+    } else if cwd.is_absolute() || is_abs_path(&c_norm) {
+        format!("{c_norm}/{p_norm}")
     } else {
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        format!(
-            "{}/{}/{}",
-            base.to_string_lossy(),
-            cwd.to_string_lossy(),
-            path
-        )
+        let b_norm = normalize_host_path(&base.to_string_lossy());
+        format!("{b_norm}/{c_norm}/{p_norm}")
     };
 
+    #[cfg(windows)]
+    let (prefix, rest) = if is_win_drive_abs(&full) {
+        let drive = full.as_bytes()[0].to_ascii_uppercase() as char;
+        let tail = full[2..].trim_start_matches('/');
+        (format!("{drive}:/"), tail)
+    } else if let Some(unc) = full.strip_prefix("//") {
+        ("//".to_string(), unc)
+    } else {
+        ("/".to_string(), full.as_str())
+    };
+    #[cfg(not(windows))]
+    let (prefix, rest) = ("/".to_string(), full.as_str());
+
     let mut segs: Vec<&str> = Vec::new();
-    for seg in full.split('/') {
+    for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -88,9 +147,9 @@ pub fn lexical_abs(path: &str, cwd: &Path) -> PathBuf {
     }
 
     if segs.is_empty() {
-        PathBuf::from("/")
+        PathBuf::from(prefix)
     } else {
-        PathBuf::from(format!("/{}", segs.join("/")))
+        PathBuf::from(format!("{prefix}{}", segs.join("/")))
     }
 }
 
@@ -100,10 +159,12 @@ pub fn resolve_dir(path: &str, cwd: &Path) -> PathBuf {
     if path.is_empty() {
         return PathBuf::new();
     }
-    let mut d = if path.starts_with('/') {
-        path.to_string()
+    let p_norm = normalize_host_path(path);
+    let c_norm = normalize_host_path(&cwd.to_string_lossy());
+    let mut d = if is_abs_path(&p_norm) {
+        p_norm
     } else {
-        format!("{}/{}", cwd.to_string_lossy(), path)
+        format!("{c_norm}/{p_norm}")
     };
 
     let mut tail: Vec<String> = Vec::new();
@@ -117,11 +178,12 @@ pub fn resolve_dir(path: &str, cwd: &Path) -> PathBuf {
     }
 
     let real_base = fs::canonicalize(&d).unwrap_or_else(|_| PathBuf::from(&d));
+    let real_norm = normalize_host_path(&real_base.to_string_lossy());
     if tail.is_empty() {
-        lexical_abs(&real_base.to_string_lossy(), cwd)
+        lexical_abs(&real_norm, cwd)
     } else {
         tail.reverse();
-        let joined = format!("{}/{}", real_base.to_string_lossy(), tail.join("/"));
+        let joined = format!("{real_norm}/{}", tail.join("/"));
         lexical_abs(&joined, cwd)
     }
 }
@@ -134,11 +196,13 @@ pub fn resolve_target(path: &str, cwd: &Path) -> Result<PathBuf, String> {
     let mut hops = 0usize;
 
     while !resolved.as_os_str().is_empty() {
-        let candidate_str = if resolved == Path::new("/") {
-            format!("/{base}")
-        } else {
-            format!("{}/{base}", resolved.to_string_lossy())
-        };
+        let res_str = normalize_host_path(&resolved.to_string_lossy());
+        let candidate_str =
+            if res_str == "/" || (is_win_drive_abs(&res_str) && res_str.ends_with('/')) {
+                format!("{res_str}{base}")
+            } else {
+                format!("{res_str}/{base}")
+            };
         let is_link = fs::symlink_metadata(&candidate_str)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
@@ -150,22 +214,39 @@ pub fn resolve_target(path: &str, cwd: &Path) -> Result<PathBuf, String> {
             return Err(SYMLINK_CYCLE_ERR.to_string());
         }
         let tgt = match fs::read_link(&candidate_str) {
-            Ok(t) => t.to_string_lossy().into_owned(),
+            Ok(t) => normalize_host_path(&t.to_string_lossy()),
             Err(_) => break,
         };
         if tgt.is_empty() {
             break;
         }
         let tgt_dir = posix_dirname(&tgt);
-        resolved = if tgt.starts_with('/') {
+        resolved = if is_abs_path(&tgt) {
             resolve_dir(&tgt_dir, cwd)
         } else {
-            resolve_dir(&format!("{}/{tgt_dir}", resolved.to_string_lossy()), cwd)
+            resolve_dir(&format!("{res_str}/{tgt_dir}"), cwd)
         };
         base = posix_basename(&tgt);
     }
 
     Ok(resolved)
+}
+
+fn path_within_bound(real: &Path, bound_norm: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let r = normalize_host_path(&real.to_string_lossy())
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let b = normalize_host_path(&bound_norm.to_string_lossy())
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        r == b || r.starts_with(&format!("{b}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        real == bound_norm || real.starts_with(bound_norm)
+    }
 }
 
 /// Verifies a file-tool write target resolves inside `bound` (exact path component prefix).
@@ -174,11 +255,12 @@ pub fn check_edit_target(target: &str, bound: Option<&Path>, cwd: &Path) -> Resu
         return Ok(());
     };
     let bound_real = fs::canonicalize(bound).unwrap_or_else(|_| bound.to_path_buf());
+    let bound_norm = lexical_abs(&normalize_host_path(&bound_real.to_string_lossy()), cwd);
     let real = resolve_target(target, cwd)?;
     if real.as_os_str().is_empty() {
         return Err(UNRESOLVABLE_ERR.to_string());
     }
-    if real == bound_real || real.starts_with(&bound_real) {
+    if path_within_bound(&real, &bound_norm) {
         Ok(())
     } else {
         Err(EDIT_OUTSIDE_ERR.to_string())
@@ -205,7 +287,14 @@ fn is_allowed_dev_target(target: &str) -> bool {
 }
 
 fn has_glob_meta(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('[')
+    s.contains('*')
+        || s.contains('?')
+        || s.contains('[')
+        || s.contains("@(")
+        || s.contains("+(")
+        || s.contains("*(")
+        || s.contains("?(")
+        || s.contains("!(")
 }
 
 fn expand_glob_dfs(
@@ -261,10 +350,10 @@ fn expand_glob_dfs(
     names.sort();
 
     for name in names {
-        if name.starts_with('.') && !seg.starts_with('.') {
+        if name.starts_with('.') && !seg.starts_with('.') && !extglob_can_match_leading_dot(seg) {
             continue;
         }
-        if fnmatchcase(&name, seg) {
+        if segment_glob_matches(&name, seg) {
             let next = dir.join(&name);
             expand_glob_dfs(&next, rest, trailing_slash, visits, out)?;
         }
@@ -273,8 +362,9 @@ fn expand_glob_dfs(
 }
 
 fn expand_glob_from(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
-    let trailing_slash = pattern.len() > 1 && pattern.ends_with('/');
-    let segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let norm = normalize_host_path(pattern);
+    let trailing_slash = norm.len() > 1 && norm.ends_with('/');
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     if segs.iter().filter(|s| has_glob_meta(s)).count() > MAX_GLOB_META_SEGS {
         return Err(GLOB_CAP_ERR.to_string());
     }
@@ -285,7 +375,15 @@ fn expand_glob_from(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> 
 }
 
 fn expand_glob_abs(pattern: &str) -> Result<Vec<PathBuf>, String> {
-    expand_glob_from(Path::new("/"), pattern)
+    let norm = normalize_host_path(pattern);
+    #[cfg(windows)]
+    if is_win_drive_abs(&norm) {
+        let drive = norm.as_bytes()[0].to_ascii_uppercase() as char;
+        let root = format!("{drive}:/");
+        let tail = norm[2..].trim_start_matches('/');
+        return expand_glob_from(Path::new(&root), tail);
+    }
+    expand_glob_from(Path::new("/"), &norm)
 }
 
 fn check_bash_single(target: &str, bound: &Path, cwd: &Path) -> Result<(), String> {
@@ -310,37 +408,40 @@ pub fn check_bash_write_target(
     let Some(bound) = bound else {
         return Ok(());
     };
-    if !target.starts_with('/') {
-        if target.is_empty() || target == "-" {
+    let target_norm = normalize_host_path(target);
+    if !is_abs_path(&target_norm) {
+        if target_norm.is_empty() || target_norm == "-" {
             return Ok(());
         }
         let bound_real = fs::canonicalize(bound).unwrap_or_else(|_| bound.to_path_buf());
+        let bound_norm = lexical_abs(&normalize_host_path(&bound_real.to_string_lossy()), cwd);
         let cwd_real = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let eff_cwd = if cwd_real == bound_real || cwd_real.starts_with(&bound_real) {
+        let cwd_norm = lexical_abs(&normalize_host_path(&cwd_real.to_string_lossy()), cwd);
+        let eff_cwd = if path_within_bound(&cwd_norm, &bound_norm) {
             cwd
         } else {
             bound
         };
-        if has_glob_meta(target) {
-            let matches = expand_glob_from(eff_cwd, target)?;
+        if has_glob_meta(&target_norm) {
+            let matches = expand_glob_from(eff_cwd, &target_norm)?;
             for m in &matches {
                 let ms = m.to_string_lossy();
                 check_bash_single(&ms, bound, eff_cwd)?;
             }
         }
-        return check_bash_single(target, bound, eff_cwd);
+        return check_bash_single(&target_norm, bound, eff_cwd);
     }
-    if has_glob_meta(target) {
-        let matches = expand_glob_abs(target)?;
+    if has_glob_meta(&target_norm) {
+        let matches = expand_glob_abs(&target_norm)?;
         for m in &matches {
             let ms = m.to_string_lossy();
-            if ms.as_ref() == target {
+            if ms.as_ref() == target_norm {
                 continue;
             }
             check_bash_single(&ms, bound, cwd)?;
         }
     }
-    check_bash_single(target, bound, cwd)
+    check_bash_single(&target_norm, bound, cwd)
 }
 
 #[cfg(test)]
