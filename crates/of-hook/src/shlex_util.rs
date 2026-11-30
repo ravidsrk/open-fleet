@@ -1373,6 +1373,75 @@ pub fn split_segments(cmd: &str) -> Vec<(String, String)> {
             i = j;
             continue;
         }
+        if matches!(ch, '@' | '+' | '*' | '?' | '!')
+            && i + 1 < n
+            && chars[i + 1] == '('
+            && !cur.trim().is_empty()
+            && (ch != '!'
+                || !cur.split_whitespace().last().is_some_and(|w| {
+                    matches!(
+                        w,
+                        "if" | "elif"
+                            | "while"
+                            | "until"
+                            | "then"
+                            | "else"
+                            | "do"
+                            | "!"
+                            | "{"
+                            | "("
+                    )
+                }))
+        {
+            // Keep balanced Bash extglob patterns (`@(.claude|foo)`, `+(a|b)`, `?(a|b)`, `*(a|b)`,
+            // `!(a|b)`) intact in argument position so internal `|` alternation is never split into
+            // a shell pipeline.
+            let mut d = 1usize;
+            let mut j = i + 2;
+            let mut q: Option<char> = None;
+            let mut in_bracket = false;
+            let mut valid = true;
+            while j < n && d > 0 {
+                let c = chars[j];
+                if let Some(qc) = q {
+                    if c == '\\' && qc == DQ && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if c == qc {
+                        q = None;
+                    }
+                } else if c == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                } else if in_bracket {
+                    if c == ']' {
+                        in_bracket = false;
+                    }
+                } else if c == SQ || c == DQ {
+                    q = Some(c);
+                } else if c == '[' {
+                    in_bracket = true;
+                } else if c == '(' {
+                    d += 1;
+                } else if c == ')' {
+                    d -= 1;
+                } else if matches!(c, '\n' | ';' | '&') {
+                    valid = false;
+                    break;
+                }
+                j += 1;
+            }
+            if valid && d == 0 {
+                sep_run.clear();
+                for &c in &chars[i..j] {
+                    cur.push(c);
+                }
+                word_start = false;
+                i = j;
+                continue;
+            }
+        }
         if matches!(ch, ';' | '|' | '&' | '\n') {
             if !cur.is_empty() {
                 segs.push((cur_join.clone(), std::mem::take(&mut cur)));

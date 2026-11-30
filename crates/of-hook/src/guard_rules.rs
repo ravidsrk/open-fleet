@@ -456,15 +456,137 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
             }
         }
     }
-    let mut vcwd = cfg.cwd.to_string_lossy().into_owned();
+    let mut vcwd = crate::path_guard::normalize_host_path(&cfg.cwd.to_string_lossy());
+    let mut vstack: Vec<String> = Vec::new();
+    let mut vvars: HashMap<String, String> = HashMap::new();
+    let mut vcdable_vars = false;
+    let mut vautocd = false;
     let mut vlost = false;
     for (args, writes) in &parsed.guard_segs {
-        if let Some(cd) = cd_target(args) {
+        let (seg_assigns, seg_ws) = shlex_util::command_words_with_assigns(args);
+        for a in &seg_assigns {
+            if let Some((k, v)) = a.split_once('=') {
+                if !k.is_empty() && !v.contains(['$', '`']) {
+                    vvars.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        let seg_head = seg_ws.first().map(String::as_str).unwrap_or("");
+        if matches!(
+            seg_head,
+            "declare" | "typeset" | "export" | "local" | "readonly"
+        ) {
+            for tok in seg_ws.get(1..).unwrap_or(&[]) {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if !k.is_empty() && !k.starts_with('-') && !v.contains(['$', '`']) {
+                        vvars.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+        if seg_head == "shopt" {
+            let mut set_s = false;
+            for tok in seg_ws.get(1..).unwrap_or(&[]) {
+                if tok.starts_with('-') && tok.len() > 1 && !tok.starts_with("--") {
+                    if tok[1..].contains('s') {
+                        set_s = true;
+                    }
+                } else if set_s {
+                    if tok == "cdable_vars" {
+                        vcdable_vars = true;
+                    } else if tok == "autocd" {
+                        vautocd = true;
+                    }
+                }
+            }
+        } else {
+            for pair in seg_ws.windows(2) {
+                if pair[0] == "-O" {
+                    if pair[1] == "cdable_vars" {
+                        vcdable_vars = true;
+                    } else if pair[1] == "autocd" {
+                        vautocd = true;
+                    }
+                }
+            }
+        }
+        if seg_head == "popd" {
+            let has_index = seg_ws
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.starts_with('+') || (w.starts_with('-') && w != "-n"));
+            if has_index {
+                vlost = true;
+            } else if let Some(prev) = vstack.pop() {
+                vcwd = prev;
+            } else {
+                vlost = true;
+            }
+        } else if let Some(cd) = cd_target(args) {
+            let is_pushd = seg_head == "pushd";
             if cd == "?" {
                 vlost = true;
+            } else if is_pushd
+                && seg_ws[1..]
+                    .iter()
+                    .all(|w| w.starts_with('-') && w.as_str() != "-")
+            {
+                if let Some(top) = vstack.last_mut() {
+                    std::mem::swap(&mut vcwd, top);
+                } else {
+                    vlost = true;
+                }
             } else {
-                let expanded = expand_tilde(&cd, &cfg.home);
+                let resolved_cd = if !is_pushd && vcdable_vars && !cd.contains('/') {
+                    let direct = posix_normpath(&posix_join(&vcwd, &expand_tilde(&cd, &cfg.home)));
+                    if !Path::new(&direct).is_dir() {
+                        vvars.get(&cd).cloned().unwrap_or(cd)
+                    } else {
+                        cd
+                    }
+                } else {
+                    cd
+                };
+                let expanded = expand_tilde(&resolved_cd, &cfg.home);
+                if is_pushd {
+                    vstack.push(vcwd.clone());
+                }
                 vcwd = posix_normpath(&posix_join(&vcwd, &expanded));
+            }
+        } else if vautocd && seg_assigns.is_empty() && seg_ws.len() == 1 {
+            let w = seg_ws[0].as_str();
+            let not_kw = !w.is_empty()
+                && !w.starts_with('-')
+                && !matches!(
+                    w,
+                    "true"
+                        | "false"
+                        | ":"
+                        | "pwd"
+                        | "ls"
+                        | "exit"
+                        | "return"
+                        | "break"
+                        | "continue"
+                        | "fi"
+                        | "done"
+                        | "esac"
+                        | "then"
+                        | "else"
+                        | "elif"
+                        | "do"
+                        | "{"
+                        | "}"
+                        | "("
+                        | ")"
+                );
+            if not_kw && !w.contains(['$', '`', '*', '?', '[']) {
+                let expanded = expand_tilde(w, &cfg.home);
+                let cand = posix_normpath(&posix_join(&vcwd, &expanded));
+                if w.contains('/') || w.starts_with('.') || Path::new(&cand).is_dir() {
+                    vcwd = cand;
+                }
             }
         }
         let mut targets: Vec<(String, bool)> = writes.iter().map(|w| (w.clone(), false)).collect();
@@ -1087,7 +1209,7 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
             }
             if let Some(tail) = sw
                 .strip_prefix("--config=")
-                .or_else(|| (sw.starts_with("-c") && sw.len() > 2).then_some(&sw[2..]))
+                .or_else(|| sw.strip_prefix("-c").filter(|t| !t.is_empty()))
             {
                 let (k, v) = match tail.split_once('=') {
                     Some((k, v)) => (k, Some(v)),
@@ -1098,6 +1220,29 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
                 }
             }
             sj += 1;
+        }
+    }
+    if matches!(
+        sub_name,
+        "clone" | "fetch" | "pull" | "ls-remote" | "archive"
+    ) {
+        for sw in sub.get(1..).unwrap_or(&[]) {
+            let sw = sw.as_str();
+            if sw == "--" {
+                break;
+            }
+            let opt_name = sw.split_once('=').map_or(sw, |(k, _)| k);
+            let is_upload_pack = (opt_name.len() >= 5 && "--upload-pack".starts_with(opt_name))
+                || (sub_name == "clone"
+                    && (sw == "-u" || (sw.starts_with("-u") && !sw.starts_with("--"))));
+            let is_archive_exec =
+                sub_name == "archive" && (sw == "--exec" || sw.starts_with("--exec="));
+            if is_upload_pack || is_archive_exec {
+                return Some(
+                    "git subcommand specifies arbitrary pack/remote helper command execution"
+                        .to_string(),
+                );
+            }
         }
     }
     if sub_name != "config" {
@@ -1274,7 +1419,68 @@ fn extglob_segment_to_regex(pat: &str, depth: usize) -> Option<String> {
     Some(out)
 }
 
-fn segment_glob_matches(sample: &str, pat: &str) -> bool {
+pub(crate) fn extglob_can_match_leading_dot(pat: &str) -> bool {
+    fn inner(pat: &str, depth: usize) -> bool {
+        if depth > 16 || pat.is_empty() {
+            return false;
+        }
+        if pat.starts_with('.') || pat.starts_with("\\.") {
+            return true;
+        }
+        let b = pat.as_bytes();
+        if b.len() < 3 || b[1] != b'(' || !matches!(b[0], b'@' | b'+' | b'?' | b'*') {
+            return false;
+        }
+        let can_be_empty = matches!(b[0], b'?' | b'*');
+        let mut pdepth = 1usize;
+        let mut in_bracket = false;
+        let mut i = 2usize;
+        let mut alt_start = 2usize;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if in_bracket {
+                if b[i] == b']' {
+                    in_bracket = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b'[' => in_bracket = true,
+                b'(' => pdepth += 1,
+                b')' => {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        let alt = &pat[alt_start..i];
+                        if inner(alt, depth + 1) {
+                            return true;
+                        }
+                        if can_be_empty && inner(&pat[i + 1..], depth + 1) {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                b'|' if pdepth == 1 => {
+                    let alt = &pat[alt_start..i];
+                    if inner(alt, depth + 1) {
+                        return true;
+                    }
+                    alt_start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+    inner(pat, 0)
+}
+
+pub(crate) fn segment_glob_matches(sample: &str, pat: &str) -> bool {
     if shlex_util::fnmatchcase(sample, pat) {
         return true;
     }
@@ -1332,7 +1538,11 @@ fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool, dotglo
                 continue;
             }
             let g = sample_segs[j - 1];
-            if !dotglob && g.starts_with('.') && !o.starts_with('.') {
+            if !dotglob
+                && g.starts_with('.')
+                && !o.starts_with('.')
+                && !extglob_can_match_leading_dot(o)
+            {
                 continue;
             }
             if segment_glob_matches(g, o) {
