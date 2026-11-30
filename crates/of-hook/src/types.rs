@@ -13,6 +13,9 @@ pub const UNSPLIT_SENTINEL: &str = "\x00UNSPLIT";
 /// Private-use sentinel representing a quoted newline inside token values.
 pub const QNL: char = '\u{E000}';
 
+/// Private-use sentinel representing a literal carriage return (`\r`, 0x0D) inside token values.
+pub const QCR: char = '\u{E001}';
+
 pub fn truthy_opt(v: Option<&str>) -> bool {
     matches!(v, Some(s) if !s.is_empty() && s != "0")
 }
@@ -316,6 +319,7 @@ pub struct ParsedPayload {
     pub unreceipted_egress: bool,
     pub rline: String,
     pub ro_write_kind: Option<RoWriteKind>,
+    pub dotglob_active: bool,
     pub payload_json: Value,
 }
 

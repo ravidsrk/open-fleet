@@ -168,7 +168,8 @@ const WHOLE_TREE: &[&str] = &[".", "./", "./*", "*", ":/", ":/*", ":(top)", ":(t
 const RUNNERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh",
     "source", ".", "eval", "perl", "ruby", "node", "nodejs", "deno", "bun", "php", "pwsh", "awk",
-    "gawk", "mawk", "nawk",
+    "gawk", "mawk", "nawk", "tclsh", "wish", "expect", "guile", "racket", "Rscript", "julia",
+    "octave", "gnuplot", "dc", "lua", "luajit", "erb", "irb", "rake", "jshell",
 ];
 
 const DIR_LONGS: &[&str] = &["--directory", "--cd", "--chdir"];
@@ -294,15 +295,105 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
         if let Some(why) = awk_program_file(&view.words) {
             report.hard_denies.push(why);
         }
+        if view.words.first().is_some_and(|w| cmd_base(w) == "cmake")
+            && view
+                .words
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w == "-P" || (w.starts_with("-P") && w.len() > 2))
+        {
+            report.hard_denies.push(
+                "cmake -P runs an external CMake script this hook cannot statically verify; run standard build/test commands instead."
+                    .to_string(),
+            );
+        }
     }
     let mut exported_assigns: Vec<String> = Vec::new();
     let mut shell_vars: HashMap<String, String> = HashMap::new();
+    let mut allexport = false;
     for view in &parsed.all_views {
+        if let Some(first) = view.words.first() {
+            let head = cmd_base(first);
+            if head == "set" {
+                let mut si = 1usize;
+                while si < view.words.len() {
+                    let sw = view.words[si].as_str();
+                    if matches!(sw, "--" | "-" | "+") {
+                        break;
+                    }
+                    if sw == "-o" {
+                        if view.words.get(si + 1).map(String::as_str) == Some("allexport") {
+                            allexport = true;
+                        }
+                        si += 2;
+                        continue;
+                    }
+                    if sw == "+o" {
+                        if view.words.get(si + 1).map(String::as_str) == Some("allexport") {
+                            allexport = false;
+                        }
+                        si += 2;
+                        continue;
+                    }
+                    if sw.starts_with('-') && sw.len() > 1 {
+                        if sw[1..].contains('a') {
+                            allexport = true;
+                        }
+                        si += 1 + sw[1..].bytes().filter(|&b| b == b'o').count();
+                        continue;
+                    }
+                    if sw.starts_with('+') && sw.len() > 1 {
+                        if sw[1..].contains('a') {
+                            allexport = false;
+                        }
+                        si += 1 + sw[1..].bytes().filter(|&b| b == b'o').count();
+                        continue;
+                    }
+                    break;
+                }
+            } else if head == "shopt" {
+                let mut has_o = false;
+                let mut has_s = false;
+                let mut has_u = false;
+                let mut mentions_allexport = false;
+                let mut after_dd = false;
+                for sw in &view.words[1..] {
+                    if !after_dd && sw == "--" {
+                        after_dd = true;
+                        continue;
+                    }
+                    if !after_dd && sw.starts_with('-') && !sw.starts_with("--") && sw.len() > 1 {
+                        if sw[1..].contains('o') {
+                            has_o = true;
+                        }
+                        if sw[1..].contains('s') {
+                            has_s = true;
+                        }
+                        if sw[1..].contains('u') {
+                            has_u = true;
+                        }
+                    } else if sw == "allexport" {
+                        mentions_allexport = true;
+                    }
+                }
+                if has_o && mentions_allexport {
+                    if has_s {
+                        allexport = true;
+                    } else if has_u {
+                        allexport = false;
+                    }
+                }
+            }
+        }
         if view.words.is_empty() {
             for a in &view.assigns {
                 if let Some((k, v)) = a.split_once('=') {
                     let k_clean = k.strip_suffix('+').unwrap_or(k);
                     shell_vars.insert(k_clean.to_string(), v.to_string());
+                    if allexport {
+                        exported_assigns.push(format!("{k_clean}={v}"));
+                    }
                 }
             }
         } else if view
@@ -315,6 +406,9 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
                     if let Some((k, v)) = w.split_once('=') {
                         let k_clean = k.strip_suffix('+').unwrap_or(k);
                         shell_vars.insert(k_clean.to_string(), v.to_string());
+                        if allexport {
+                            exported_assigns.push(format!("{k_clean}={v}"));
+                        }
                     }
                 }
             }
@@ -331,18 +425,24 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
     }
 
     // --- G: Self-guard ---
+    let dotglob = parsed.dotglob_active;
     if matches!(
         parsed.norm_tool.as_str(),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
     ) {
         for p in &parsed.target_paths {
-            if guarded(p, false, None, cfg) {
+            if guarded_opts(p, false, None, cfg, dotglob) {
                 report.guard_hits.push(p.clone());
             }
         }
     }
     for p in &parsed.heredoc_targets {
-        if guarded(p, false, None, cfg) {
+        if guarded_opts(p, false, None, cfg, dotglob) {
+            report.guard_hits.push(p.clone());
+        }
+    }
+    for p in &parsed.w_records {
+        if guarded_opts(p, false, None, cfg, dotglob) {
             report.guard_hits.push(p.clone());
         }
     }
@@ -350,29 +450,153 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
     for code in &parsed.fed_interp {
         if seen_interp.insert(code.as_str()) {
             for (p, deleting) in code_guard_targets(code, 0, cfg) {
-                if guarded(&p, deleting, None, cfg) {
+                if guarded_opts(&p, deleting, None, cfg, dotglob) {
                     report.guard_hits.push(p);
                 }
             }
         }
     }
-    let mut vcwd = cfg.cwd.to_string_lossy().into_owned();
+    let mut vcwd = crate::path_guard::normalize_host_path(&cfg.cwd.to_string_lossy());
+    let mut vstack: Vec<String> = Vec::new();
+    let mut vvars: HashMap<String, String> = HashMap::new();
+    let mut vcdable_vars = false;
+    let mut vautocd = false;
     let mut vlost = false;
     for (args, writes) in &parsed.guard_segs {
-        if let Some(cd) = cd_target(args) {
-            if cd == "?" {
-                vlost = true;
-            } else {
-                let expanded = expand_tilde(&cd, &cfg.home);
-                vcwd = posix_normpath(&posix_join(&vcwd, &expanded));
+        let (seg_assigns, seg_ws) = shlex_util::command_words_with_assigns(args);
+        for a in &seg_assigns {
+            if let Some((k, v)) = a.split_once('=') {
+                if !k.is_empty() && !v.contains(['$', '`']) {
+                    vvars.insert(k.to_string(), v.to_string());
+                }
             }
         }
+        let seg_head = seg_ws.first().map(String::as_str).unwrap_or("");
+        if matches!(
+            seg_head,
+            "declare" | "typeset" | "export" | "local" | "readonly"
+        ) {
+            for tok in seg_ws.get(1..).unwrap_or(&[]) {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if !k.is_empty() && !k.starts_with('-') && !v.contains(['$', '`']) {
+                        vvars.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+        if seg_head == "shopt" {
+            let mut set_s = false;
+            for tok in seg_ws.get(1..).unwrap_or(&[]) {
+                if tok.starts_with('-') && tok.len() > 1 && !tok.starts_with("--") {
+                    if tok[1..].contains('s') {
+                        set_s = true;
+                    }
+                } else if set_s {
+                    if tok == "cdable_vars" {
+                        vcdable_vars = true;
+                    } else if tok == "autocd" {
+                        vautocd = true;
+                    }
+                }
+            }
+        } else {
+            for pair in seg_ws.windows(2) {
+                if pair[0] == "-O" {
+                    if pair[1] == "cdable_vars" {
+                        vcdable_vars = true;
+                    } else if pair[1] == "autocd" {
+                        vautocd = true;
+                    }
+                }
+            }
+        }
+        if seg_head == "popd" {
+            let has_index = seg_ws
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.starts_with('+') || (w.starts_with('-') && w != "-n"));
+            if has_index {
+                vlost = true;
+            } else if let Some(prev) = vstack.pop() {
+                vcwd = prev;
+            } else {
+                vlost = true;
+            }
+        } else if let Some(cd) = cd_target(args) {
+            let is_pushd = seg_head == "pushd";
+            if cd == "?" {
+                vlost = true;
+            } else if is_pushd
+                && seg_ws[1..]
+                    .iter()
+                    .all(|w| w.starts_with('-') && w.as_str() != "-")
+            {
+                if let Some(top) = vstack.last_mut() {
+                    std::mem::swap(&mut vcwd, top);
+                } else {
+                    vlost = true;
+                }
+            } else {
+                let resolved_cd = if !is_pushd && vcdable_vars && !cd.contains('/') {
+                    let direct = posix_normpath(&posix_join(&vcwd, &expand_tilde(&cd, &cfg.home)));
+                    if !Path::new(&direct).is_dir() {
+                        vvars.get(&cd).cloned().unwrap_or(cd)
+                    } else {
+                        cd
+                    }
+                } else {
+                    cd
+                };
+                let expanded = expand_tilde(&resolved_cd, &cfg.home);
+                if is_pushd {
+                    vstack.push(vcwd.clone());
+                }
+                vcwd = posix_normpath(&posix_join(&vcwd, &expanded));
+            }
+        } else if vautocd && seg_assigns.is_empty() && seg_ws.len() == 1 {
+            let w = seg_ws[0].as_str();
+            let not_kw = !w.is_empty()
+                && !w.starts_with('-')
+                && !matches!(
+                    w,
+                    "true"
+                        | "false"
+                        | ":"
+                        | "pwd"
+                        | "ls"
+                        | "exit"
+                        | "return"
+                        | "break"
+                        | "continue"
+                        | "fi"
+                        | "done"
+                        | "esac"
+                        | "then"
+                        | "else"
+                        | "elif"
+                        | "do"
+                        | "{"
+                        | "}"
+                        | "("
+                        | ")"
+                );
+            if not_kw && !w.contains(['$', '`', '*', '?', '[']) {
+                let expanded = expand_tilde(w, &cfg.home);
+                let cand = posix_normpath(&posix_join(&vcwd, &expanded));
+                if w.contains('/') || w.starts_with('.') || Path::new(&cand).is_dir() {
+                    vcwd = cand;
+                }
+            }
+        }
+        let seg_chdir_dynamic = shell_parse::extract_env_chdir(args)
+            .is_some_and(|d| d.contains(['$', '`', '*', '?', '[']));
         let mut targets: Vec<(String, bool)> = writes.iter().map(|w| (w.clone(), false)).collect();
         targets.extend(guard_targets(args, 0, cfg));
         for (p, deleting) in targets {
-            let hit = guarded(&p, deleting, None, cfg)
-                || guarded(&p, deleting, Some(&vcwd), cfg)
-                || (vlost
+            let hit = guarded_opts(&p, deleting, None, cfg, dotglob)
+                || guarded_opts(&p, deleting, Some(&vcwd), cfg, dotglob)
+                || ((vlost || seg_chdir_dynamic)
                     && !p.starts_with(['/', '~'])
                     && GUARD_BASENAMES.contains(&posix_basename(p.trim_end_matches('/'))));
             if hit {
@@ -388,7 +612,7 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
                 view.writes.iter().map(|w| (w.clone(), false)).collect();
             targets.extend(guard_targets(&view.words, 1, cfg));
             for (p, deleting) in targets {
-                if guarded(&p, deleting, None, cfg) {
+                if guarded_opts(&p, deleting, None, cfg, dotglob) {
                     report.guard_hits.push(p);
                 }
             }
@@ -406,7 +630,7 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
             writes
         };
         for p in body_writes {
-            if guarded(&p, false, None, cfg) {
+            if guarded_opts(&p, false, None, cfg, dotglob) {
                 report.guard_hits.push(p);
             }
         }
@@ -723,7 +947,7 @@ fn count_unquoted_delims(seg: &str, open: char, close: char) -> (usize, usize) {
 fn function_proxy_refusal(parsed: &ParsedPayload) -> Option<String> {
     let mut defined_funcs: BTreeSet<String> = BTreeSet::new();
 
-    for part in &parsed.parts {
+    for part in parsed.parts.iter().chain(parsed.body_texts.iter()) {
         let mut active_func: Option<(String, char, char, usize)> = None;
         for (_join, seg) in shlex_util::split_segments(part) {
             let (args, _writes) = shlex_util::tokenize_seg(&seg);
@@ -965,7 +1189,130 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
         }
     }
     let sub = rest.get(i..).unwrap_or(&[]);
-    if sub.first().map(String::as_str) != Some("config") {
+    let sub_name = sub.first().map(String::as_str).unwrap_or("");
+    if matches!(sub_name, "clone" | "init" | "submodule" | "worktree") {
+        let mut sj = 1usize;
+        while sj < sub.len() {
+            let sw = sub[sj].as_str();
+            if sw == "--" {
+                break;
+            }
+            if matches!(sw, "-c" | "--config") && sj + 1 < sub.len() {
+                let next = sub[sj + 1].as_str();
+                let (k, v) = match next.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (next, None),
+                };
+                if let Some(why) = git_config_key_reason(k, v, true) {
+                    return Some(why);
+                }
+                sj += 2;
+                continue;
+            }
+            if let Some(tail) = sw
+                .strip_prefix("--config=")
+                .or_else(|| sw.strip_prefix("-c").filter(|t| !t.is_empty()))
+            {
+                let (k, v) = match tail.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (tail, None),
+                };
+                if let Some(why) = git_config_key_reason(k, v, true) {
+                    return Some(why);
+                }
+            }
+            sj += 1;
+        }
+    }
+    if matches!(
+        sub_name,
+        "clone" | "fetch" | "pull" | "ls-remote" | "archive"
+    ) {
+        for sw in sub.get(1..).unwrap_or(&[]) {
+            let sw = sw.as_str();
+            if sw == "--" {
+                break;
+            }
+            let opt_name = sw.split_once('=').map_or(sw, |(k, _)| k);
+            let is_upload_pack = (opt_name.len() >= 5 && "--upload-pack".starts_with(opt_name))
+                || (sub_name == "clone"
+                    && (sw == "-u" || (sw.starts_with("-u") && !sw.starts_with("--"))));
+            let is_archive_exec =
+                sub_name == "archive" && (sw == "--exec" || sw.starts_with("--exec="));
+            if is_upload_pack || is_archive_exec {
+                return Some(
+                    "git subcommand specifies arbitrary pack/remote helper command execution"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if sub_name == "grep" {
+        let mut gi = 1usize;
+        while gi < sub.len() {
+            let sw = sub[gi].as_str();
+            if sw == "--" {
+                break;
+            }
+            if matches!(
+                sw,
+                "-e" | "-f"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "--max-depth"
+                    | "--threads"
+                    | "--parent-basename"
+            ) && gi + 1 < sub.len()
+            {
+                gi += 2;
+                continue;
+            }
+            let opt_name = sw.split_once('=').map_or(sw, |(k, _)| k);
+            let short_has_open = sw.starts_with('-')
+                && !sw.starts_with("--")
+                && sw[1..]
+                    .chars()
+                    .take_while(|c| !matches!(c, 'e' | 'f' | 'A' | 'B' | 'C' | 'm'))
+                    .any(|c| c == 'O');
+            let is_open_pager = (opt_name.len() >= 4
+                && "--open-files-in-pager".starts_with(opt_name))
+                || short_has_open;
+            if is_open_pager {
+                return Some(
+                    "git grep --open-files-in-pager/-O arbitrary command execution is refused"
+                        .to_string(),
+                );
+            }
+            gi += 1;
+        }
+    }
+    if sub_name == "difftool" {
+        let mut di = 1usize;
+        while di < sub.len() {
+            let sw = sub[di].as_str();
+            if sw == "--" {
+                break;
+            }
+            if matches!(sw, "-t" | "--tool") && di + 1 < sub.len() {
+                di += 2;
+                continue;
+            }
+            let opt_name = sw.split_once('=').map_or(sw, |(k, _)| k);
+            let short_has_x = sw.starts_with('-')
+                && !sw.starts_with("--")
+                && sw[1..].chars().take_while(|c| *c != 't').any(|c| c == 'x');
+            let is_extcmd =
+                (opt_name.len() >= 4 && "--extcmd".starts_with(opt_name)) || short_has_x;
+            if is_extcmd {
+                return Some(
+                    "git difftool --extcmd/-x arbitrary command execution is refused".to_string(),
+                );
+            }
+            di += 1;
+        }
+    }
+    if sub_name != "config" {
         return None;
     }
     let mut operands: Vec<&str> = Vec::new();
@@ -1009,19 +1356,272 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
 // Self-guard (G)
 // -----------------------------------------------------------------------------
 
-fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool) -> bool {
-    if op_segs.len() > sample_segs.len() || (!prefix_ok && op_segs.len() != sample_segs.len()) {
-        return false;
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[']) || s.contains("@(") || s.contains("+(") || s.contains("!(")
+}
+
+/// Convert a Bash glob/extglob pattern segment into a case-insensitive regex matching a target
+/// segment, supporting `nocaseglob` (`.CLAU[D]E`) and `extglob` (`@(a|b)`, `+(...)`, `*(...)`,
+/// `?(...)`, `!(...)`). Negated `!(...)` is conservatively matched as `.*` so guard names are
+/// never bypassed.
+fn extglob_segment_to_regex(pat: &str, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
     }
-    for (o, g) in op_segs.iter().zip(sample_segs.iter()) {
-        if g.starts_with('.') && !o.starts_with('.') {
+    let bytes = pat.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n * 2);
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if matches!(b, b'@' | b'+' | b'*' | b'?' | b'!') && i + 1 < n && bytes[i + 1] == b'(' {
+            let mut depth_p = 1usize;
+            let mut j = i + 2;
+            while j < n && depth_p > 0 {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'(' {
+                    depth_p += 1;
+                } else if bytes[j] == b')' {
+                    depth_p -= 1;
+                }
+                j += 1;
+            }
+            if depth_p == 0 {
+                let inner = &pat[i + 2..j - 1];
+                if b == b'!' {
+                    out.push_str(".*");
+                } else {
+                    let mut alts = Vec::new();
+                    let mut start = 0usize;
+                    let mut pd = 0usize;
+                    let ib = inner.as_bytes();
+                    for (k, &c) in ib.iter().enumerate() {
+                        if c == b'(' {
+                            pd += 1;
+                        } else if c == b')' {
+                            pd = pd.saturating_sub(1);
+                        } else if c == b'|' && pd == 0 {
+                            alts.push(&inner[start..k]);
+                            start = k + 1;
+                        }
+                    }
+                    alts.push(&inner[start..]);
+                    out.push_str("(?:");
+                    for (ai, alt) in alts.iter().enumerate() {
+                        if ai > 0 {
+                            out.push('|');
+                        }
+                        out.push_str(&extglob_segment_to_regex(alt, depth + 1)?);
+                    }
+                    out.push(')');
+                    match b {
+                        b'+' => out.push('+'),
+                        b'*' => out.push('*'),
+                        b'?' => out.push('?'),
+                        _ => {}
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        match b {
+            b'*' => out.push_str(".*"),
+            b'?' => out.push('.'),
+            b'[' => {
+                let mut j = i + 1;
+                if j < n && matches!(bytes[j], b'!' | b'^') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b']' {
+                    j += 1;
+                }
+                while j < n && bytes[j] != b']' {
+                    if bytes[j] == b'\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    // Scan POSIX character classes (`[:lower:]`), equivalence classes (`[=a=]`),
+                    // and collating symbols (`[.ch.]`) intact without stopping at the inner `]`.
+                    if bytes[j] == b'[' && j + 1 < n && matches!(bytes[j + 1], b':' | b'=' | b'.') {
+                        let delim = bytes[j + 1];
+                        let mut k = j + 2;
+                        while k + 1 < n && !(bytes[k] == delim && bytes[k + 1] == b']') {
+                            k += 1;
+                        }
+                        if k + 1 < n {
+                            j = k + 2;
+                            continue;
+                        }
+                    }
+                    j += 1;
+                }
+                if j < n {
+                    let cls = &pat[i + 1..j];
+                    out.push('[');
+                    if let Some(rest) = cls.strip_prefix('!') {
+                        out.push('^');
+                        out.push_str(rest);
+                    } else {
+                        out.push_str(cls);
+                    }
+                    out.push(']');
+                    i = j + 1;
+                    continue;
+                }
+                out.push_str("\\[");
+            }
+            _ => {
+                let ch = pat[i..].chars().next()?;
+                out.push_str(&regex::escape(&ch.to_string()));
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+pub(crate) fn extglob_can_match_leading_dot(pat: &str) -> bool {
+    fn inner(pat: &str, depth: usize) -> bool {
+        if depth > 16 || pat.is_empty() {
             return false;
         }
-        if !shlex_util::fnmatchcase(g, o) {
+        if pat.starts_with('.') || pat.starts_with("\\.") {
+            return true;
+        }
+        let b = pat.as_bytes();
+        if b.len() < 3 || b[1] != b'(' || !matches!(b[0], b'@' | b'+' | b'?' | b'*') {
             return false;
         }
+        let can_be_empty = matches!(b[0], b'?' | b'*');
+        let mut pdepth = 1usize;
+        let mut in_bracket = false;
+        let mut i = 2usize;
+        let mut alt_start = 2usize;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if in_bracket {
+                if b[i] == b']' {
+                    in_bracket = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b'[' => in_bracket = true,
+                b'(' => pdepth += 1,
+                b')' => {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        let alt = &pat[alt_start..i];
+                        if inner(alt, depth + 1) {
+                            return true;
+                        }
+                        if can_be_empty && inner(&pat[i + 1..], depth + 1) {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                b'|' if pdepth == 1 => {
+                    let alt = &pat[alt_start..i];
+                    if inner(alt, depth + 1) {
+                        return true;
+                    }
+                    alt_start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
-    true
+    inner(pat, 0)
+}
+
+pub(crate) fn segment_glob_matches(sample: &str, pat: &str) -> bool {
+    if shlex_util::fnmatchcase(sample, pat) {
+        return true;
+    }
+    let s_lc = sample.to_ascii_lowercase();
+    let p_lc = pat.to_ascii_lowercase();
+    if shlex_util::fnmatchcase(&s_lc, &p_lc) {
+        return true;
+    }
+    let needs_regex = p_lc.contains("@(")
+        || p_lc.contains("+(")
+        || p_lc.contains("*(")
+        || p_lc.contains("?(")
+        || p_lc.contains("!(")
+        || p_lc.contains("[:")
+        || p_lc.contains("[=")
+        || p_lc.contains("[.");
+    if needs_regex {
+        match extglob_segment_to_regex(&p_lc, 0) {
+            Some(rx_body) => match Regex::new(&format!("^{rx_body}$")) {
+                Ok(rx) => return rx.is_match(&s_lc),
+                Err(_) => return true, // Fail-closed on unparseable glob/extglob regex
+            },
+            None => return true, // Fail-closed when extglob nesting exceeds depth limit
+        }
+    }
+    false
+}
+
+fn glob_segments(op_segs: &[&str], sample_segs: &[&str], prefix_ok: bool, dotglob: bool) -> bool {
+    let m = op_segs.len();
+    let n = sample_segs.len();
+    // DP table: `dp[i][j]` is true iff `op_segs[..i]` matches `sample_segs[..j]`.
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        let o = op_segs[i - 1];
+        if o == "**" {
+            // `**` matches zero segments (`dp[i - 1][j]`) or advances across one segment
+            // (`dp[i][j - 1]`) when allowed by `dotglob`.
+            for j in 0..=n {
+                if dp[i - 1][j] {
+                    dp[i][j] = true;
+                }
+                if j > 0 && dp[i][j - 1] {
+                    let g = sample_segs[j - 1];
+                    if dotglob || !g.starts_with('.') {
+                        dp[i][j] = true;
+                    }
+                }
+            }
+            continue;
+        }
+        for j in 1..=n {
+            if !dp[i - 1][j - 1] {
+                continue;
+            }
+            let g = sample_segs[j - 1];
+            if !dotglob
+                && g.starts_with('.')
+                && !o.starts_with('.')
+                && !extglob_can_match_leading_dot(o)
+            {
+                continue;
+            }
+            if segment_glob_matches(g, o) {
+                dp[i][j] = true;
+            }
+        }
+    }
+    if prefix_ok {
+        (0..=n).any(|j| dp[m][j])
+    } else {
+        dp[m][n]
+    }
 }
 
 fn fold_guard_case(p: &str) -> String {
@@ -1033,14 +1633,24 @@ fn fold_guard_case(p: &str) -> String {
 }
 
 fn guarded(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) -> bool {
+    guarded_opts(p, deleting, base, cfg, false)
+}
+
+fn guarded_opts(
+    p: &str,
+    deleting: bool,
+    base: Option<&str>,
+    cfg: &HookConfig,
+    dotglob: bool,
+) -> bool {
     if p.is_empty() {
         return false;
     }
     let folded = fold_guard_case(p);
-    if folded != p && guarded_exact(&folded, deleting, base, cfg) {
+    if folded != p && guarded_exact(&folded, deleting, base, cfg, dotglob) {
         return true;
     }
-    guarded_exact(p, deleting, base, cfg)
+    guarded_exact(p, deleting, base, cfg, dotglob)
 }
 
 fn is_cache_dir_var_ref(p: &str) -> bool {
@@ -1077,7 +1687,13 @@ fn protected_external_roots(cfg: &HookConfig) -> Vec<String> {
     roots
 }
 
-fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) -> bool {
+fn guarded_exact(
+    p: &str,
+    deleting: bool,
+    base: Option<&str>,
+    cfg: &HookConfig,
+    dotglob: bool,
+) -> bool {
     if p.is_empty() {
         return false;
     }
@@ -1110,15 +1726,15 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
             if deleting && root.starts_with(&cand_prefix) && Path::new(root).exists() {
                 return true;
             }
-            if cand.contains(['*', '?', '[']) {
+            if has_glob_meta(cand) {
                 let c_segs: Vec<&str> = cand.split('/').filter(|x| !x.is_empty()).collect();
                 let r_segs: Vec<&str> = root.split('/').filter(|x| !x.is_empty()).collect();
                 if !r_segs.is_empty() && !c_segs.is_empty() {
                     if c_segs.len() <= r_segs.len() {
-                        if glob_segments(&c_segs, &r_segs, deleting) {
+                        if glob_segments(&c_segs, &r_segs, deleting, dotglob) {
                             return true;
                         }
-                    } else if glob_segments(&c_segs[..r_segs.len()], &r_segs, false) {
+                    } else if glob_segments(&c_segs[..r_segs.len()], &r_segs, false, dotglob) {
                         return true;
                     }
                 }
@@ -1134,23 +1750,23 @@ fn guarded_exact(p: &str, deleting: bool, base: Option<&str>, cfg: &HookConfig) 
                 return true;
             }
             let segs: Vec<&str> = rel.split('/').filter(|x| !x.is_empty()).collect();
-            if deleting || rel.contains(['*', '?', '[']) {
+            if deleting || has_glob_meta(rel) {
                 for sample in GUARD_SAMPLES {
                     let sample_segs: Vec<&str> = sample.split('/').collect();
-                    if glob_segments(&segs, &sample_segs, deleting) {
+                    if glob_segments(&segs, &sample_segs, deleting, dotglob) {
                         return true;
                     }
                 }
             }
         } else if re.guard_any.is_match(cand) || (deleting && re.orca_dir.is_match(cand)) {
             return true;
-        } else if cand.contains(['*', '?', '[']) {
+        } else if has_glob_meta(cand) {
             let c_segs: Vec<&str> = cand.split('/').filter(|x| !x.is_empty()).collect();
             for sample in GUARD_SAMPLES {
                 let s_segs: Vec<&str> = sample.split('/').collect();
                 if c_segs.len() >= s_segs.len() {
                     let tail = &c_segs[c_segs.len() - s_segs.len()..];
-                    if glob_segments(tail, &s_segs, false) {
+                    if glob_segments(tail, &s_segs, false, dotglob) {
                         return true;
                     }
                 }
@@ -1674,12 +2290,24 @@ fn tar_info(rest: &[String]) -> (String, Vec<String>, Option<String>, Option<Str
 }
 
 fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(String, bool)> {
+    // Capture `env -C DIR`, `cmake -E chdir DIR`, and `sudo -D DIR` BEFORE
+    // `command_words_with_assigns` peels those wrapper prefixes.
+    let chdir_dir = shell_parse::extract_env_chdir(words);
     let (_assigns, ws) = shlex_util::command_words_with_assigns(words);
     if ws.is_empty() {
         return Vec::new();
     }
     let (mut head, mut rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
     let mut out: Vec<(String, bool)> = Vec::new();
+    if head == "cmake" {
+        if let Some(e_idx) = rest.iter().position(|w| w == "-E") {
+            let sub = rest.get(e_idx + 1..).unwrap_or(&[]);
+            if sub.first().map(String::as_str) == Some("tar") {
+                head = "tar".to_string();
+                rest = sub.get(1..).unwrap_or(&[]).to_vec();
+            }
+        }
+    }
     if matches!(head.as_str(), "bsdtar" | "gtar") {
         head = "tar".to_string();
     }
@@ -1776,6 +2404,51 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
                     .iter()
                     .map(|&g| (g.to_string(), true))
                     .collect();
+            } else if matches!(first, "checkout" | "restore") {
+                let mut git_c_dir: Option<String> = None;
+                let mut gi = 0usize;
+                while gi < rest.len() && rest[gi].starts_with('-') && rest[gi] != "-" {
+                    if rest[gi] == "-C" && gi + 1 < rest.len() {
+                        let d = &rest[gi + 1];
+                        git_c_dir = Some(match git_c_dir {
+                            Some(prev) if !d.starts_with('/') => format!("{prev}/{d}"),
+                            _ => d.clone(),
+                        });
+                        gi += 2;
+                        continue;
+                    }
+                    if let Some(d) = rest[gi].strip_prefix("-C") {
+                        if !d.is_empty() && !rest[gi].starts_with("--") {
+                            git_c_dir = Some(match git_c_dir {
+                                Some(prev) if !d.starts_with('/') => format!("{prev}/{d}"),
+                                _ => d.to_string(),
+                            });
+                            gi += 1;
+                            continue;
+                        }
+                    }
+                    gi += if GIT_GLOBAL_ARG.contains(&rest[gi].as_str()) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                let sub_args = &sub[1..];
+                let pathspecs: Vec<&String> =
+                    if let Some(dd) = sub_args.iter().position(|w| w == "--") {
+                        sub_args[dd + 1..].iter().collect()
+                    } else if first == "restore" {
+                        sub_args.iter().filter(|w| !w.starts_with('-')).collect()
+                    } else {
+                        Vec::new()
+                    };
+                for sp in pathspecs {
+                    let target = match &git_c_dir {
+                        Some(base) if !sp.starts_with('/') => format!("{base}/{sp}"),
+                        _ => sp.clone(),
+                    };
+                    out.push((target, false));
+                }
             }
         }
     }
@@ -1999,8 +2672,21 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
             out.push((target, false));
         }
     }
+    for target in shell_parse::cli_extra_write_targets(&head, &rest) {
+        out.push((target, false));
+    }
     for code in shell_parse::inline_code(&head, &rest) {
         out.extend(code_guard_targets(&code, depth, cfg));
+    }
+    if let Some(dir) = chdir_dir {
+        if !dir.contains(['$', '`', '*', '?', '[']) {
+            let expanded_dir = expand_tilde(&dir, &cfg.home);
+            for (p, _) in &mut out {
+                if !crate::path_guard::is_abs_path(p) && !p.starts_with('~') {
+                    *p = posix_normpath(&posix_join(&expanded_dir, p));
+                }
+            }
+        }
     }
     out
 }
@@ -2011,17 +2697,21 @@ fn code_guard_targets(code: &str, depth: usize, cfg: &HookConfig) -> Vec<(String
     if !re.code_writes.is_match(code) {
         return out;
     }
-    let mut literals: Vec<String> = re
-        .code_literal
-        .captures_iter(code)
-        .map(|cap| {
-            cap.get(1)
+    let folded = shell_parse::fold_code_string_concats(code);
+    let mut literals: Vec<String> = Vec::new();
+    for src in [code, folded.as_str()] {
+        for cap in re.code_literal.captures_iter(src) {
+            let s = cap
+                .get(1)
                 .or_else(|| cap.get(2))
                 .or_else(|| cap.get(3))
                 .map(|m| m.as_str().to_string())
-                .unwrap_or_default()
-        })
-        .collect();
+                .unwrap_or_default();
+            if !literals.contains(&s) {
+                literals.push(s);
+            }
+        }
+    }
     literals.extend(shell_parse::extract_delimited_literals(code, false));
     for lit in literals {
         out.push((lit.clone(), false));
@@ -2401,7 +3091,16 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
         return None;
     }
     let re = regexes();
-    let (head, rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
+    let (mut head, mut rest) = shlex_util::peel_busybox(cmd_base(&ws[0]), &ws[1..]);
+    if head == "cmake" {
+        if let Some(e_idx) = rest.iter().position(|w| w == "-E") {
+            let sub = rest.get(e_idx + 1..).unwrap_or(&[]);
+            if sub.first().map(String::as_str) == Some("tar") {
+                head = "tar".to_string();
+                rest = sub.get(1..).unwrap_or(&[]).to_vec();
+            }
+        }
+    }
     let mut letters = String::new();
     let mut longs: Vec<&str> = Vec::new();
     for w in &rest {
@@ -2426,7 +3125,23 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
             }
             tdest
         }
-        "unzip" => dest_of(&rest, "d", &[]),
+        "unzip" => {
+            if letters.contains('l')
+                || letters.contains('t')
+                || letters.contains('p')
+                || letters.contains('z')
+                || letters.contains('Z')
+                || (letters.contains('v')
+                    && !letters.contains('d')
+                    && !letters.contains('o')
+                    && !letters.contains('n')
+                    && !letters.contains('u')
+                    && !letters.contains('f'))
+            {
+                return None;
+            }
+            dest_of(&rest, "d", &[])
+        }
         "cpio" | "pax"
             if letters.contains('i')
                 || letters.contains('r')
@@ -2439,13 +3154,39 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
             dest_of(&rest, "Cd", DIR_LONGS)
         }
         "patch" => {
-            if rest
-                .iter()
-                .any(|w| w == "-o" || w == "--output" || w.starts_with("--output="))
-            {
-                return None;
+            for w in &rest {
+                if w == "--" {
+                    break;
+                }
+                if w == "-o"
+                    || w == "--output"
+                    || w == "--dry-run"
+                    || w == "-v"
+                    || w == "--version"
+                    || w == "-h"
+                    || w == "--help"
+                    || w.starts_with("--output=")
+                    || (w.starts_with("-o") && w.len() > 2 && !w.starts_with("--"))
+                {
+                    return None;
+                }
             }
             dest_of(&rest, "d", DIR_LONGS)
+        }
+        _ if canon_interp(&head) == "python" => {
+            let m_idx = rest.iter().position(|w| w == "-m")?;
+            let mod_name = rest.get(m_idx + 1).map(String::as_str).unwrap_or("");
+            if !matches!(mod_name, "tarfile" | "zipfile") {
+                return None;
+            }
+            let mod_args = rest.get(m_idx + 2..).unwrap_or(&[]);
+            let e_idx = mod_args
+                .iter()
+                .position(|w| matches!(w.as_str(), "-e" | "--extract"))?;
+            mod_args
+                .get(e_idx + 2)
+                .filter(|d| !d.starts_with('-'))
+                .cloned()
         }
         _ => return None,
     };
