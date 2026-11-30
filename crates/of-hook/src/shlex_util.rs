@@ -362,6 +362,10 @@ pub(crate) fn canon_interp(head: &str) -> &str {
         ("tclsh", "tclsh"),
         ("wish", "wish"),
         ("expect", "expect"),
+        ("erb", "erb"),
+        ("irb", "irb"),
+        ("rake", "rake"),
+        ("jshell", "jshell"),
     ] {
         if let Some(rest) = head.strip_prefix(prefix) {
             if rest.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -2222,6 +2226,7 @@ pub(crate) fn peel_wrapper_word(ws: &[String], head: &str, extended: bool) -> (V
 pub(crate) struct ShellInvocation {
     pub has_c: bool,
     pub from_stdin: bool,
+    pub interactive: bool,
     pub operand_idx: usize,
     pub rcfiles: Vec<String>,
     pub errexit: bool,
@@ -2233,6 +2238,7 @@ pub(crate) struct ShellInvocation {
     pub keyword: bool,
     pub cdable_vars: bool,
     pub autocd: bool,
+    pub dotglob: bool,
 }
 
 pub(crate) fn is_shell_short_opts(word: &str) -> bool {
@@ -2247,6 +2253,7 @@ pub(crate) fn is_shell_short_opts(word: &str) -> bool {
 pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut has_c = false;
     let mut from_stdin = false;
+    let mut interactive = false;
     let mut rcfiles = Vec::new();
     let mut errexit = false;
     let mut nounset = false;
@@ -2257,6 +2264,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     let mut keyword = false;
     let mut cdable_vars = false;
     let mut autocd = false;
+    let mut dotglob = false;
     let mut i = 1usize;
     while i < ws.len() {
         let word = ws[i].as_str();
@@ -2297,6 +2305,11 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             i += 1;
             continue;
         }
+        if word == "--interactive" {
+            interactive = true;
+            i += 1;
+            continue;
+        }
         if word == "--debugger" {
             extdebug = true;
             i += 1;
@@ -2325,6 +2338,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                     cdable_vars = enable;
                 } else if opt_name == "autocd" {
                     autocd = enable;
+                } else if opt_name == "dotglob" {
+                    dotglob = enable;
                 }
             }
             i += 2;
@@ -2337,6 +2352,9 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
             }
             if word[1..].contains('s') {
                 from_stdin = true;
+            }
+            if enable && word[1..].contains('i') {
+                interactive = true;
             }
             if word[1..].contains('e') {
                 errexit = enable;
@@ -2372,6 +2390,8 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
                             cdable_vars = enable;
                         } else if opt_name == "autocd" {
                             autocd = enable;
+                        } else if opt_name == "dotglob" {
+                            dotglob = enable;
                         }
                     }
                 }
@@ -2388,6 +2408,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
     ShellInvocation {
         has_c,
         from_stdin,
+        interactive,
         operand_idx: i,
         rcfiles,
         errexit,
@@ -2399,6 +2420,7 @@ pub(crate) fn parse_shell_invocation(ws: &[String]) -> ShellInvocation {
         keyword,
         cdable_vars,
         autocd,
+        dotglob,
     }
 }
 
@@ -2959,6 +2981,50 @@ pub(crate) fn plain_words(
                 return Ok(ws);
             }
             ws = peeled;
+        } else if extended
+            && head == "cmake"
+            && ws.len() >= 4
+            && ws[1] == "-E"
+            && matches!(ws[2].as_str(), "env" | "chdir")
+        {
+            if ws[2] == "chdir" {
+                if ws.len() >= 5 {
+                    ws = ws[4..].to_vec();
+                } else {
+                    return Ok(ws);
+                }
+            } else {
+                // `cmake -E env [--unset=VAR] [--modify=...] [VAR=VAL ...] [--] <cmd...>`
+                let mut ci = 3usize;
+                while ci < ws.len() {
+                    let cw = ws[ci].as_str();
+                    if cw == "--" {
+                        ci += 1;
+                        break;
+                    }
+                    if cw.starts_with("--unset=") || cw.starts_with("--modify=") {
+                        ci += 1;
+                        continue;
+                    }
+                    if matches!(cw, "--unset" | "--modify" | "-u") && ci + 1 < ws.len() {
+                        ci += 2;
+                        continue;
+                    }
+                    if is_env_assign(cw) {
+                        if let Some(ref mut target) = assigns {
+                            target.push(cw.to_string());
+                        }
+                        ci += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if ci < ws.len() {
+                    ws = ws[ci..].to_vec();
+                } else {
+                    return Ok(ws);
+                }
+            }
         } else if extended && head == "flock" {
             let mut flock_has_c_opt = false;
             let mut fi = 1usize;
