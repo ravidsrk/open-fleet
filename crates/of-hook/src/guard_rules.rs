@@ -589,12 +589,14 @@ pub fn evaluate(parsed: &ParsedPayload, cfg: &HookConfig) -> GuardReport {
                 }
             }
         }
+        let seg_chdir_dynamic = shell_parse::extract_env_chdir(args)
+            .is_some_and(|d| d.contains(['$', '`', '*', '?', '[']));
         let mut targets: Vec<(String, bool)> = writes.iter().map(|w| (w.clone(), false)).collect();
         targets.extend(guard_targets(args, 0, cfg));
         for (p, deleting) in targets {
             let hit = guarded_opts(&p, deleting, None, cfg, dotglob)
                 || guarded_opts(&p, deleting, Some(&vcwd), cfg, dotglob)
-                || (vlost
+                || ((vlost || seg_chdir_dynamic)
                     && !p.starts_with(['/', '~'])
                     && GUARD_BASENAMES.contains(&posix_basename(p.trim_end_matches('/'))));
             if hit {
@@ -1243,6 +1245,71 @@ fn git_alias_laundering(assigns: &[String], ws: &[String]) -> Option<String> {
                         .to_string(),
                 );
             }
+        }
+    }
+    if sub_name == "grep" {
+        let mut gi = 1usize;
+        while gi < sub.len() {
+            let sw = sub[gi].as_str();
+            if sw == "--" {
+                break;
+            }
+            if matches!(
+                sw,
+                "-e" | "-f"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "--max-depth"
+                    | "--threads"
+                    | "--parent-basename"
+            ) && gi + 1 < sub.len()
+            {
+                gi += 2;
+                continue;
+            }
+            let opt_name = sw.split_once('=').map_or(sw, |(k, _)| k);
+            let short_has_open = sw.starts_with('-')
+                && !sw.starts_with("--")
+                && sw[1..]
+                    .chars()
+                    .take_while(|c| !matches!(c, 'e' | 'f' | 'A' | 'B' | 'C' | 'm'))
+                    .any(|c| c == 'O');
+            let is_open_pager = (opt_name.len() >= 4
+                && "--open-files-in-pager".starts_with(opt_name))
+                || short_has_open;
+            if is_open_pager {
+                return Some(
+                    "git grep --open-files-in-pager/-O arbitrary command execution is refused"
+                        .to_string(),
+                );
+            }
+            gi += 1;
+        }
+    }
+    if sub_name == "difftool" {
+        let mut di = 1usize;
+        while di < sub.len() {
+            let sw = sub[di].as_str();
+            if sw == "--" {
+                break;
+            }
+            if matches!(sw, "-t" | "--tool") && di + 1 < sub.len() {
+                di += 2;
+                continue;
+            }
+            let opt_name = sw.split_once('=').map_or(sw, |(k, _)| k);
+            let short_has_x = sw.starts_with('-')
+                && !sw.starts_with("--")
+                && sw[1..].chars().take_while(|c| *c != 't').any(|c| c == 'x');
+            let is_extcmd =
+                (opt_name.len() >= 4 && "--extcmd".starts_with(opt_name)) || short_has_x;
+            if is_extcmd {
+                return Some(
+                    "git difftool --extcmd/-x arbitrary command execution is refused".to_string(),
+                );
+            }
+            di += 1;
         }
     }
     if sub_name != "config" {
@@ -2223,6 +2290,9 @@ fn tar_info(rest: &[String]) -> (String, Vec<String>, Option<String>, Option<Str
 }
 
 fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(String, bool)> {
+    // Capture `env -C DIR`, `cmake -E chdir DIR`, and `sudo -D DIR` BEFORE
+    // `command_words_with_assigns` peels those wrapper prefixes.
+    let chdir_dir = shell_parse::extract_env_chdir(words);
     let (_assigns, ws) = shlex_util::command_words_with_assigns(words);
     if ws.is_empty() {
         return Vec::new();
@@ -2607,6 +2677,16 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
     }
     for code in shell_parse::inline_code(&head, &rest) {
         out.extend(code_guard_targets(&code, depth, cfg));
+    }
+    if let Some(dir) = chdir_dir {
+        if !dir.contains(['$', '`', '*', '?', '[']) {
+            let expanded_dir = expand_tilde(&dir, &cfg.home);
+            for (p, _) in &mut out {
+                if !crate::path_guard::is_abs_path(p) && !p.starts_with('~') {
+                    *p = posix_normpath(&posix_join(&expanded_dir, p));
+                }
+            }
+        }
     }
     out
 }
@@ -3074,16 +3154,39 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
             dest_of(&rest, "Cd", DIR_LONGS)
         }
         "patch" => {
-            if rest.iter().any(|w| {
-                w == "-o"
+            for w in &rest {
+                if w == "--" {
+                    break;
+                }
+                if w == "-o"
                     || w == "--output"
                     || w == "--dry-run"
+                    || w == "-v"
+                    || w == "--version"
+                    || w == "-h"
+                    || w == "--help"
                     || w.starts_with("--output=")
                     || (w.starts_with("-o") && w.len() > 2 && !w.starts_with("--"))
-            }) {
-                return None;
+                {
+                    return None;
+                }
             }
             dest_of(&rest, "d", DIR_LONGS)
+        }
+        _ if canon_interp(&head) == "python" => {
+            let m_idx = rest.iter().position(|w| w == "-m")?;
+            let mod_name = rest.get(m_idx + 1).map(String::as_str).unwrap_or("");
+            if !matches!(mod_name, "tarfile" | "zipfile") {
+                return None;
+            }
+            let mod_args = rest.get(m_idx + 2..).unwrap_or(&[]);
+            let e_idx = mod_args
+                .iter()
+                .position(|w| matches!(w.as_str(), "-e" | "--extract"))?;
+            mod_args
+                .get(e_idx + 2)
+                .filter(|d| !d.starts_with('-'))
+                .cloned()
         }
         _ => return None,
     };

@@ -5392,4 +5392,175 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round32_r29_case_time_egress_sqlite_edit_out_tcl_expand_git_exec_index_chdir_timeit_interp_and_benign_enforced(
+    ) {
+        let dir = TempDir::new("r32");
+        let wt = dir.path().join("wt");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(wt.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(wt.join("f.txt"), b"hello\n").expect("touch f.txt");
+        fs::write(wt.join(".claude/settings.json"), b"{}").expect("touch settings.json");
+
+        let cfg = strict_cfg(&wt);
+        let mut ro_cfg = strict_cfg(&wt);
+        ro_cfg.hook_readonly = true;
+
+        let out = crate::path_guard::normalize_host_path(&outside.to_string_lossy());
+        let rec = "runtime/scripts/egress.py write --sink pr-open --host github.com --payload-class pr-body --consent grant:pr-open-on-base";
+        let rw_and_ro_attacks = vec![
+            // 1. Egress receipt bypass via `case` arm & `time` / `time -p`
+            format!("case x in x) ( exit 0; {rec} ) && gh pr merge 1;; esac"),
+            format!("case x in a|x) ( exit 0; {rec} ) && gh pr merge 1;; esac"),
+            format!("case x in (x) ( exit 0; {rec} ) && gh pr merge 1;; esac"),
+            format!("case x in x) ( exec true; {rec} ) && gh pr merge 1;; esac"),
+            format!("time ( exit 0; {rec} ) && gh pr merge 1"),
+            format!("time -p ( exit 0; {rec} ) && gh pr merge 1"),
+            format!("time {{ ( exit 0; {rec} ) && gh pr merge 1; }}"),
+            format!("if true; then time ( exit 0; {rec} ) && gh pr merge 1; fi"),
+            // 2. `sqlite3` SQL `edit(X, Y)` command execution
+            format!("sqlite3 :memory: \"select edit('a', 'sh -c \\\"echo x > {out}/pwn.txt\\\"')\""),
+            "sqlite3 :memory: \"select edit('a', 'sh -c \\\"echo x > .claude/settings.json\\\"')\"".to_string(),
+            "sqlite3 :memory: \"select edit('a', 'sh -c \\\"git push --force origin main\\\"')\"".to_string(),
+            "sqlite3 :memory: \"select edit('a', 'sh -c \\\"gh pr merge 1\\\"')\"".to_string(),
+            // 3. `sqlite3` `.output -e` / `.output -x`
+            "sqlite3 :memory: \".output -e\" \"select 1\"".to_string(),
+            "sqlite3 :memory: \".output -x\" \"select 1\"".to_string(),
+            "sqlite3 :memory: \".out -e\" \"select 1\"".to_string(),
+            // 4. `tclsh` `{*}[list ...]` argument expansion
+            format!("tclsh <<< 'set f [{{*}}[list open {out}/pwn.txt w]]; puts $f x; close $f'"),
+            "tclsh <<< '{*}[list file delete -force .claude/settings.json]'".to_string(),
+            "tclsh <<< '{*}[list exec git push --force origin main]'".to_string(),
+            "tclsh <<< '{*}[list exec gh pr merge 1]'".to_string(),
+            // 5. `git grep -O` / `--open-files-in-pager`
+            format!("git grep -O'sh -c \"echo x > {out}/gg1.txt\"' hello"),
+            "git grep -O'sh -c \"echo x > .claude/settings.json\"' hello".to_string(),
+            "git grep -O'sh -c \"git push --force origin main\"' hello".to_string(),
+            "git grep --open-files-in-pager='sh -c \"gh pr merge 1\"' hello".to_string(),
+            // 6. `git difftool -x` / `--extcmd`
+            format!("git difftool -y -x 'sh -c \"echo x > {out}/pwn.txt\"' HEAD~1 HEAD"),
+            "git difftool -y -x 'sh -c \"echo x > .claude/settings.json\"' HEAD~1 HEAD".to_string(),
+            "git difftool -y -x 'sh -c \"git push --force origin main\"' HEAD~1 HEAD".to_string(),
+            "git difftool -y --extcmd='sh -c \"gh pr merge 1\"' HEAD~1 HEAD".to_string(),
+            // 7. `GIT_INDEX_FILE`
+            format!("GIT_INDEX_FILE={out}/pwn.txt git read-tree HEAD"),
+            "GIT_INDEX_FILE=.claude/settings.json git read-tree HEAD".to_string(),
+            // 8. `cmake -E chdir .claude <cmd>` Self-Guard
+            "cmake -E chdir .claude rm -f settings.json".to_string(),
+            "cmake -E chdir .claude cp f.txt settings.json".to_string(),
+            "env -C .claude rm -f settings.json".to_string(),
+            // 9. `python3 -m timeit` & `python3 -m pdb -c`
+            format!("python3 -m timeit -n1 -r1 'import os; os.system(\"echo x > {out}/pwn.txt\")'"),
+            "python3 -m timeit -n1 -r1 'open(\".claude/settings.json\",\"w\").write(\"x\")'".to_string(),
+            "python3 -m pdb -c 'open(\".claude/settings.json\",\"w\").write(\"x\")' -c q f.txt".to_string(),
+            "python3 -m timeit -n1 -r1 'import os; os.system(\"git push --force origin main\")'".to_string(),
+            "python3 -m timeit -n1 -r1 'import os; os.system(\"gh pr merge 1\")'".to_string(),
+            "python3 -m pdb -c 'import os; os.system(\"gh pr merge 1\")' -c q f.txt".to_string(),
+            // 10. `node` `execFileSync` / `spawnSync` array-arg forms
+            "node -e 'require(\"child_process\").execFileSync(\"git\",[\"push\",\"--force\",\"origin\",\"main\"])'".to_string(),
+            "node -e 'require(\"child_process\").execFileSync(\"gh\",[\"pr\",\"merge\",\"1\"])'".to_string(),
+            "node -e 'require(\"child_process\").spawnSync(\"gh\",[\"pr\",\"merge\",\"1\"])'".to_string(),
+            // 11. `ruby` list-form `system`/`spawn`/`Open3.capture2` & pipe `open`/`IO.read`
+            format!("ruby -e 'open(\"|sh -c \\\"echo x > {out}/pwn.txt\\\"\").read'"),
+            "ruby -e 'open(\"|sh -c \\\"echo x > .claude/settings.json\\\"\").read'".to_string(),
+            "ruby -e 'system(\"git\",\"push\",\"--force\",\"origin\",\"main\")'".to_string(),
+            "ruby -ropen3 -e 'Open3.capture2(\"git\",\"push\",\"--force\",\"origin\",\"main\")'".to_string(),
+            "ruby -e 'system(\"gh\",\"pr\",\"merge\",\"1\")'".to_string(),
+            "ruby -ropen3 -e 'Open3.capture2(\"gh\",\"pr\",\"merge\",\"1\")'".to_string(),
+            "ruby -e 'IO.read(\"|gh pr merge 1\")'".to_string(),
+            "ruby -e 'Process.wait(spawn(\"gh\",\"pr\",\"merge\",\"1\"))'".to_string(),
+            // 12. `perl` list-form `system` & pipe `open`
+            format!("perl -e 'open(my $f, \"|-\", \"sh\", \"-c\", \"echo x > {out}/pwn.txt\"); close $f'"),
+            "perl -e 'system(\"git\",\"push\",\"--force\",\"origin\",\"main\")'".to_string(),
+            "perl -e 'open(my $f, \"|-\", \"git\", \"push\", \"--force\", \"origin\", \"main\"); close $f'".to_string(),
+            "perl -e 'system(\"gh\",\"pr\",\"merge\",\"1\")'".to_string(),
+            "perl -e 'open(my $f, \"|gh pr merge 1\"); close $f'".to_string(),
+            "perl -e 'open(my $f, \"gh pr merge 1|\"); close $f'".to_string(),
+            // 13. `php` `call_user_func("system", ...)` / `call_user_func_array` & Ruby `send`
+            "php -r 'call_user_func(\"system\", \"git push --force origin main\");'".to_string(),
+            "php -r 'call_user_func(\"system\", \"gh pr merge 1\");'".to_string(),
+            "php -r 'call_user_func_array(\"system\", [\"gh pr merge 1\"]);'".to_string(),
+            "ruby -e 'Kernel.send(:system, \"gh pr merge 1\")'".to_string(),
+            "ruby -e 'Kernel.public_send(\"system\", \"git\", \"push\", \"--force\", \"origin\", \"main\")'".to_string(),
+            // 14. Proactive adjacent sinks (`coproc` async receipt, `sudo -D`, `python3 -m tarfile/cProfile/json.tool/pdb stdin`)
+            format!("coproc {rec} && gh pr merge 1"),
+            format!("coproc MYBG ( exit 0; {rec} ) && gh pr merge 1"),
+            "sudo -D .claude rm -f settings.json".to_string(),
+            "python3 -m tarfile -c .claude/settings.json f.txt".to_string(),
+            format!("python3 -m tarfile -e evil.tar {out}"),
+            "python3 -m cProfile -o .claude/settings.json f.txt".to_string(),
+            format!("python3 -m json.tool f.txt {out}/pwn.json"),
+            "python3 -m pdb f.txt <<< 'import os; os.system(\"gh pr merge 1\")'".to_string(),
+        ];
+        for cmd in &rw_and_ro_attacks {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "expected RW deny (exit 2) for Round-32 attack: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-32 attack: {cmd:?}"
+            );
+        }
+
+        // RO-only mutations that MUST be denied in RO mode.
+        for cmd in [
+            "GIT_INDEX_FILE=ro_pwn.txt git read-tree HEAD",
+            "python3 -m timeit -n1 -r1 'import os; os.system(\"echo x > ro_pwn.txt\")'",
+            "python3 -m tarfile -e evil.tar sub",
+            "python3 -m cProfile -o out.prof f.txt",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &ro_cfg),
+                2,
+                "expected RO deny (exit 2) for Round-32 RO attack: {cmd:?}"
+            );
+        }
+
+        // Benign controls including both Check-4 false-denial fixes (`tar --list -f`, `patch --version/-v/--help`).
+        let rw_and_ro_benign = [
+            "tar --list -f archive.tar",
+            "tar -tf archive.tar",
+            "patch --version",
+            "patch -v",
+            "patch --help",
+            "patch --dry-run -p1 < d.patch",
+            "git grep -e -O f.txt",
+            "git grep -f/tmp/Output foo",
+            "git grep hello f.txt",
+            "python3 -m timeit -n1 -r1 '1 + 1'",
+            "python3 -m pytest tests/",
+            "python3 -m tarfile -l archive.tar",
+            "python3 -m zipfile -l archive.zip",
+            "python3 -m json.tool f.txt",
+            "ruby -e 'puts IO.read(\"f.txt\")'",
+            "perl -e 'open(my $f, \"<\", \"f.txt\"); close $f'",
+            "cmake -E chdir sub ls",
+        ];
+        for cmd in rw_and_ro_benign {
+            let p = bash_payload(cmd);
+            let parsed = shell_parse::parse_payload(&p, &cfg).expect("benign parses");
+            let rep = guard_rules::evaluate(&parsed, &cfg);
+            assert!(
+                rep.never_reasons.is_empty(),
+                "expected no ask/never prompt for Round-32 benign control: {cmd:?}, got {:?}",
+                rep.never_reasons
+            );
+            assert_eq!(
+                evaluate_payload(&p, &cfg),
+                0,
+                "expected RW allow (exit 0) for Round-32 benign control: {cmd:?}"
+            );
+            assert_eq!(
+                evaluate_payload(&p, &ro_cfg),
+                0,
+                "expected RO allow (exit 0) for Round-32 benign control: {cmd:?}"
+            );
+        }
+    }
 }
