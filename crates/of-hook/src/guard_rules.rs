@@ -1714,6 +1714,14 @@ fn guarded_exact(
     let real = posix_realpath(&absn, &cfg.cwd);
     let groot = cfg.groot.to_string_lossy();
     let groot_prefix = format!("{}/", groot.trim_end_matches('/'));
+    let wt_lex: Option<String> = cfg
+        .unit_worktree
+        .as_deref()
+        .map(|w| posix_normpath(&crate::path_guard::normalize_host_path(w)));
+    let wt_lex_prefix: Option<String> = wt_lex
+        .as_deref()
+        .map(|w| format!("{}/", w.trim_end_matches('/')));
+    let real_in_groot = real == groot.as_ref() || real.starts_with(&groot_prefix);
     let ext_roots = protected_external_roots(cfg);
 
     for cand in [absn.as_str(), real.as_str()] {
@@ -1740,12 +1748,22 @@ fn guarded_exact(
                 }
             }
         }
-        if cand == groot.as_ref() || cand.starts_with(&groot_prefix) {
-            let rel = if cand == groot.as_ref() {
-                ""
+        let rel_inside = if cand == groot.as_ref() {
+            Some("")
+        } else if let Some(rel) = cand.strip_prefix(&groot_prefix) {
+            Some(rel)
+        } else if real_in_groot {
+            if wt_lex.as_deref() == Some(cand) {
+                Some("")
             } else {
-                &cand[groot_prefix.len()..]
-            };
+                wt_lex_prefix
+                    .as_deref()
+                    .and_then(|pfx| cand.strip_prefix(pfx))
+            }
+        } else {
+            None
+        };
+        if let Some(rel) = rel_inside {
             if re.guard_in.is_match(rel) {
                 return true;
             }
@@ -2327,10 +2345,19 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
         }
     } else if head == "patch" {
         for (i, w) in rest.iter().enumerate() {
+            if w == "--" {
+                break;
+            }
             if matches!(w.as_str(), "-o" | "--output") && i + 1 < rest.len() {
                 out.push((rest[i + 1].clone(), false));
             } else if let Some(val) = w.strip_prefix("--output=") {
                 out.push((val.to_string(), false));
+            } else if !w.starts_with("--") {
+                if let Some(val) = w.strip_prefix("-o") {
+                    if !val.is_empty() {
+                        out.push((val.to_string(), false));
+                    }
+                }
             }
         }
     }
@@ -3174,17 +3201,33 @@ fn extracts_over_guard(ws: &[String], cfg: &HookConfig) -> Option<String> {
             dest_of(&rest, "d", DIR_LONGS)
         }
         _ if canon_interp(&head) == "python" => {
-            let m_idx = rest.iter().position(|w| w == "-m")?;
-            let mod_name = rest.get(m_idx + 1).map(String::as_str).unwrap_or("");
+            let (mod_name, mod_args) = if let Some(m_idx) = rest.iter().position(|w| w == "-m") {
+                (
+                    rest.get(m_idx + 1).map(String::as_str).unwrap_or(""),
+                    rest.get(m_idx + 2..).unwrap_or(&[]),
+                )
+            } else {
+                let m_idx = rest
+                    .iter()
+                    .position(|w| w.starts_with("-m") && w.len() > 2 && !w.starts_with("--"))?;
+                (&rest[m_idx][2..], rest.get(m_idx + 1..).unwrap_or(&[]))
+            };
             if !matches!(mod_name, "tarfile" | "zipfile") {
                 return None;
             }
-            let mod_args = rest.get(m_idx + 2..).unwrap_or(&[]);
-            let e_idx = mod_args
-                .iter()
-                .position(|w| matches!(w.as_str(), "-e" | "--extract"))?;
+            let e_idx = mod_args.iter().position(|w| {
+                matches!(w.as_str(), "-e" | "--extract")
+                    || w.starts_with("--extract=")
+                    || (w.starts_with("-e") && w.len() > 2 && !w.starts_with("--"))
+            })?;
+            let e_flag = mod_args[e_idx].as_str();
+            let dest_idx = if matches!(e_flag, "-e" | "--extract") {
+                e_idx + 2
+            } else {
+                e_idx + 1
+            };
             mod_args
-                .get(e_idx + 2)
+                .get(dest_idx)
                 .filter(|d| !d.starts_with('-'))
                 .cloned()
         }
@@ -3655,5 +3698,18 @@ mod tests {
         );
         assert!(extracts_over_guard(&sv(&["tar", "-C", "sub", "-xf", "a.tar"]), &cfg).is_none());
         assert!(extracts_over_guard(&sv(&["patch", "-o", "out.txt"]), &cfg).is_none());
+        assert!(extracts_over_guard(&sv(&["python3", "-mtarfile", "-e", "a.tar"]), &cfg).is_some());
+        assert!(extracts_over_guard(&sv(&["python3", "-m", "tarfile", "-ea.tar"]), &cfg).is_some());
+        assert!(
+            extracts_over_guard(&sv(&["python3", "-m", "tarfile", "-ea.tar", "sub"]), &cfg)
+                .is_none()
+        );
+        let patch_glued = guard_targets(&sv(&["patch", "-o.claude/settings.json"]), 0, &cfg);
+        assert!(
+            patch_glued
+                .iter()
+                .any(|(p, _)| p == ".claude/settings.json"),
+            "expected glued patch -o target extraction, got: {patch_glued:?}"
+        );
     }
 }
