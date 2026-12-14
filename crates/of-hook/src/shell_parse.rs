@@ -18885,9 +18885,24 @@ impl<'a> ParseCtx<'a> {
                                                     ),
                                                 )
                                             });
-                                        let outside_wt = self.cfg.unit_worktree.is_some()
-                                            && abs != wt_r
-                                            && !abs.starts_with(&format!("{wt_r}/"));
+                                        let wt_r_canon = self
+                                            .cfg
+                                            .unit_worktree
+                                            .as_deref()
+                                            .and_then(|w| std::fs::canonicalize(w).ok())
+                                            .map(|p| {
+                                                posix_normpath(
+                                                    &crate::path_guard::normalize_host_path(
+                                                        &p.to_string_lossy(),
+                                                    ),
+                                                )
+                                            });
+                                        let in_wt = abs == wt_r
+                                            || abs.starts_with(&format!("{wt_r}/"))
+                                            || wt_r_canon.as_deref().is_some_and(|wc| {
+                                                abs == wc || abs.starts_with(&format!("{wc}/"))
+                                            });
+                                        let outside_wt = self.cfg.unit_worktree.is_some() && !in_wt;
                                         if outside_wt || !Path::new(&abs).exists() {
                                             self.cwd_ro_writes = true;
                                             if !self.cwd_writes.contains(&abs) {
@@ -21318,6 +21333,28 @@ impl<'a> ParseCtx<'a> {
                             .to_string_lossy(),
                     ));
                     let wt_root = wt_root_buf.as_path();
+                    let wt_root_norm = posix_normpath(&wt_root.to_string_lossy());
+                    let wt_root_canon = std::fs::canonicalize(wt_root).ok().map(|p| {
+                        posix_normpath(&crate::path_guard::normalize_host_path(
+                            &p.to_string_lossy(),
+                        ))
+                    });
+                    let is_within_wt = |abs: &str| -> bool {
+                        abs == wt_root_norm
+                            || abs.starts_with(&format!("{wt_root_norm}/"))
+                            || wt_root_canon
+                                .as_deref()
+                                .is_some_and(|wc| abs == wc || abs.starts_with(&format!("{wc}/")))
+                    };
+                    let is_eq_wt = |p: &Path| -> bool {
+                        if p == wt_root {
+                            return true;
+                        }
+                        let pn = posix_normpath(&crate::path_guard::normalize_host_path(
+                            &p.to_string_lossy(),
+                        ));
+                        pn == wt_root_norm || wt_root_canon.as_deref().is_some_and(|wc| pn == wc)
+                    };
                     // Record `ln -s <target> <link>` symlinks created earlier in the command so
                     // later writes or `cd` through `<link>` resolve to `<target>`.
                     if let Some((link_abs, tgt_abs)) =
@@ -21380,11 +21417,9 @@ impl<'a> ParseCtx<'a> {
                     {
                         self.cwd_ro_writes = true;
                         if self.cfg.unit_worktree.is_some() {
-                            let wt_norm = posix_normpath(&wt_root.to_string_lossy());
                             for ec in &eff_cwds {
                                 let eff_abs = posix_normpath(&ec.to_string_lossy());
-                                let outside_wt = eff_abs != wt_norm
-                                    && !eff_abs.starts_with(&format!("{wt_norm}/"));
+                                let outside_wt = !is_within_wt(&eff_abs);
                                 if outside_wt && !self.cwd_writes.contains(&eff_abs) {
                                     self.cwd_writes.push(eff_abs);
                                 }
@@ -21446,7 +21481,7 @@ impl<'a> ParseCtx<'a> {
                                     )
                                 } else if !crate::path_guard::is_abs_path(&wu)
                                     && !wu.starts_with('~')
-                                    && (ec != wt_root || has_dotdot || !flow_symlinks.is_empty())
+                                    && (!is_eq_wt(ec) || has_dotdot || !flow_symlinks.is_empty())
                                 {
                                     Some(posix_normpath(&format!("{}/{wu}", ec.to_string_lossy())))
                                 } else if crate::path_guard::is_abs_path(&wu)
@@ -38574,6 +38609,39 @@ fn compile_bash_pattern(pat: &str) -> Option<Vec<BashPatAtom>> {
     Some(atoms)
 }
 
+fn atom_matches_char(atom: &BashPatAtom, c: char, nocase: bool) -> Option<bool> {
+    match atom {
+        BashPatAtom::Star => Some(false),
+        BashPatAtom::Any => Some(true),
+        BashPatAtom::Lit(lit) => Some(if nocase {
+            c.eq_ignore_ascii_case(lit)
+                || (!c.is_ascii() && c.to_lowercase().eq(lit.to_lowercase()))
+        } else {
+            c == *lit
+        }),
+        BashPatAtom::Class {
+            negated,
+            ranges,
+            classes,
+        } => {
+            if !classes.is_empty() && !c.is_ascii() {
+                return None;
+            }
+            let range_hit = if nocase {
+                let c_lo = c.to_ascii_lowercase();
+                let c_hi = c.to_ascii_uppercase();
+                ranges.iter().any(|&(lo, hi)| {
+                    (c >= lo && c <= hi) || (c_lo >= lo && c_lo <= hi) || (c_hi >= lo && c_hi <= hi)
+                })
+            } else {
+                ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi)
+            };
+            let matched = range_hit || classes.iter().any(|pc| pc.matches(c));
+            Some(matched != *negated)
+        }
+    }
+}
+
 /// Zero-allocation forward DP over `chars[start..]`. On success, `dp[len]` is `true` iff
 /// `chars[start..start + len]` matches `atoms`.
 fn run_bash_pattern_dp(
@@ -38586,92 +38654,73 @@ fn run_bash_pattern_dp(
     steps: &mut usize,
 ) -> Option<()> {
     let rem = chars.len() - start;
-    let min_needed = atoms
-        .iter()
-        .filter(|a| !matches!(a, BashPatAtom::Star))
-        .count();
-    if rem < min_needed {
-        for v in dp[..=rem].iter_mut() {
-            *v = false;
+    let mut min_needed = 0usize;
+    let mut has_star = false;
+    for a in atoms {
+        if matches!(a, BashPatAtom::Star) {
+            has_star = true;
+        } else {
+            min_needed += 1;
         }
+    }
+    if rem < min_needed {
+        dp[..=rem].fill(false);
         return Some(());
     }
     *steps = steps.saturating_add(atoms.len().saturating_mul(rem + 1));
     if *steps > 2_000_000 {
         return None;
     }
-    for v in dp[..=rem].iter_mut() {
-        *v = false;
+    dp[..=rem].fill(false);
+    if !has_star {
+        for (k, atom) in atoms.iter().enumerate() {
+            if !atom_matches_char(atom, chars[start + k], nocase)? {
+                return Some(());
+            }
+        }
+        dp[min_needed] = true;
+        return Some(());
     }
     dp[0] = true;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
     for atom in atoms {
-        for v in next[..=rem].iter_mut() {
-            *v = false;
-        }
         match atom {
             BashPatAtom::Star => {
-                let mut seen = false;
-                for j in 0..=rem {
-                    if dp[j] {
-                        seen = true;
-                    }
-                    next[j] = seen;
-                }
+                dp[lo..=rem].fill(true);
+                hi = rem;
             }
-            BashPatAtom::Any => {
-                for j in 0..rem {
-                    if dp[j] {
-                        next[j + 1] = true;
+            _ => {
+                if rem == 0 || lo >= rem {
+                    dp[lo..=hi].fill(false);
+                    return Some(());
+                }
+                let end = hi.min(rem - 1);
+                let mut new_lo = usize::MAX;
+                let mut new_hi = 0usize;
+                for j in lo..=end {
+                    let hit = if dp[j] {
+                        atom_matches_char(atom, chars[start + j], nocase)?
+                    } else {
+                        false
+                    };
+                    next[j + 1] = hit;
+                    if hit {
+                        if new_lo == usize::MAX {
+                            new_lo = j + 1;
+                        }
+                        new_hi = j + 1;
                     }
                 }
-            }
-            BashPatAtom::Lit(c) => {
-                for j in 0..rem {
-                    if dp[j] {
-                        let ch = chars[start + j];
-                        let eq = if nocase {
-                            ch.eq_ignore_ascii_case(c)
-                                || (!ch.is_ascii() && ch.to_lowercase().eq(c.to_lowercase()))
-                        } else {
-                            ch == *c
-                        };
-                        if eq {
-                            next[j + 1] = true;
-                        }
-                    }
+                dp[lo..=hi].fill(false);
+                if new_lo == usize::MAX {
+                    return Some(());
                 }
-            }
-            BashPatAtom::Class {
-                negated,
-                ranges,
-                classes,
-            } => {
-                for j in 0..rem {
-                    if dp[j] {
-                        let c = chars[start + j];
-                        if !classes.is_empty() && !c.is_ascii() {
-                            return None;
-                        }
-                        let range_hit = if nocase {
-                            let c_lo = c.to_ascii_lowercase();
-                            let c_hi = c.to_ascii_uppercase();
-                            ranges.iter().any(|&(lo, hi)| {
-                                (c >= lo && c <= hi)
-                                    || (c_lo >= lo && c_lo <= hi)
-                                    || (c_hi >= lo && c_hi <= hi)
-                            })
-                        } else {
-                            ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi)
-                        };
-                        let matched = range_hit || classes.iter().any(|pc| pc.matches(c));
-                        if matched != *negated {
-                            next[j + 1] = true;
-                        }
-                    }
-                }
+                dp[new_lo..=new_hi].copy_from_slice(&next[new_lo..=new_hi]);
+                lo = new_lo;
+                hi = new_hi;
             }
         }
-        dp[..=rem].copy_from_slice(&next[..=rem]);
     }
     Some(())
 }
