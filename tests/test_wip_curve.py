@@ -77,13 +77,6 @@ DISABLED = "live runs are disabled outside the container-based live harness"
 SEAMS: dict = {}
 
 
-_MQ_PROBE_SPEC = importlib.util.spec_from_file_location(
-    "mq_probe_for_wip_curve", ROOT / "runtime" / "scripts" / "merge_queue.py"
-)
-_MQ_PROBE_MOD = importlib.util.module_from_spec(_MQ_PROBE_SPEC)
-_MQ_PROBE_SPEC.loader.exec_module(_MQ_PROBE_MOD)
-
-
 def setUpModule():
     SEAMS["live"] = mock.patch.object(wip.contain, "live_disabled", lambda: None)
     SEAMS["live"].start()
@@ -100,15 +93,19 @@ def setUpModule():
 
 
 def _ensure_test_mq_sandbox(env: dict, tmp: Path) -> None:
-    """Configure a disposable MQ_GATE_SANDBOX_CMD wrapper only on CI hosts lacking bwrap/unshare."""
+    """Configure a disposable MQ_GATE_SANDBOX_CMD wrapper for wip_curve gate tests.
+
+    wip_curve's gate subcommand reads scripts/wip_curve.py, the taskset, and landing.json and
+    writes gate-tags.txt inside the run temp dir, all outside merge_queue's default bwrap binds
+    (the task oracle itself still runs under wip.contain.contained_run).
+    """
     if env.get("MQ_GATE_SANDBOX_CMD"):
         return
-    if not _MQ_PROBE_MOD.MergeQueue._has_native_gate_isolation():
-        sbx = tmp / "mq-test-gate-sandbox"
-        sbx.parent.mkdir(parents=True, exist_ok=True)
-        sbx.write_text("#!/bin/sh\nexec \"$@\"\n", encoding="utf-8")
-        sbx.chmod(0o755)
-        env["MQ_GATE_SANDBOX_CMD"] = str(sbx)
+    sbx = tmp / "mq-test-gate-sandbox"
+    sbx.parent.mkdir(parents=True, exist_ok=True)
+    sbx.write_text("#!/bin/sh\nexec \"$@\"\n", encoding="utf-8")
+    sbx.chmod(0o755)
+    env["MQ_GATE_SANDBOX_CMD"] = str(sbx)
 
 
 def tripwired_env(tmp: Path) -> tuple[dict, Path]:

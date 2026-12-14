@@ -343,6 +343,13 @@ class GateSelection(QueueCase):
         self._frozen_on_the_gate(entry, out, rc)
 
     def test_a_saved_plan_that_passed_the_same_gate_is_reused(self):
+        if not self.w.env.get("MQ_GATE_SANDBOX_CMD"):
+            # On hosts with native bwrap, the gate runs in an isolated mount namespace that hides
+            # self.w.tmp; use a test-only wrapper here so this plan-reuse test can observe gate.log.
+            sbx = self.w.tmp / "bin" / "mq-reuse-sandbox"
+            sbx.write_text("#!/bin/sh\nexec \"$@\"\n", encoding="utf-8")
+            sbx.chmod(0o755)
+            self.w.env["MQ_GATE_SANDBOX_CMD"] = str(sbx)
         ran = self.w.tmp / "gate.log"
         gate = f"echo ran >> {ran}"
         token, _entry = self._plan("--gate-cmd", gate)
