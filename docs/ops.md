@@ -43,17 +43,16 @@ instead by the owner's disposition (#595, below).
 
 Since #771 retired the AWS CodeBuild runner pilot (0 active CodeBuild jobs — the `gha-open-fleet`
 project allowed only 1 concurrent build, causing sibling jobs to fail with HTTP 400, and ran as
-root where untrusted PR `pytest` should not execute), fourteen workflow jobs run on
-`runs-on: ubuntu-latest` and nine jobs target `runs-on: instabox-medium`. List all runner labels
-across the workflows with `rg -n 'runs-on:' .github/workflows`.
+root where untrusted PR `pytest` should not execute), the fourteen workflow jobs that moved off
+CodeBuild and the nine jobs that previously targeted `runs-on: instabox-medium` (retired in #805
+— 0 active `instabox-medium` jobs, rolled back to free public-repo GitHub-hosted runners) all run
+on `runs-on: ubuntu-latest`. List all runner labels across the workflows with
+`rg -n 'runs-on:' .github/workflows`.
 
 | Runs on | Jobs | Why |
 |---|---|---|
-| `ubuntu-latest` | `guard` (guard.yml), `bind` (bind-check.yml), `pytest`, `ruff` and `migrate` (fixture-target-app.yml), `probe` (upstream-drift.yml), `health` (main-health.yml), `alert` (alert-on-failure.yml), `relay` and `verdict` (verdict-check.yml), `resolve` and `gate` (verdict-gate.yml), `from-scratch` (install.yml), `pinned-demo` (negative-control.yml) | 14 jobs on standard GitHub-hosted Linux runners (moved off CodeBuild in #752/#771 to avoid 1-concurrent-build HTTP 400 collisions and root execution for untrusted PR tests) |
-| `instabox-medium` | `tests`, `floor`, `checks`, `vfbench` and `vfbench_replay` (validate.yml) | 5 jobs switched from `ubuntu-latest` in #749; need a non-root user and system-custody git (CodeBuild ran as root, where ownership-boundary tests would skip silently) |
-| `instabox-medium` | `gates` (validate.yml) | 1 job switched from `ubuntu-latest` in #749; combines coverage recorded on the `tests` shards (path-sensitive) |
-| `instabox-medium` | `smoke` (fixture-target-app.yml) | 1 job switched from `ubuntu-latest` in #749; pulls from Docker Hub, where shared runner IPs hit the anonymous pull limit |
-| `instabox-medium` | `dist` (publish-dist.yml), `publish` (release.yml) | 2 jobs switched from `ubuntu-latest` in #749; release publishers that push the `dist` branch (with its `DIST-PROVENANCE.txt`) and create the GitHub Release |
+| `ubuntu-latest` | all 23 Linux workflow jobs — `guard` (guard.yml), `bind` (bind-check.yml), `pytest`, `ruff`, `migrate` and `smoke` (fixture-target-app.yml), `probe` (upstream-drift.yml), `health` (main-health.yml), `alert` (alert-on-failure.yml), `relay` and `verdict` (verdict-check.yml), `resolve` and `gate` (verdict-gate.yml), `from-scratch` (install.yml), `pinned-demo` (negative-control.yml), `tests`, `floor`, `checks`, `gates`, `vfbench` and `vfbench_replay` (validate.yml), `dist` (publish-dist.yml), `publish` (release.yml) | standard GitHub-hosted Linux runners (free on public repositories; `validate.yml` tightens `go-w` on `actions/setup-python`'s `/opt/hostedtoolcache` path so `#750 C19` executable custody passes honestly without weakening checks) |
+| `instabox-medium` | *(none — 0 active jobs, rolled back to `ubuntu-latest` in #805)* | historical pilot (#749) for the nine jobs (`tests`, `floor`, `checks`, `gates`, `vfbench`, `vfbench_replay`, `smoke`, `dist`, `publish`); rolled back to standard GitHub-hosted `ubuntu-latest` |
 | AWS CodeBuild (`codebuild-gha-open-fleet-…`) | *(none — 0 active jobs, retired in #771)* | historical pilot (#735); retired because 1-concurrent-build limits caused HTTP 400 queueing failures and root execution was unsafe for untrusted PR tests |
 
 Several workflows still keep the harmless "register setup-python's libpython with ldconfig

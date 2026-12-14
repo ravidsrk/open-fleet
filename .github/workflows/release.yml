@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: instabox-medium
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
