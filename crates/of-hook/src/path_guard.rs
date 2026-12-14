@@ -390,7 +390,30 @@ fn check_bash_single(target: &str, bound: &Path, cwd: &Path) -> Result<(), Strin
     }
     match check_edit_target(target, Some(bound), cwd) {
         Ok(()) => Ok(()),
-        Err(err) if err == EDIT_OUTSIDE_ERR => Err(BASH_OUTSIDE_ERR.to_string()),
+        Err(err) if err == EDIT_OUTSIDE_ERR => {
+            // A command targeting the worktree root directory itself (e.g. `git restore -- .` or
+            // `cd sub && ... ..` normalized to `bound`) has `dirname(target) == bound.parent()`.
+            // Allow only when `target` is an existing non-symlink directory that canonicalizes to
+            // `bound` itself.
+            let target_norm = normalize_host_path(target);
+            let cand = lexical_abs(&target_norm, cwd);
+            let is_real_dir = fs::symlink_metadata(&cand)
+                .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_real_dir {
+                let bound_real = fs::canonicalize(bound).unwrap_or_else(|_| bound.to_path_buf());
+                let bound_norm =
+                    lexical_abs(&normalize_host_path(&bound_real.to_string_lossy()), cwd);
+                if let Ok(cand_real) = fs::canonicalize(&cand) {
+                    let cand_norm =
+                        lexical_abs(&normalize_host_path(&cand_real.to_string_lossy()), cwd);
+                    if cand_norm == bound_norm {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(BASH_OUTSIDE_ERR.to_string())
+        }
         Err(err) => Err(err),
     }
 }
@@ -566,5 +589,27 @@ mod tests {
         let glob_cap = format!("{}/f*", many.display());
         let cap_err = check_bash_write_target(&glob_cap, Some(&wt), &wt).unwrap_err();
         assert!(cap_err.contains("more than 64 paths"), "{cap_err}");
+
+        // Worktree root itself (and through a symlinked ancestor like macOS `/var` -> `/private/var`)
+        // is within the worktree boundary, while an outside dir or symlink to outside is still refused.
+        let alias_parent = tmp.path().join("alias_parent");
+        symlink(tmp.path(), &alias_parent).expect("alias_parent");
+        let aliased_wt = alias_parent.join("wt");
+        assert!(
+            check_bash_write_target(&wt.to_string_lossy(), Some(&aliased_wt), &aliased_wt).is_ok()
+        );
+        assert!(check_bash_write_target(".", Some(&aliased_wt), &aliased_wt).is_ok());
+        assert!(check_bash_write_target(
+            &outside.to_string_lossy(),
+            Some(&aliased_wt),
+            &aliased_wt
+        )
+        .is_err());
+        assert!(check_bash_write_target(
+            &wt.join("link").to_string_lossy(),
+            Some(&aliased_wt),
+            &aliased_wt
+        )
+        .is_err());
     }
 }
