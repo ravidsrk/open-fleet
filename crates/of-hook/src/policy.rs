@@ -1054,6 +1054,18 @@ fn strip_prefix(s: &str) -> String {
     }
     loop {
         c = canon_first(&c);
+        if c.starts_with("env ") {
+            if let Ok((toks, _)) = shlex_util::try_tokenize_seg(&c) {
+                if let Ok((peeled, false)) =
+                    shlex_util::peel_wrapper(&toks, &["-u", "--unset", "-C", "--chdir"], true)
+                {
+                    if !peeled.is_empty() && peeled.len() < toks.len() {
+                        c = shlex_util::shlex_join(&peeled);
+                        continue;
+                    }
+                }
+            }
+        }
         if let Some(a) = c
             .strip_prefix("env ")
             .or_else(|| c.strip_prefix("nohup "))

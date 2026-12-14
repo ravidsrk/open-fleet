@@ -23,7 +23,7 @@ jobs:
     # fails unless every need succeeded: branch protection requires the `gates`
     # context, and a need that fails SKIPS a plain dependent, which GitHub counts
     # as a passing required check (2026-10-23 review, P1-5).
-    runs-on: instabox-medium  # needs non-root + system-custody git; stays GitHub-hosted
+    runs-on: ubuntu-latest  # needs non-root + system-custody git; GitHub-hosted public-repo runner
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -37,13 +37,32 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
-      - name: register setup-python's libpython with ldconfig (CodeBuild runners)
-        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython.
+      - name: register setup-python's libpython with ldconfig and tighten toolcache custody
+        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython, and GitHub-hosted
+        # ubuntu-latest unpacks actions/setup-python under /opt/hostedtoolcache with 0775 modes,
+        # which trips verify.py's #750 C19 proof-executable custody check. Tighten go-w on the
+        # toolchain path instead of weakening the check.
         run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
           if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/lib" ]; then
-            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
             echo "$pythonLocation/lib" | $SUDO tee /etc/ld.so.conf.d/zz-setup-python.conf >/dev/null
             $SUDO ldconfig
+          fi
+          if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/bin" ]; then
+            py_real="$(realpath "$(command -v python3)")"
+            for start in "$pythonLocation/bin" "$(realpath "$pythonLocation/bin")" "$(dirname "$py_real")"; do
+              d="$start"
+              while [ -n "$d" ] && [ "$d" != "/" ]; do
+                if [ ! -L "$d" ]; then
+                  $SUDO chmod go-w "$d"
+                fi
+                d="$(dirname "$d")"
+              done
+            done
+            if [ -f "$py_real" ]; then
+              $SUDO chmod go-w "$py_real"
+            fi
+            find "$pythonLocation/bin" ! -type l -exec $SUDO chmod go-w {} +
           fi
       - name: Install coverage from the hashed lock
         # Same lock + --require-hashes shape as gates (#301): each matrix job
@@ -110,7 +129,7 @@ jobs:
     # job above proves 3.13 (the CI pin, and the job that carries the D9 coverage data); this
     # matrix proves the floor and the minor between it and the pin. Same shards, same runner, no
     # artifacts; `gates` needs it so a red floor blocks the merge.
-    runs-on: instabox-medium  # needs non-root + system-custody git
+    runs-on: ubuntu-latest  # needs non-root + system-custody git
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -125,13 +144,32 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
         with:
           python-version: ${{ matrix.python }}
-      - name: register setup-python's libpython with ldconfig (CodeBuild runners)
-        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython.
+      - name: register setup-python's libpython with ldconfig and tighten toolcache custody
+        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython, and GitHub-hosted
+        # ubuntu-latest unpacks actions/setup-python under /opt/hostedtoolcache with 0775 modes,
+        # which trips verify.py's #750 C19 proof-executable custody check. Tighten go-w on the
+        # toolchain path instead of weakening the check.
         run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
           if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/lib" ]; then
-            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
             echo "$pythonLocation/lib" | $SUDO tee /etc/ld.so.conf.d/zz-setup-python.conf >/dev/null
             $SUDO ldconfig
+          fi
+          if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/bin" ]; then
+            py_real="$(realpath "$(command -v python3)")"
+            for start in "$pythonLocation/bin" "$(realpath "$pythonLocation/bin")" "$(dirname "$py_real")"; do
+              d="$start"
+              while [ -n "$d" ] && [ "$d" != "/" ]; do
+                if [ ! -L "$d" ]; then
+                  $SUDO chmod go-w "$d"
+                fi
+                d="$(dirname "$d")"
+              done
+            done
+            if [ -f "$py_real" ]; then
+              $SUDO chmod go-w "$py_real"
+            fi
+            find "$pythonLocation/bin" ! -type l -exec $SUDO chmod go-w {} +
           fi
       - name: Install coverage from the hashed lock
         run: |
@@ -157,7 +195,7 @@ jobs:
     # min, most of it the secret scan's test_verify re-run. Nothing here reads a shard artifact,
     # so nothing here waits. A job no required context depends on is advisory, so `gates` NEEDS this one and its
     # first step fails unless it succeeded: every check below still blocks the merge.
-    runs-on: instabox-medium  # needs non-root + system-custody git
+    runs-on: ubuntu-latest  # needs non-root + system-custody git
     timeout-minutes: 20
     steps:
       - id: checkout
@@ -168,13 +206,32 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
-      - name: register setup-python's libpython with ldconfig (CodeBuild runners)
-        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython.
+      - name: register setup-python's libpython with ldconfig and tighten toolcache custody
+        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython, and GitHub-hosted
+        # ubuntu-latest unpacks actions/setup-python under /opt/hostedtoolcache with 0775 modes,
+        # which trips verify.py's #750 C19 proof-executable custody check. Tighten go-w on the
+        # toolchain path instead of weakening the check.
         run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
           if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/lib" ]; then
-            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
             echo "$pythonLocation/lib" | $SUDO tee /etc/ld.so.conf.d/zz-setup-python.conf >/dev/null
             $SUDO ldconfig
+          fi
+          if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/bin" ]; then
+            py_real="$(realpath "$(command -v python3)")"
+            for start in "$pythonLocation/bin" "$(realpath "$pythonLocation/bin")" "$(dirname "$py_real")"; do
+              d="$start"
+              while [ -n "$d" ] && [ "$d" != "/" ]; do
+                if [ ! -L "$d" ]; then
+                  $SUDO chmod go-w "$d"
+                fi
+                d="$(dirname "$d")"
+              done
+            done
+            if [ -f "$py_real" ]; then
+              $SUDO chmod go-w "$py_real"
+            fi
+            find "$pythonLocation/bin" ! -type l -exec $SUDO chmod go-w {} +
           fi
       - name: No co-author or tool-attribution trailers in this PR's commits
         # #628 / CONTRIBUTING.md "Commit and PR conventions": the rule was prose only, and 12 of
@@ -385,7 +442,7 @@ jobs:
     # is left here is what needs the shards' own output: the D9 coverage combine.
     needs: [tests, floor, checks, vfbench, vfbench_replay]
     if: always()
-    runs-on: instabox-medium  # combines coverage recorded on GitHub-hosted shards (path-sensitive)
+    runs-on: ubuntu-latest  # combines coverage recorded on GitHub-hosted shards (path-sensitive)
     timeout-minutes: 10
     steps:
       - name: Every needed job succeeded (a failed, cancelled or skipped need fails gates)
@@ -415,13 +472,32 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
-      - name: register setup-python's libpython with ldconfig (CodeBuild runners)
-        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython.
+      - name: register setup-python's libpython with ldconfig and tighten toolcache custody
+        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython, and GitHub-hosted
+        # ubuntu-latest unpacks actions/setup-python under /opt/hostedtoolcache with 0775 modes,
+        # which trips verify.py's #750 C19 proof-executable custody check. Tighten go-w on the
+        # toolchain path instead of weakening the check.
         run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
           if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/lib" ]; then
-            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
             echo "$pythonLocation/lib" | $SUDO tee /etc/ld.so.conf.d/zz-setup-python.conf >/dev/null
             $SUDO ldconfig
+          fi
+          if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/bin" ]; then
+            py_real="$(realpath "$(command -v python3)")"
+            for start in "$pythonLocation/bin" "$(realpath "$pythonLocation/bin")" "$(dirname "$py_real")"; do
+              d="$start"
+              while [ -n "$d" ] && [ "$d" != "/" ]; do
+                if [ ! -L "$d" ]; then
+                  $SUDO chmod go-w "$d"
+                fi
+                d="$(dirname "$d")"
+              done
+            done
+            if [ -f "$py_real" ]; then
+              $SUDO chmod go-w "$py_real"
+            fi
+            find "$pythonLocation/bin" ! -type l -exec $SUDO chmod go-w {} +
           fi
       - name: Install coverage from the hashed lock
         # Same lock + --require-hashes shape as every other job (#301): the combine below runs
@@ -474,7 +550,7 @@ jobs:
           coverage combine "${files[@]}"
           coverage report
   vfbench:
-    runs-on: instabox-medium  # needs non-root + system-custody git; stays GitHub-hosted
+    runs-on: ubuntu-latest  # needs non-root + system-custody git; GitHub-hosted public-repo runner
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node 24; Node 20 left runners 2026-09-23, #367)
@@ -484,13 +560,32 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
-      - name: register setup-python's libpython with ldconfig (CodeBuild runners)
-        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython.
+      - name: register setup-python's libpython with ldconfig and tighten toolcache custody
+        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython, and GitHub-hosted
+        # ubuntu-latest unpacks actions/setup-python under /opt/hostedtoolcache with 0775 modes,
+        # which trips verify.py's #750 C19 proof-executable custody check. Tighten go-w on the
+        # toolchain path instead of weakening the check.
         run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
           if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/lib" ]; then
-            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
             echo "$pythonLocation/lib" | $SUDO tee /etc/ld.so.conf.d/zz-setup-python.conf >/dev/null
             $SUDO ldconfig
+          fi
+          if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/bin" ]; then
+            py_real="$(realpath "$(command -v python3)")"
+            for start in "$pythonLocation/bin" "$(realpath "$pythonLocation/bin")" "$(dirname "$py_real")"; do
+              d="$start"
+              while [ -n "$d" ] && [ "$d" != "/" ]; do
+                if [ ! -L "$d" ]; then
+                  $SUDO chmod go-w "$d"
+                fi
+                d="$(dirname "$d")"
+              done
+            done
+            if [ -f "$py_real" ]; then
+              $SUDO chmod go-w "$py_real"
+            fi
+            find "$pythonLocation/bin" ! -type l -exec $SUDO chmod go-w {} +
           fi
       - name: VF-Bench soundness gate (verify.py false-done must be 0)
         # #412: 0% false-done is a held property, not a historical fact. Fails on
@@ -513,7 +608,7 @@ jobs:
     # a deleted or edited corpus case or pinned fixture fails the replay, and the held-out protocol
     # is checked against the shipped corpus. The report uploads whatever happened, so a mismatch
     # can be read and compared (`replay.py compare`) against a local run of the same revision.
-    runs-on: instabox-medium  # needs non-root + system-custody git; stays GitHub-hosted
+    runs-on: ubuntu-latest  # needs non-root + system-custody git; GitHub-hosted public-repo runner
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node 24; Node 20 left runners 2026-09-23, #367)
@@ -523,13 +618,32 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
-      - name: register setup-python's libpython with ldconfig (CodeBuild runners)
-        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython.
+      - name: register setup-python's libpython with ldconfig and tighten toolcache custody
+        # Subprocesses that drop LD_LIBRARY_PATH otherwise fail to load libpython, and GitHub-hosted
+        # ubuntu-latest unpacks actions/setup-python under /opt/hostedtoolcache with 0775 modes,
+        # which trips verify.py's #750 C19 proof-executable custody check. Tighten go-w on the
+        # toolchain path instead of weakening the check.
         run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
           if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/lib" ]; then
-            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
             echo "$pythonLocation/lib" | $SUDO tee /etc/ld.so.conf.d/zz-setup-python.conf >/dev/null
             $SUDO ldconfig
+          fi
+          if [ -n "${pythonLocation:-}" ] && [ -d "$pythonLocation/bin" ]; then
+            py_real="$(realpath "$(command -v python3)")"
+            for start in "$pythonLocation/bin" "$(realpath "$pythonLocation/bin")" "$(dirname "$py_real")"; do
+              d="$start"
+              while [ -n "$d" ] && [ "$d" != "/" ]; do
+                if [ ! -L "$d" ]; then
+                  $SUDO chmod go-w "$d"
+                fi
+                d="$(dirname "$d")"
+              done
+            done
+            if [ -f "$py_real" ]; then
+              $SUDO chmod go-w "$py_real"
+            fi
+            find "$pythonLocation/bin" ! -type l -exec $SUDO chmod go-w {} +
           fi
       - name: Reproduce the published VF-Bench replay in this environment
         env:

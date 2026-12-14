@@ -1023,6 +1023,7 @@ mod tests {
             unreceipted_egress: false,
             rline: String::new(),
             ro_write_kind: None,
+            dotglob_active: false,
             payload_json,
         }
     }
