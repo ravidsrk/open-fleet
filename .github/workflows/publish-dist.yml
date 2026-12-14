@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   dist:
-    runs-on: instabox-medium
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Only the release maintainer publishes
