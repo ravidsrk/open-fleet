@@ -801,5 +801,138 @@ class LocalCheckCommand(unittest.TestCase):
         self.assertIn("python3 runtime/scripts/decisions.py check --since 2026-09-24", wf)
 
 
+class TestIntraShardParallelism(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sh = load_sharder()
+
+    def test_subpartition_covers_every_unit_once_and_balances_by_weight(self):
+        weights = {"a": 100.0, "b": 90.0, "c": 50.0, "d": 40.0, "e": 20.0}
+        shard = sorted(weights)
+        buckets = self.sh.subpartition(shard, 3, weights=weights)
+        self.assertEqual(len(buckets), 3)
+        self.assertEqual(sorted(u for b in buckets for u in b), shard)
+        self.assertEqual(buckets, self.sh.subpartition(shard, 3, weights=weights))
+        # LPT: a(100)->0, b(90)->1, c(50)->2, d(40)->2 (90), e(20)->1 (110)
+        self.assertEqual(buckets, [["a"], ["b", "e"], ["c", "d"]])
+        # Caps workers at len(shard), preserves class weights + fixture overhead, handles empty.
+        self.assertEqual(self.sh.subpartition(["a", "b"], 8, weights=weights), [["a"], ["b"]])
+        self.assertEqual(self.sh.subpartition([], 4, weights=weights), [])
+        cls_buckets = self.sh.subpartition(
+            ["m.C1", "m.C2", "m.C3"], 2,
+            weights={"m": 30.0}, classes={"m": {"C1": 20.0, "C2": 10.0}}, fixtures={"m": 5.0},
+        )
+        self.assertEqual(sorted(u for b in cls_buckets for u in b), ["m.C1", "m.C2", "m.C3"])
+        with self.assertRaises(ValueError):
+            self.sh.subpartition(shard, 0, weights=weights)
+
+    def test_workers_below_one_exits_two(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = self.sh.main(["--shard", "1", "--of", "6", "--workers", "0"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--workers must be >= 1", err.getvalue())
+
+    def test_parallel_shard_runs_all_buckets_and_propagates_failure(self):
+        buckets = [["u1"], ["u2"], ["u3"]]
+
+        def ok_cmd(bucket, _with_cov):
+            return [sys.executable, "-c", f"print('ok:{bucket[0]}')"]
+
+        out = io.StringIO()
+        with mock.patch.object(self.sh, "shard_command", side_effect=ok_cmd), \
+                contextlib.redirect_stdout(out):
+            rc = self.sh._run_shard_parallel(1, 6, ["u1", "u2", "u3"], buckets, False)
+        self.assertEqual(rc, 0)
+        for u in ("u1", "u2", "u3"):
+            self.assertIn(f"ok:{u}", out.getvalue())
+
+        def one_bad_cmd(bucket, _with_cov):
+            if bucket == ["u2"]:
+                return [sys.executable, "-c", "import sys; print('boom'); sys.exit(3)"]
+            return [sys.executable, "-c", f"print('ok:{bucket[0]}')"]
+
+        out = io.StringIO()
+        with mock.patch.object(self.sh, "shard_command", side_effect=one_bad_cmd), \
+                contextlib.redirect_stdout(out):
+            rc = self.sh._run_shard_parallel(1, 6, ["u1", "u2", "u3"], buckets, False)
+        self.assertEqual(rc, 3)
+        self.assertIn("boom", out.getvalue())
+        self.assertIn("ok:u3", out.getvalue())
+
+    def test_parallel_shard_combines_worker_coverage_into_one_file(self):
+        buckets = [["u1"], ["u2"]]
+
+        def fake_cov_worker(bucket, with_cov):
+            self.assertTrue(with_cov)
+            code = ("import os, pathlib; "
+                    "p = pathlib.Path(os.environ['COVERAGE_FILE'] + '.host.1.1'); "
+                    f"p.write_text({bucket[0]!r}, encoding='utf-8')")
+            return [sys.executable, "-c", code]
+
+        seen = {}
+
+        def fake_combine(cmd, *, cwd, env):
+            seen["cmd"] = cmd
+            seen["cwd"] = cwd
+            seen["target"] = Path(env["COVERAGE_FILE"])
+            seen["target"].write_text("combined", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "coverage-data" / "shard"
+            with mock.patch.dict(os.environ, {"COVERAGE_FILE": str(base)}), \
+                    mock.patch.object(self.sh, "shard_command", side_effect=fake_cov_worker), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_combine), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = self.sh._run_shard_parallel(1, 6, ["u1", "u2"], buckets, True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen["cmd"][:5],
+                             [sys.executable, "-m", "coverage", "combine", "--keep"])
+            self.assertEqual(len(seen["cmd"]) - 5, 2)
+            self.assertEqual(seen["target"], Path(f"{base}.combined"))
+            self.assertEqual(list((Path(tmp) / "coverage-data").glob("shard.*")),
+                             [Path(f"{base}.combined")])
+
+    def test_parallel_shard_fails_closed_when_coverage_missing_or_combine_fails(self):
+        buckets = [["u1"], ["u2"]]
+        noop = lambda _b, _c: [sys.executable, "-c", "pass"]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "shard"
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"COVERAGE_FILE": str(base)}), \
+                    mock.patch.object(self.sh, "shard_command", side_effect=noop), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = self.sh._run_shard_parallel(1, 6, ["u1", "u2"], buckets, True)
+            self.assertEqual(rc, 1)
+            self.assertIn("no worker coverage files", err.getvalue())
+
+            def writes_cov(_b, _c):
+                return [sys.executable, "-c",
+                        "import os, pathlib; pathlib.Path(os.environ['COVERAGE_FILE'] + '.1').write_text('x')"]
+
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"COVERAGE_FILE": str(base)}), \
+                    mock.patch.object(self.sh, "shard_command", side_effect=writes_cov), \
+                    mock.patch.object(subprocess, "run",
+                                      return_value=subprocess.CompletedProcess([], 1)), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = self.sh._run_shard_parallel(1, 6, ["u1", "u2"], buckets, True)
+            self.assertEqual(rc, 1)
+            self.assertIn("failed to combine", err.getvalue())
+
+    def test_run_shard_dispatches_parallel_when_workers_gt_one(self):
+        with mock.patch.object(self.sh, "_run_shard_parallel", return_value=0) as par:
+            rc = self.sh.run_shard(1, 6, with_coverage=True, workers=4)
+        self.assertEqual(rc, 0)
+        par.assert_called_once()
+        index, n, shard, buckets, with_cov = par.call_args.args
+        self.assertEqual((index, n, with_cov), (1, 6, True))
+        self.assertEqual(len(buckets), 4)
+        self.assertEqual(sorted(u for b in buckets for u in b), sorted(shard))
+
+
 if __name__ == "__main__":
     unittest.main()

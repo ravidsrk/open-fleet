@@ -195,6 +195,22 @@ class RustOracleHarnesses(unittest.TestCase):
                     self.assertEqual(rc_dry, 1)
                     self.assertIn("running 0 end-to-end CLI tests", buf.getvalue())
 
+    def test_deny_hook_oracle_supports_suite_selection(self):
+        mod = self._load(ROOT / "scripts" / "rust_deny_hook_oracle.py")
+        self.assertEqual(set(mod.SUITES), {"deny_hook", "multi", "conformance", "trajectory"})
+        with tempfile.TemporaryDirectory(prefix="of-dh-suite-") as tmp:
+            stub = Path(tmp) / "open-fleet"
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+            for key in sorted(mod.SUITES):
+                with self.subTest(suite=key):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        rc = mod.main(["--bin", str(stub), "--suite", key,
+                                       "-k", "__no_such_test_pattern__"])
+                    self.assertEqual(rc, 1)
+                    self.assertIn("running 0 end-to-end CLI tests", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

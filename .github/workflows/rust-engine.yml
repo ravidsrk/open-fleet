@@ -17,6 +17,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-rust-verify-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-verify-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-rust-verify-
       # Use ubuntu-latest's root-owned 0755 /usr/bin/python3 (not setup-python's 0775 toolcache
       # binary) so verify's #750 C19 executable-custody check passes honestly during VF-Bench.
       - name: Check Rust toolchain
@@ -46,21 +57,61 @@ jobs:
       - name: Run adversarial parity oracles against Rust binary
         run: |
           set -euo pipefail
-          python3 -I scripts/rust_floor_oracle.py
-          python3 -I scripts/rust_egress_oracle.py
-          python3 -I scripts/rust_decisions_oracle.py
-          python3 -I scripts/rust_diff_scope_oracle.py
-          python3 -I scripts/rust_quarantine_oracle.py
-          python3 -I scripts/rust_dispatch_sign_oracle.py
-          python3 -I scripts/rust_inventory_oracle.py
-          python3 -I scripts/rust_proof_status_oracle.py
-          python3 -I scripts/rust_preflight_oracle.py
-          python3 -I scripts/rust_chain_check_oracle.py
-          python3 -I scripts/rust_events_oracle.py
-          python3 -I scripts/rust_run_report_oracle.py
-          python3 -I scripts/rust_verify_oracle.py
-          python3 -I scripts/rust_deny_hook_oracle.py
-          python3 -I scripts/rust_product_oracle.py
+          python3 -I - <<'PY'
+          import concurrent.futures, subprocess, sys, time
+
+          TASKS = [
+              ("verify", ["scripts/rust_verify_oracle.py"]),
+              ("run_report", ["scripts/rust_run_report_oracle.py"]),
+              ("deny_hook:conformance", ["scripts/rust_deny_hook_oracle.py", "--suite", "conformance"]),
+              ("deny_hook:deny_hook", ["scripts/rust_deny_hook_oracle.py", "--suite", "deny_hook"]),
+              ("floor", ["scripts/rust_floor_oracle.py"]),
+              ("deny_hook:trajectory", ["scripts/rust_deny_hook_oracle.py", "--suite", "trajectory"]),
+              ("deny_hook:multi", ["scripts/rust_deny_hook_oracle.py", "--suite", "multi"]),
+              ("diff_scope", ["scripts/rust_diff_scope_oracle.py"]),
+              ("decisions", ["scripts/rust_decisions_oracle.py"]),
+              ("preflight", ["scripts/rust_preflight_oracle.py"]),
+              ("product", ["scripts/rust_product_oracle.py"]),
+              ("events", ["scripts/rust_events_oracle.py"]),
+              ("inventory", ["scripts/rust_inventory_oracle.py"]),
+              ("egress", ["scripts/rust_egress_oracle.py"]),
+              ("dispatch_sign", ["scripts/rust_dispatch_sign_oracle.py"]),
+              ("quarantine", ["scripts/rust_quarantine_oracle.py"]),
+              ("chain_check", ["scripts/rust_chain_check_oracle.py"]),
+              ("proof_status", ["scripts/rust_proof_status_oracle.py"]),
+          ]
+
+          def run_one(item):
+              label, args = item
+              t0 = time.monotonic()
+              r = subprocess.run(
+                  [sys.executable, "-I", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+              )
+              return label, r.returncode, time.monotonic() - t0, r.stdout
+
+          failed = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              futs = [pool.submit(run_one, task) for task in TASKS]
+              for fut in concurrent.futures.as_completed(futs):
+                  label, rc, secs, out = fut.result()
+                  lines = [ln for ln in out.splitlines() if ln.strip()]
+                  tail = lines[-1] if lines else ""
+                  tag = "PASS" if rc == 0 else "FAIL"
+                  print(f"[{tag} {secs:5.1f}s] {label}: {tail}", flush=True)
+                  if rc != 0:
+                      failed.append(label)
+                      sys.stdout.write(out)
+                      if not out.endswith("\n"):
+                          sys.stdout.write("\n")
+                      sys.stdout.flush()
+          if failed:
+              print(f"::error::Rust parity oracles failed: {', '.join(sorted(failed))}", file=sys.stderr)
+              sys.exit(1)
+          print(f"All {len(TASKS)} Rust parity oracle suites passed.", flush=True)
+          PY
       - name: Smoke test launcher, cutover scripts, and CLI packaging
         run: |
           set -euo pipefail
@@ -84,6 +135,25 @@ jobs:
           vg_rc=$?
           set -e
           test "$vg_rc" -eq 2
+
+  musl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-rust-musl-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-musl-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-rust-musl-
       - name: Verify static musl Linux build
         run: |
           set -euo pipefail
@@ -115,6 +185,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-rust-cross-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-cross-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-rust-cross-
       - name: Cargo workspace tests on ${{ matrix.os }}
         shell: bash
         run: |
