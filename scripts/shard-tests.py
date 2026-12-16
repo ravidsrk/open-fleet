@@ -68,11 +68,15 @@ if (__name__ == "__main__" and not getattr(sys.flags, "safe_path", False) and sy
     del sys.path[0]
 
 import argparse
+import contextlib
 import functools
 import importlib
 import json
+import os
+import signal
 import statistics
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -305,7 +309,147 @@ def shard_command(shard, with_coverage=False):
     return cmd
 
 
-def run_shard(index, n, with_coverage=False):
+def _unit_weight(unit, weights, classes, fallback):
+    mod, _, cls = unit.partition(".")
+    if cls:
+        recorded = classes.get(mod) or {}
+        default = statistics.median(recorded.values()) if recorded else fallback
+        return mod, recorded.get(cls, default), True
+    return mod, weights.get(mod, fallback), False
+
+
+def subpartition(shard, workers, weights=None, classes=None, fixtures=None):
+    """LPT-split one shard's units across `min(workers, len(shard))` intra-runner workers."""
+    if workers < 1:
+        raise ValueError(f"worker count must be >= 1, got {workers}")
+    if not shard:
+        return []
+    if weights is None:
+        weights = WEIGHTS
+        classes = CLASS_WEIGHTS if classes is None else classes
+        fixtures = FIXTURE_SECONDS if fixtures is None else fixtures
+    classes = {} if classes is None else classes
+    fixtures = {} if fixtures is None else fixtures
+    k = min(workers, len(shard))
+    if k == 1:
+        return [sorted(shard)]
+    fallback = _fallback(weights)
+    scored = []
+    for unit in shard:
+        mod, seconds, is_split = _unit_weight(unit, weights, classes, fallback)
+        scored.append((unit, mod, seconds, is_split))
+    loads = [0.0] * k
+    buckets = [[] for _ in range(k)]
+    present = [set() for _ in range(k)]
+    for unit, mod, seconds, is_split in sorted(scored, key=lambda u: (-u[2], u[0])):
+        i = min(range(k), key=lambda j: (loads[j], j))
+        buckets[i].append(unit)
+        loads[i] += seconds
+        if is_split and mod not in present[i]:
+            loads[i] += fixtures.get(mod, 0.0)
+        present[i].add(mod)
+    return [sorted(b) for b in buckets if b]
+
+
+def _run_shard_parallel(index, n, shard, buckets, with_coverage):
+    """Run one shard's sub-buckets concurrently and combine their coverage into one file."""
+    wall = predicted_wall(shard)
+    max_bucket = max(predicted_wall(b) for b in buckets)
+    print(f"shard {index}/{n}: {len(shard)} units across {len(buckets)} workers, "
+          f"predicted ~{wall}s (worker max ~{max_bucket}s): " + " ".join(shard), flush=True)
+    base_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    started = {}
+    done = {}
+
+    def _on_sigterm(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    with tempfile.TemporaryDirectory(prefix="open-fleet-shard-") as tmp:
+        tmp_path = Path(tmp)
+        cov_dir = tmp_path / "cov"
+        if with_coverage:
+            cov_dir.mkdir()
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+            for wi, bucket in enumerate(buckets, start=1):
+                env = dict(base_env)
+                if with_coverage:
+                    env["COVERAGE_FILE"] = str(cov_dir / f"w{wi}")
+                log = open(tmp_path / f"w{wi}.log", "w+", encoding="utf-8", errors="replace")
+                try:
+                    proc = subprocess.Popen(
+                        shard_command(bucket, with_coverage),
+                        cwd=ROOT,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                except Exception:
+                    log.close()
+                    raise
+                started[wi] = (proc, log, time.monotonic())
+            pending = dict(started)
+            while pending:
+                for wi, (proc, log, t0) in list(pending.items()):
+                    rc = proc.poll()
+                    if rc is None:
+                        continue
+                    secs = time.monotonic() - t0
+                    log.seek(0)
+                    text = log.read()
+                    log.close()
+                    tag = "PASS" if rc == 0 else "FAIL"
+                    print(f"[shard {index}/{n} worker {wi}/{len(buckets)} {tag} {secs:.1f}s]",
+                          flush=True)
+                    if text:
+                        sys.stdout.write(text)
+                        if not text.endswith("\n"):
+                            sys.stdout.write("\n")
+                        sys.stdout.flush()
+                    done[wi] = rc
+                    del pending[wi]
+                if pending:
+                    time.sleep(0.2)
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            for wi, (proc, log, _) in started.items():
+                if wi in done:
+                    continue
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                log.close()
+        for wi in sorted(done):
+            if done[wi] != 0:
+                return done[wi]
+        if with_coverage:
+            sub_files = sorted(cov_dir.glob("w*.*"))
+            if not sub_files:
+                print(f"shard-tests: no worker coverage files found across {len(buckets)} workers",
+                      file=sys.stderr)
+                return 1
+            base_cov = os.environ.get("COVERAGE_FILE") or str(ROOT / ".coverage")
+            target = Path(f"{base_cov}.combined")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.unlink(missing_ok=True)
+            comb_env = dict(os.environ, COVERAGE_FILE=str(target))
+            comb = subprocess.run(
+                [sys.executable, "-m", "coverage", "combine", "--keep",
+                 *[str(p) for p in sub_files]],
+                cwd=ROOT,
+                env=comb_env,
+            )
+            if comb.returncode != 0 or not target.is_file():
+                print("shard-tests: failed to combine worker coverage files", file=sys.stderr)
+                return 1
+    return 0
+
+
+def run_shard(index, n, with_coverage=False, workers=1):
     modules = discover_modules()
     shards = partition(modules, n)
     errors = check(shards, modules)
@@ -314,6 +458,9 @@ def run_shard(index, n, with_coverage=False):
             print(f"shard-tests: {e}", file=sys.stderr)
         return 1
     shard = shards[index - 1]
+    if workers > 1 and len(shard) > 1:
+        buckets = subpartition(shard, workers)
+        return _run_shard_parallel(index, n, shard, buckets, with_coverage)
     wall = predicted_wall(shard)
     print(f"shard {index}/{n}: {len(shard)} units, predicted ~{wall}s: "
           + " ".join(shard), flush=True)
@@ -373,6 +520,8 @@ def main(argv=None):
     parser.add_argument("--shard", type=int, help="1-based shard to run")
     parser.add_argument("--with-coverage", action="store_true",
                         help="wrap the shard run in `coverage run --parallel-mode`")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="intra-shard parallel workers (default: 1)")
     parser.add_argument("--measure", metavar="MODULE",
                         help="time one test module per class and print its weight file")
     parser.add_argument("--scale", type=float, default=1.0,
@@ -380,6 +529,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.of < 1:
         print(f"shard-tests: --of must be >= 1, got {args.of}", file=sys.stderr)
+        return 2
+    if args.workers < 1:
+        print(f"shard-tests: --workers must be >= 1, got {args.workers}", file=sys.stderr)
         return 2
     if args.measure:
         if args.measure not in discover_modules() or args.scale <= 0:
@@ -408,7 +560,7 @@ def main(argv=None):
             print(f"shard-tests: --shard {args.shard} out of range for --of {args.of}",
                   file=sys.stderr)
             return 2
-        return run_shard(args.shard, args.of, args.with_coverage)
+        return run_shard(args.shard, args.of, args.with_coverage, workers=args.workers)
     parser.print_help()
     return 2
 
