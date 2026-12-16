@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <b>Autonomous engineering fleets for coding agents: give a bounded goal, get a SHA-verified outcome with evidence.</b><br/>
+  <b>The deterministic verification &amp; anti-reward-hacking layer for coding agents — prove AI-authored PRs didn't game the tests.</b><br/>
   <a href="docs/README.md">Documentation Hub</a> ·
   <a href="docs/getting-started.md">Quickstart</a> ·
   <a href="docs/install.md">Install</a> ·
@@ -26,6 +26,7 @@
   <a href="docs/comparison.md">Ecosystem Comparison</a> ·
   <a href="docs/concepts.md">Concepts</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/research/2026-12-16-way-ahead-strategy.md">Strategy</a> ·
   <a href="docs/troubleshooting.md">Troubleshooting</a> ·
   <a href=".github/CONTRIBUTING.md">Contributing</a> ·
   <a href=".github/SECURITY.md">Security</a> ·
@@ -34,18 +35,24 @@
 
 ---
 
-**open-fleet** is an open-source catalog of outcome-driven autonomous fleets for coding agents across the [open-fleet Runtime Provider Interface (RPI)](docs/runtimes.md) — running standalone on local POSIX (`OPEN_FLEET_RUNTIME=posix`, zero external daemon), on the [Orca](https://github.com/stablyai/orca) runtime, or across external multi-agent orchestrators (`overstory`, `t3code`, `ao`, `superset`, `openhands`, and more) and coding-agent harnesses. Originally started on Orca, `open-fleet` is an independent, runtime-agnostic project, not affiliated with or endorsed by Stably ([third-party notices](THIRD_PARTY_NOTICES.md)).
+**open-fleet** is an open-source, zero-LLM **deterministic verification & anti-reward-hacking engine** for coding agents — shipped as a single static Rust binary (`open-fleet`), a reusable PR GitHub Action, a 25-tool MCP server, and progressive outcome workflows.
 
-Each **mission** is a complete engineering workflow: a coordinator decomposes your goal into units, dispatches isolated workers (each loading a single methodology pack from [mattpocock/skills](https://github.com/mattpocock/skills), [garrytan/gstack](https://github.com/garrytan/gstack), or [addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)), and grades completion through an **independent, SHA-bound verifier** outside the worker session that produced the code.
+Use **Claude Code, Codex CLI, Cursor, GitHub Copilot, Orca, or OpenHands** to write code — and use **open-fleet** to prove they didn't cheat the bar:
+
+1. **Anti-testwashing & quality-floor gate (`open-fleet floor`):** Catches deleted or skipped tests, stripped assertions, inline linter/type-checker suppressions, empty catch/stub blocks, and lowered coverage/lint thresholds in milliseconds — in CI or locally via hooks, with base-ref waivers.
+2. **Independent SHA-bound verifier with executed negative controls (`open-fleet verify`):** Re-derives frozen acceptance criteria off-worker, checks git ancestry and `reviewed_sha == head_sha`, and **executes throwaway-worktree revert/mutation controls** proving the bound test actually turns `RED` without the fix.
+3. **VF-Bench (`bench/vf-bench/`):** Open verifier-soundness benchmark measuring **false-done rate** (`0/53` public gaming traps, `0/19` valid controls; `0/66` and `0/23` on independently held-out v1).
+4. **Core progressive-MCP autonomous workflows (`review-it`, `ship-it`, `clean-sweep`, `harden-it`):** Outcome-driven coordinator/worker fleets riding the [open-fleet Runtime Provider Interface (RPI)](docs/runtimes.md) (`posix` zero-daemon local runtime, [Orca](https://github.com/stablyai/orca), or external orchestrators), composing one methodology pack per worker ([mattpocock/skills](https://github.com/mattpocock/skills), [garrytan/gstack](https://github.com/garrytan/gstack), or [addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)). Originally started on Orca, `open-fleet` is an independent, runtime-agnostic project, not affiliated with or endorsed by Stably ([third-party notices](THIRD_PARTY_NOTICES.md)).
 
 | Your goal | Start here |
 |---|---|
-| **Install the unified CLI, MCP server, or Mission Control UI** | [CLI, MCP & Mission Control](docs/cli-and-mcp.md) · [Product blueprint](docs/product-blueprint.md) |
-| **Run your first mission in 5 minutes** | [Install](docs/install.md) → [Your first `review-it` dry run](docs/getting-started.md#your-first-mission-a-review-it-dry-run) |
-| **Roll out fleets on a greenfield or legacy codebase** | [Greenfield vs. Brownfield adoption guide](docs/adoption-guide.md) |
-| **Pick the right workflow for a task** | [Mission catalog by category](#the-mission-catalog) · [Prompt recipes](docs/recipes.md) |
+| **Stop AI agents from testwashing PRs in CI or hooks** | [Quick start](#quick-start) · [CLI, MCP & Mission Control](docs/cli-and-mcp.md) · [Rust Engine](docs/ENGINE.md) |
+| **See independent verification catch a gamed manifest live** | Run `open-fleet demo` · [VF-Bench soundness benchmark](bench/vf-bench/README.md) |
+| **Run your first verified mission in 5 minutes** | [Install](docs/install.md) → [Your first `review-it` dry run](docs/getting-started.md#your-first-mission-a-review-it-dry-run) |
+| **Roll out gates & fleets on a greenfield or legacy codebase** | [Greenfield vs. Brownfield adoption guide](docs/adoption-guide.md) · [Way-Ahead Strategy](docs/research/2026-12-16-way-ahead-strategy.md) |
+| **Pick the right workflow for a task** | [Core verified layer & mission catalog](#the-mission-catalog) · [Prompt recipes](docs/recipes.md) |
 | **Compare with `gstack`, `agent-skills`, `mattpocock`, & `superpowers`** | [Ecosystem comparison & pack composition](docs/comparison.md) |
-| **Run on Orca, standalone POSIX, or 12 other orchestrators** | [Multi-runtime & harness guide](docs/runtimes.md) (`OPEN_FLEET_RUNTIME=orca\|posix\|overstory\|...`) |
+| **Run on standalone POSIX, Orca, or experimental adapters** | [Multi-runtime & harness guide](docs/runtimes.md) (`OPEN_FLEET_RUNTIME=auto\|posix\|orca`) |
 | **Understand what a run proves (and doesn't)** | [The evidence protocol](#the-evidence-protocol) · [Proof status](#proof-status) · [Concepts](docs/concepts.md) |
 | **Contribute or run local contract tests** | [Local development](docs/development.md) — requires only `git` and Python ≥ 3.11 |
 
@@ -74,21 +81,25 @@ Each **mission** is a complete engineering workflow: a coordinator decomposes yo
 
 ## Quick start
 
-**Standalone Rust engine (zero Python, zero git clone — embeds the full mission catalog):**
+**Standalone Rust engine (zero Python, zero git clone — ~8 MB static binary with embedded catalog):**
 
 ```bash
-# Install the SHA-256-verified static binary (~8 MB, macOS & Linux)
+# Install the SHA-256-verified static binary (macOS & Linux)
 curl -fsSL https://raw.githubusercontent.com/ravidsrk/open-fleet/main/scripts/install-engine.sh | sh
-# Or via npm (no global install):  npx @open-fleet/cli init --harness claude,cursor
 
-open-fleet doctor                       # check binary, git, embedded catalog, harnesses & hooks
-open-fleet init --harness claude,cursor # install all missions + wire native floor & deny hooks
-open-fleet demo                         # see independent verification catch a gamed manifest live
-open-fleet route "review PR #42"        # pick the right mission + copy-ready launch prompt
-open-fleet ui --port 8765               # launch native Mission Control cockpit (zero Python)
+# 1. Catch AI testwashing, suppressed checks, and lowered thresholds on your current branch
+open-fleet floor --base origin/main
+
+# 2. See independent verification catch a gamed manifest live (zero LLM spend)
+open-fleet demo
+
+# 3. Check environment, wire Claude Code / harness hooks & MCP, or launch Mission Control
+open-fleet doctor
+open-fleet init --harness claude,cursor
+open-fleet ui --port 8765
 ```
 
-Pre-built binaries, SHA-256 checksums, and a Homebrew formula (`open-fleet.rb`) ship on every [`engine-v*` release](https://github.com/ravidsrk/open-fleet/releases); see [The Rust Engine](docs/ENGINE.md) and [CLI Contract](CLI-CONTRACT.md).
+Pre-built binaries, SHA-256 checksums, and a Homebrew formula (`open-fleet.rb`) ship on every [`engine-v*` release](https://github.com/ravidsrk/open-fleet/releases); see [The Rust Engine](docs/ENGINE.md), [CLI & MCP Reference](docs/cli-and-mcp.md), and [CLI Contract](CLI-CONTRACT.md). To gate pull requests in CI, wire the [reusable PR verification Action](.github/actions/open-fleet-verify/action.yml) (`open-fleet ci-check --workflow-snippet`).
 
 **From a git checkout (Python 3.11+ stdlib CLI / development):**
 
@@ -220,7 +231,12 @@ To run missions on a target repository, you need ([pinned prerequisites](docs/di
 
 ## The mission catalog
 
-Every mission represents a distinct engineering outcome with its own unit of work, state machine, convergence proof, and SHA-bound evidence contract. Missions are grouped below by **developer job-to-be-done**:
+Every mission represents a distinct engineering outcome with its own unit of work, state machine, convergence proof, and SHA-bound evidence contract.
+
+> [!NOTE]
+> **Start with the Core Verified Layer.** Most teams adopt `open-fleet` for its standalone verification gates (`open-fleet floor`, `open-fleet verify`, `open-fleet ci-check`) and the four flagship proven missions (**`review-it`**, **`ship-it`**, **`clean-sweep`**, **`harden-it`** — plus `self-run` missions `prove-it`, `reshape-it`, `document-it`, `root-cause`), which also run as `<1,250`-token/phase progressive MCP sessions (`open-fleet session`). Missions marked `doctrine-only` below are experimental specifications awaiting bound runs ([call for runs](docs/call-for-runs.md)), and the 12 external orchestrator adapters beyond `posix` and `orca` are `fixture-tested` ([certification matrix](docs/certification.md)).
+
+Missions are grouped below by **developer job-to-be-done**:
 
 ### 1. Plan, Build & Ship
 
