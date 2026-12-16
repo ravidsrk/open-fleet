@@ -415,6 +415,12 @@ enum Commands {
         quiet: bool,
         #[arg(long)]
         json: bool,
+        /// Emit SARIF 2.1.0 report to stdout (for GitHub Code Scanning / IDE tools).
+        #[arg(long, conflicts_with = "json")]
+        sarif: bool,
+        /// Also write SARIF 2.1.0 report to this file path.
+        #[arg(long = "sarif-out")]
+        sarif_out: Option<PathBuf>,
     },
     /// Content-free, SHA-256 hash-chained receipts for off-repo sends.
     Egress {
@@ -592,7 +598,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Composable PR verification gate (native floor-guard + diff-scope + optional verify.py).
+    /// Composable PR verification gate (native floor-guard + diff-scope + optional verify.py / auto-nc).
     #[command(name = "ci-check")]
     CiCheck {
         #[arg(long, default_value = "origin/main", allow_hyphen_values = true)]
@@ -607,6 +613,12 @@ enum Commands {
         strict_scope: bool,
         #[arg(long = "fail-on-risk-lenses")]
         fail_on_risk_lenses: bool,
+        #[arg(long = "sarif-out", default_value = "")]
+        sarif_out: String,
+        #[arg(long = "auto-nc")]
+        auto_nc: bool,
+        #[arg(long = "test-cmd", default_value = "", allow_hyphen_values = true)]
+        test_cmd: String,
         #[arg(long, default_value = "")]
         manifest: String,
         #[arg(long = "contract-source", default_value = "")]
@@ -693,6 +705,9 @@ enum Commands {
         with_hooks: Option<bool>,
         #[arg(long = "no-hooks", conflicts_with = "with_hooks")]
         no_hooks: bool,
+        /// Wire only Stop/TaskCompleted anti-testwashing floor hooks (skip mission skills and PreToolUse deny hook).
+        #[arg(long = "floor-only", conflicts_with = "no_hooks")]
+        floor_only: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -833,14 +848,21 @@ fn run() -> i32 {
             repo,
             quiet,
             json,
-        } => of_floor::run(&FloorConfig {
-            base,
-            constraints,
-            waivers,
-            repo,
-            quiet,
-            json,
-        }),
+            sarif,
+            sarif_out,
+        } => of_floor::run_with_options(
+            &FloorConfig {
+                base,
+                constraints,
+                waivers,
+                repo,
+                quiet,
+                json,
+            },
+            sarif,
+            sarif_out.as_deref(),
+            ENGINE_VERSION,
+        ),
         Commands::Egress { ledger, sub } => match sub {
             EgressCmd::Write {
                 sink,
@@ -1617,6 +1639,9 @@ fn run() -> i32 {
             skip_scope,
             strict_scope,
             fail_on_risk_lenses,
+            sarif_out,
+            auto_nc,
+            test_cmd,
             manifest,
             contract_source,
             contract_digest,
@@ -1655,6 +1680,9 @@ fn run() -> i32 {
                 run_diff_scope: !skip_scope,
                 strict_scope,
                 fail_on_risk_lenses,
+                sarif_out,
+                auto_nc,
+                test_cmd,
                 manifest,
                 contract_source,
                 contract_digest,
@@ -1856,6 +1884,7 @@ fn run() -> i32 {
             repo,
             with_hooks,
             no_hooks,
+            floor_only,
             dry_run,
             json,
         } => {
@@ -1871,6 +1900,7 @@ fn run() -> i32 {
                 home: home.unwrap_or_else(default_home),
                 repo,
                 with_hooks: effective_with_hooks,
+                floor_only,
                 dry_run,
                 json,
             };
@@ -1882,12 +1912,22 @@ fn run() -> i32 {
                         }
                     } else {
                         let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                        let flavor = if report.floor_only {
+                            ", floor-only"
+                        } else {
+                            ""
+                        };
                         println!(
-                            "{prefix}open-fleet init ({}, {}): catalog {} ({})",
+                            "{prefix}open-fleet init ({}, {}{flavor}): catalog {} ({})",
                             report.scope, report.mode, report.catalog_root, report.catalog_source
                         );
                         for t in &report.targets {
-                            let hook_note = if t.hook_wired {
+                            let hook_note = if t.hook_wired && !t.deny_hook_wired {
+                                format!(
+                                    " + floor hooks wired in {}",
+                                    t.settings_path.as_deref().unwrap_or("settings.json")
+                                )
+                            } else if t.hook_wired {
                                 format!(
                                     " + floor & deny hooks wired in {}",
                                     t.settings_path.as_deref().unwrap_or("settings.json")
