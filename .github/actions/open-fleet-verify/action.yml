@@ -32,6 +32,26 @@ inputs:
     description: Fail when any high-risk lens (SECURITY/AUTH/MIGRATIONS/PERF/A11Y) triggers
     required: false
     default: "false"
+  sarif-file:
+    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning)
+    required: false
+    default: ""
+  auto-nc:
+    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails)
+    required: false
+    default: "false"
+  test-cmd:
+    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true)
+    required: false
+    default: ""
+  auto-download:
+    description: Auto-download the SHA-256-verified static Rust open-fleet binary when not preinstalled
+    required: false
+    default: "true"
+  engine-version:
+    description: Pinned open-fleet engine release version to download when auto-download is enabled
+    required: false
+    default: "1.1.1"
   manifest:
     description: Optional path to a unit JSON evidence manifest for verify.py
     required: false
@@ -112,6 +132,11 @@ runs:
         OF_RUN_DIFF_SCOPE: ${{ inputs.run-diff-scope }}
         OF_STRICT_SCOPE: ${{ inputs.strict-scope }}
         OF_FAIL_ON_RISK_LENSES: ${{ inputs.fail-on-risk-lenses }}
+        OF_SARIF_FILE: ${{ inputs.sarif-file }}
+        OF_AUTO_NC: ${{ inputs.auto-nc }}
+        OF_TEST_CMD: ${{ inputs.test-cmd }}
+        OF_AUTO_DOWNLOAD: ${{ inputs.auto-download }}
+        OF_ENGINE_VERSION: ${{ inputs.engine-version }}
         OF_MANIFEST: ${{ inputs.manifest }}
         OF_CONTRACT_SOURCE: ${{ inputs.contract-source }}
         OF_CONTRACT_DIGEST: ${{ inputs.contract-digest }}
@@ -138,6 +163,36 @@ runs:
             OF_BIN="$OPEN_FLEET_BIN"
           elif command -v open-fleet >/dev/null 2>&1; then
             OF_BIN="$(command -v open-fleet)"
+          elif [ "$(_lc "$OF_AUTO_DOWNLOAD")" = "true" ] || [ "$(_lc "$OF_AUTO_DOWNLOAD")" = "1" ]; then
+            os="$(uname -s)"
+            arch="$(uname -m)"
+            asset=""
+            case "$os:$arch" in
+              Linux:x86_64|Linux:amd64) asset="open-fleet-linux-x64" ;;
+              Linux:aarch64|Linux:arm64) asset="open-fleet-linux-arm64" ;;
+              Darwin:arm64|Darwin:aarch64) asset="open-fleet-darwin-arm64" ;;
+              Darwin:x86_64) asset="open-fleet-darwin-x64" ;;
+            esac
+            if [ -n "$asset" ]; then
+              if ! printf '%s' "$OF_ENGINE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$'; then
+                echo "::error::Invalid engine-version input: $OF_ENGINE_VERSION"
+                exit 2
+              fi
+              dl_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/open-fleet-engine.XXXXXX")"
+              chmod 700 "$dl_dir"
+              bin_path="$dl_dir/open-fleet"
+              base_url="https://github.com/ravidsrk/open-fleet/releases/download/engine-v${OF_ENGINE_VERSION}"
+              curl -fsSL -o "$dl_dir/$asset" "$base_url/$asset"
+              curl -fsSL -o "$dl_dir/$asset.sha256" "$base_url/$asset.sha256"
+              if command -v sha256sum >/dev/null 2>&1; then
+                (cd "$dl_dir" && sha256sum --check --strict "$asset.sha256")
+              else
+                (cd "$dl_dir" && shasum -a 256 -c "$asset.sha256")
+              fi
+              mv "$dl_dir/$asset" "$bin_path"
+              chmod 755 "$bin_path"
+              OF_BIN="$bin_path"
+            fi
           fi
         fi
         if [ -n "$OF_BIN" ]; then
@@ -146,6 +201,9 @@ runs:
           case "$(_lc "$OF_RUN_DIFF_SCOPE")" in 0|false|no|off) args+=(--skip-scope) ;; esac
           case "$(_lc "$OF_STRICT_SCOPE")" in 1|true|yes|on) args+=(--strict-scope) ;; esac
           case "$(_lc "$OF_FAIL_ON_RISK_LENSES")" in 1|true|yes|on) args+=(--fail-on-risk-lenses) ;; esac
+          [ -n "$OF_SARIF_FILE" ] && args+=(--sarif-out "$OF_SARIF_FILE")
+          case "$(_lc "$OF_AUTO_NC")" in 1|true|yes|on) args+=(--auto-nc) ;; esac
+          [ -n "$OF_TEST_CMD" ] && args+=(--test-cmd "$OF_TEST_CMD")
           [ -n "$OF_MANIFEST" ] && args+=(--manifest "$OF_MANIFEST")
           [ -n "$OF_CONTRACT_SOURCE" ] && args+=(--contract-source "$OF_CONTRACT_SOURCE")
           [ -n "$OF_CONTRACT_DIGEST" ] && args+=(--contract-digest "$OF_CONTRACT_DIGEST")
@@ -158,7 +216,11 @@ runs:
           [ -n "$OF_UNIT_CLASS" ] && args+=(--unit-class "$OF_UNIT_CLASS")
           [ -n "$OF_LIGHTING" ] && args+=(--lighting "$OF_LIGHTING")
           [ -n "$OF_LANE" ] && args+=(--lane "$OF_LANE")
-          OPEN_FLEET_ROOT="$ROOT_DIR" "$OF_BIN" "${args[@]}"
+          if [ -d "$ROOT_DIR/skills" ] && [ -f "$ROOT_DIR/runtime/quarantine.json" ]; then
+            OPEN_FLEET_ROOT="$ROOT_DIR" "$OF_BIN" "${args[@]}"
+          else
+            "$OF_BIN" "${args[@]}"
+          fi
         else
           python3 -I "$ROOT_DIR/open_fleet/ci_action.py" --root "$ROOT_DIR" --repo "$OF_REPO"
         fi

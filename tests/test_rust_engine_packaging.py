@@ -133,6 +133,38 @@ class RustEnginePackaging(unittest.TestCase):
             self.assertTrue((Path(tmp) / ".cursor" / "skills" / "ship-it").is_symlink())
             self.assertTrue((Path(tmp) / ".claude" / "settings.json").is_file())
 
+        with tempfile.TemporaryDirectory(prefix="of-floor-only-smoke-") as tmp_fo:
+            fo = subprocess.run(
+                [str(binary), "init", "--repo", str(ROOT), "--home", tmp_fo,
+                 "--harness", "claude", "--floor-only", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            fo_res = json.loads(fo.stdout)
+            self.assertTrue(fo_res["ok"])
+            self.assertTrue(fo_res["floor_only"])
+            self.assertEqual(fo_res["targets"][0]["missions_installed"], 0)
+            self.assertTrue(fo_res["targets"][0]["hook_wired"])
+            self.assertFalse((Path(tmp_fo) / ".claude" / "skills").exists())
+            settings = json.loads((Path(tmp_fo) / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("Stop", settings["hooks"])
+            self.assertIn("TaskCompleted", settings["hooks"])
+            self.assertNotIn("PreToolUse", settings["hooks"])
+
+        sarif = subprocess.run(
+            [str(binary), "floor", "--base", "HEAD", "--sarif"],
+            cwd=str(ROOT), capture_output=True, text=True, check=True,
+        )
+        sarif_doc = json.loads(sarif.stdout)
+        self.assertEqual(sarif_doc["version"], "2.1.0")
+        self.assertEqual(sarif_doc["runs"][0]["tool"]["driver"]["name"], "open-fleet floor")
+
+        auto_nc_help = subprocess.run(
+            [str(binary), "verify", "--auto-nc", "--help"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("--auto-nc", auto_nc_help.stdout)
+        self.assertIn("--test-cmd", auto_nc_help.stdout)
+
 
 class RustOracleHarnesses(unittest.TestCase):
     @staticmethod
