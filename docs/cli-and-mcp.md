@@ -65,12 +65,12 @@ open-fleet ui --port 8765
 | `open-fleet route "<goal>" [--top 5] [--json]` | Scores your goal against mission metadata and catalog synonyms to recommend the best-matching mission and prompt. |
 | `open-fleet session {start,list,packet,approve,advance,benchmark}` | Runs progressive MCP-backed mission state machines (<5,000 tokens per phase, ~96% average token reduction), enforcing receipts, human one-way gate approvals (rejecting agent/bot self-approval), and `chain_check.py` terminal validation. |
 | `open-fleet solo-review --base <ref> [--contract ...] [--manifest ...] [--lighting auto\|lit\|dark-eligible] [--nc-command ...]` | Honest solo-developer verified review lane: runs `diff_scope.py` + `floor_guard.py`, enforces the irreversibility stop-list (`AUTH`/`SECURITY`/`MIGRATIONS` remain strictly `lit`), emits a build-blind review packet for cross-model reviewers, and optionally invokes `verify.py` (never spoofing GitHub approvals). |
-| `open-fleet ci-check --base <ref> [--manifest ...] [--workflow-snippet]` | Runs the composite PR verification gate (`floor_guard.py` + `diff_scope.py` + optional `verify.py`) locally or prints a drop-in GitHub Actions workflow using `.github/actions/open-fleet-verify`. |
+| `open-fleet ci-check --base <ref> [--sarif-out PATH] [--auto-nc --test-cmd CMD] [--manifest ...] [--workflow-snippet]` | Runs the composite PR verification gate (`floor_guard.py` + `diff_scope.py` + optional manifest-free `--auto-nc` or manifest-bound `verify.py`, with optional SARIF 2.1.0 output) locally or prints a drop-in GitHub Actions workflow using `.github/actions/open-fleet-verify`. |
 | `open-fleet readiness [--check-cert] [--probes] [--json]` | Honest proof-graduation backlog (`doctrine-only` → bound `self-run`), locally actionable harness certification matrix, live `certification.py check`, and 5 pre-launch safety probes (`first_run.py probes`). |
 | `open-fleet status [--repo DIR] [--db PATH] [--json]` | Reads live SQLite `runtime.db` (`runs`, `tasks`, `dispatches`, `gates`, `merge_queue`), `.orca/events.jsonl`, `.orca/egress.jsonl`, and `docs/DECISIONS.md`. |
 | `open-fleet certify [--provider NAME] [--json]` | Prints the honest certification matrix (`live-witnessed` vs `fixture-tested` vs `source-only` vs `unsupported`). |
 | `open-fleet demo [--include-first-run] [--profile ro\|rw] [--json]` | Runs the negative-control head-to-head proof demo and optional standalone `posix` inert first-run witness. |
-| `open-fleet preflight ...` / `open-fleet verify ...` / `open-fleet floor ...` | Clean pass-through wrappers over `preflight.py` (defaulting to `OPEN_FLEET_RUNTIME=auto`), `verify.py`, and `floor_guard.py`. |
+| `open-fleet preflight ...` / `open-fleet verify ...` / `open-fleet floor ...` | Native Rust verification gates (and Python pass-through wrappers): `floor` supports `--sarif` / `--sarif-out PATH` (SARIF 2.1.0 for GitHub Code Scanning), `verify` supports manifest-free `--auto-nc --base <ref> --test-cmd <cmd>` (auto-reverts changed production files to merge-base and rejects tautological tests), and `init --floor-only` wires only Claude `Stop`/`TaskCompleted` completion checks with zero skills installed. |
 | `open-fleet mcp [--repo DIR] [--print-config <host>]` | Starts the standards-compliant MCP JSON-RPC 2.0 stdio server, or prints the exact MCP registration config for your host. |
 | `open-fleet ui [--host 127.0.0.1] [--port 8765] [--repo DIR]` | Starts **open-fleet Mission Control**, a local web cockpit over the catalog, sessions, solo review, readiness workbench, and live fleet state. |
 
@@ -87,9 +87,12 @@ Add `open-fleet`'s quality-floor guard, scope-gated risk lens detection, and opt
     base-ref: origin/${{ github.base_ref }}
     run-floor-guard: "true"
     run-diff-scope: "true"
+    sarif-file: open-fleet-floor.sarif
+    auto-nc: "true"
+    test-cmd: "pytest -q"
 ```
 
-All inputs are forwarded to `open_fleet/ci_action.py` strictly through `env:` (no shell interpolation of `${{ inputs.* }}` inside `run:`), and the action emits `$GITHUB_OUTPUT` keys (`overall-ok`, `floor-guard-status`, `diff-scope-status`, `verify-status`, `triggered-lenses`) plus a Markdown table in `$GITHUB_STEP_SUMMARY`.
+When the static Rust binary is not preinstalled, the action auto-downloads the SHA-256-verified release binary (`auto-download: "true"`, pinned via `engine-version`) and falls back to `open_fleet/ci_action.py` when `OPEN_FLEET_ENGINE=python`. All inputs are forwarded strictly through `env:` (no shell interpolation of `${{ inputs.* }}` inside `run:`), and the action emits `$GITHUB_OUTPUT` keys (`overall-ok`, `floor-guard-status`, `diff-scope-status`, `verify-status`, `triggered-lenses`) plus a Markdown table in `$GITHUB_STEP_SUMMARY`.
 
 ---
 

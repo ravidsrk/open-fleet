@@ -668,6 +668,7 @@ impl MissionControlApp {
                 home,
                 repo: self.repo.clone(),
                 with_hooks: profile.supports_hooks,
+                floor_only: false,
                 dry_run: true,
                 json: true,
             }) {
