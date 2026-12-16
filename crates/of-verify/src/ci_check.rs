@@ -2,12 +2,13 @@
 //! composable PR verification runner using native `of_floor` + `diff_scope` + `verify`.
 
 use crate::diff_scope::scope_to_json;
-use of_floor::{evaluate as eval_floor, FloorConfig};
+use crate::verify::{run_auto_nc, AutoNcArgs};
+use of_floor::{evaluate as eval_floor, write_sarif_file, FloorConfig};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const RISK_LENS_FLAGS: &[&str] = &["SECURITY", "AUTH", "MIGRATIONS", "PERF", "A11Y"];
@@ -21,6 +22,9 @@ pub struct CiCheckArgs {
     pub run_diff_scope: bool,
     pub strict_scope: bool,
     pub fail_on_risk_lenses: bool,
+    pub sarif_out: String,
+    pub auto_nc: bool,
+    pub test_cmd: String,
     pub manifest: String,
     pub contract_source: String,
     pub contract_digest: String,
@@ -45,6 +49,9 @@ impl Default for CiCheckArgs {
             run_diff_scope: true,
             strict_scope: false,
             fail_on_risk_lenses: false,
+            sarif_out: String::new(),
+            auto_nc: false,
+            test_cmd: String::new(),
             manifest: String::new(),
             contract_source: String::new(),
             contract_digest: String::new(),
@@ -162,9 +169,19 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
             quiet: true,
             json: true,
         });
-        let ok = fg.exit_code == 0;
-        let output = if fg.findings.is_empty() {
-            if ok {
+        let mut ok = fg.exit_code == 0;
+        let mut sarif_err: Option<String> = None;
+        let sarif_path = args.sarif_out.trim();
+        if !sarif_path.is_empty() {
+            if let Err(err) =
+                write_sarif_file(Path::new(sarif_path), &fg, env!("CARGO_PKG_VERSION"))
+            {
+                ok = false;
+                sarif_err = Some(err);
+            }
+        }
+        let mut output = if fg.findings.is_empty() {
+            if fg.exit_code == 0 {
                 "floor-guard: clean".to_string()
             } else {
                 fg.status.clone()
@@ -176,14 +193,18 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if let Some(ref serr) = sarif_err {
+            output = format!("{output}\nsarif error: {serr}");
+        }
         (
             ok,
             json!({
                 "skipped": false,
                 "ok": ok,
-                "returncode": fg.exit_code,
+                "returncode": if sarif_err.is_some() { 2 } else { fg.exit_code },
                 "status": if ok { "pass" } else { "fail" },
                 "output": output,
+                "sarif_out": if sarif_path.is_empty() { Value::Null } else { Value::String(sarif_path.to_string()) },
             }),
         )
     } else {
@@ -286,6 +307,55 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 }),
             ),
         }
+    } else if args.auto_nc {
+        let cmd_str = if !args.test_cmd.trim().is_empty() {
+            args.test_cmd.trim().to_string()
+        } else {
+            args.nc_command.trim().to_string()
+        };
+        let (code, payload) = run_auto_nc(&AutoNcArgs {
+            base: base_ref.to_string(),
+            head: "HEAD".to_string(),
+            test_cmd: cmd_str,
+            paths: Vec::new(),
+            git_dir: Some(args.repo.display().to_string()),
+            json: true,
+        });
+        let ok = code == 0;
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(err) = payload.get("error").and_then(|v| v.as_str()) {
+            lines.push(err.to_string());
+        }
+        if let Some(arr) = payload.get("fatal").and_then(|v| v.as_array()) {
+            for f in arr.iter().filter_map(|v| v.as_str()) {
+                lines.push(format!("FAIL: {f}"));
+            }
+        }
+        if let Some(arr) = payload.get("notes").and_then(|v| v.as_array()) {
+            for n in arr.iter().filter_map(|v| v.as_str()) {
+                lines.push(n.to_string());
+            }
+        }
+        let status_detail = payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if ok { "pass" } else { "fail" });
+        if lines.is_empty() {
+            lines.push(format!("auto-nc: {status_detail}"));
+        }
+        (
+            ok,
+            json!({
+                "skipped": false,
+                "mode": "auto-nc",
+                "ok": ok,
+                "returncode": code,
+                "status": if ok { "pass" } else { "fail" },
+                "auto_nc_status": status_detail,
+                "reverted_paths": payload.get("reverted_paths").cloned().unwrap_or_else(|| json!([])),
+                "output": lines.join("\n"),
+            }),
+        )
     } else {
         (
             true,
@@ -494,5 +564,70 @@ mod tests {
         };
         let err = run_ci_verify(&args).expect_err("must reject leading dash");
         assert!(err.contains("option-shaped"), "{err}");
+    }
+
+    #[test]
+    fn run_ci_verify_emits_sarif_and_runs_auto_nc() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "of-ci-sarif-auto-nc-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // Docs-only change: clean floor SARIF + auto-nc skips cleanly.
+        std::fs::write(dir.join("README.md"), "# demo v2\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "docs"]);
+
+        let sarif_path = dir.join("floor.sarif");
+        let args = CiCheckArgs {
+            base: base_sha,
+            repo: dir.clone(),
+            run_floor_guard: true,
+            run_diff_scope: true,
+            sarif_out: sarif_path.display().to_string(),
+            auto_nc: true,
+            test_cmd: "pytest -q".to_string(),
+            ..CiCheckArgs::default()
+        };
+        let res = run_ci_verify(&args).expect("ci_verify");
+        assert_eq!(res["ok"], json!(true), "{res}");
+        assert_eq!(res["verify"]["mode"], json!("auto-nc"));
+        assert_eq!(
+            res["verify"]["auto_nc_status"],
+            json!("skipped_no_production_diff")
+        );
+        let sarif_raw = std::fs::read_to_string(&sarif_path).expect("read sarif");
+        let sarif: Value = serde_json::from_str(&sarif_raw).expect("parse sarif");
+        assert_eq!(sarif["version"], json!("2.1.0"));
+        assert_eq!(sarif["runs"][0]["results"], json!([]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
