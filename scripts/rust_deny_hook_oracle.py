@@ -78,6 +78,24 @@ def _rewrite_call(binary, cmd, kwargs):
     return new_cmd, new_kw
 
 
+SUITES = {
+    "deny_hook": ("test_deny_hook_oracle", ROOT / "tests" / "test_deny_hook.py", SKIP_DENY_HOOK),
+    "multi": ("test_deny_hook_multi_oracle", ROOT / "tests" / "test_deny_hook_multi_harness.py", SKIP_MULTI),
+    "conformance": ("test_deny_hook_conf_oracle", ROOT / "tests" / "test_deny_hook_conformance.py", SKIP_CONFORMANCE),
+    "trajectory": ("test_trajectory_evals_oracle", ROOT / "tests" / "test_trajectory_evals.py", frozenset()),
+}
+
+
+def _add_args(ap):
+    ap.add_argument(
+        "--suite",
+        choices=sorted(SUITES),
+        action="append",
+        default=None,
+        help="Run only the named deny-hook sub-suite(s) (default: all four).",
+    )
+
+
 def _build_suite(binary, suite, args):
     real_run = subprocess.run
 
@@ -87,14 +105,10 @@ def _build_suite(binary, suite, args):
 
     subprocess.run = rust_run
 
-    suites = [
-        ("test_deny_hook_oracle", ROOT / "tests" / "test_deny_hook.py", SKIP_DENY_HOOK),
-        ("test_deny_hook_multi_oracle", ROOT / "tests" / "test_deny_hook_multi_harness.py", SKIP_MULTI),
-        ("test_deny_hook_conf_oracle", ROOT / "tests" / "test_deny_hook_conformance.py", SKIP_CONFORMANCE),
-        ("test_trajectory_evals_oracle", ROOT / "tests" / "test_trajectory_evals.py", frozenset()),
-    ]
+    selected_keys = args.suite or list(SUITES)
     added = 0
-    for mod_name, path, skips in suites:
+    for key in selected_keys:
+        mod_name, path, skips = SUITES[key]
         mod = _oracle.load_module(mod_name, path)
         added += _oracle.add_module_tests(
             suite, mod, skip_methods=skips, pattern=args.pattern,
@@ -110,6 +124,7 @@ def main(argv=None):
             "Run all 4 deny-hook & trajectory suites against native `open-fleet deny-hook`.",
             _build_suite,
             argv,
+            extra_args=_add_args,
         )
     finally:
         subprocess.run = saved_run
