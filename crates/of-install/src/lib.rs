@@ -420,6 +420,7 @@ pub struct InstallConfig {
     pub home: PathBuf,
     pub repo: PathBuf,
     pub with_hooks: bool,
+    pub floor_only: bool,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -442,6 +443,7 @@ pub struct HarnessInstallResult {
 pub struct InstallReport {
     pub ok: bool,
     pub dry_run: bool,
+    pub floor_only: bool,
     pub mode: String,
     pub scope: String,
     pub catalog_root: String,
@@ -629,18 +631,36 @@ fn write_atomic_sibling(target: &Path, content: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn merge_claude_floor_only_hooks(
+    settings_path: &Path,
+    bin_cmd: &str,
+    dry_run: bool,
+) -> Result<bool, String> {
+    merge_claude_hooks_inner(settings_path, bin_cmd, None, false, dry_run)
+}
+
 pub fn merge_claude_floor_hooks(
     settings_path: &Path,
     bin_cmd: &str,
     dry_run: bool,
 ) -> Result<bool, String> {
-    merge_claude_floor_hooks_with_worktree(settings_path, bin_cmd, None, dry_run)
+    merge_claude_hooks_inner(settings_path, bin_cmd, None, true, dry_run)
 }
 
 pub fn merge_claude_floor_hooks_with_worktree(
     settings_path: &Path,
     bin_cmd: &str,
     worktree: Option<&Path>,
+    dry_run: bool,
+) -> Result<bool, String> {
+    merge_claude_hooks_inner(settings_path, bin_cmd, worktree, true, dry_run)
+}
+
+fn merge_claude_hooks_inner(
+    settings_path: &Path,
+    bin_cmd: &str,
+    worktree: Option<&Path>,
+    include_deny: bool,
     dry_run: bool,
 ) -> Result<bool, String> {
     if bin_cmd.is_empty() || bin_cmd.contains('\0') {
@@ -718,7 +738,7 @@ pub fn merge_claude_floor_hooks_with_worktree(
         }
     }
 
-    {
+    if include_deny {
         let pre_entries = hooks
             .entry("PreToolUse")
             .or_insert_with(|| json!([]))
@@ -906,41 +926,57 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
     let mut any_user_unarmed_hook = false;
     for profile in selected {
         let skills_dir = base_dir.join(profile.skills_rel);
-        if !cfg.dry_run {
-            fs::create_dir_all(&skills_dir)
-                .map_err(|e| format!("mkdir {}: {e}", skills_dir.display()))?;
-            for m in &missions {
-                let src = catalog_root.join("skills").join(m);
-                let dst = skills_dir.join(m);
-                install_skill(&src, &dst, &cfg.mode)?;
+        let missions_installed = if cfg.floor_only {
+            0
+        } else {
+            if !cfg.dry_run {
+                fs::create_dir_all(&skills_dir)
+                    .map_err(|e| format!("mkdir {}: {e}", skills_dir.display()))?;
+                for m in &missions {
+                    let src = catalog_root.join("skills").join(m);
+                    let dst = skills_dir.join(m);
+                    install_skill(&src, &dst, &cfg.mode)?;
+                }
             }
-        }
+            missions.len()
+        };
         let mut hook_wired = false;
+        let mut deny_hook_wired = false;
         let mut settings_out = None;
         let mut deny_hook_worktree_armed = false;
         let mut deny_hook_note = None;
-        if cfg.with_hooks && profile.supports_hooks {
+        if (cfg.with_hooks || cfg.floor_only) && profile.supports_hooks {
             if let Some(rel) = profile.settings_rel {
                 let sp = base_dir.join(rel);
-                hook_wired = merge_claude_floor_hooks_with_worktree(
-                    &sp,
-                    &exe_raw,
-                    project_worktree.as_deref(),
-                    cfg.dry_run,
-                )?;
-                settings_out = Some(sp.to_string_lossy().into_owned());
-                if let Some(ref wt) = project_worktree {
-                    deny_hook_worktree_armed = hook_wired;
-                    deny_hook_note = Some(format!(
-                        "PreToolUse deny-hook worktree boundary armed for {}",
-                        wt.display()
-                    ));
-                } else if hook_wired {
-                    any_user_unarmed_hook = true;
+                if cfg.floor_only {
+                    hook_wired = merge_claude_floor_only_hooks(&sp, &exe_raw, cfg.dry_run)?;
+                    settings_out = Some(sp.to_string_lossy().into_owned());
                     deny_hook_note = Some(
-                        "Per-worktree boundary enforcement is armed via `--scope project` or `open-fleet deny-hook --settings <WORKTREE>`."
+                        "floor-only mode: wired Stop/TaskCompleted anti-testwashing hooks without mission skills or PreToolUse deny hook."
                             .to_string(),
                     );
+                } else {
+                    hook_wired = merge_claude_floor_hooks_with_worktree(
+                        &sp,
+                        &exe_raw,
+                        project_worktree.as_deref(),
+                        cfg.dry_run,
+                    )?;
+                    deny_hook_wired = hook_wired;
+                    settings_out = Some(sp.to_string_lossy().into_owned());
+                    if let Some(ref wt) = project_worktree {
+                        deny_hook_worktree_armed = hook_wired;
+                        deny_hook_note = Some(format!(
+                            "PreToolUse deny-hook worktree boundary armed for {}",
+                            wt.display()
+                        ));
+                    } else if hook_wired {
+                        any_user_unarmed_hook = true;
+                        deny_hook_note = Some(
+                            "Per-worktree boundary enforcement is armed via `--scope project` or `open-fleet deny-hook --settings <WORKTREE>`."
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -948,16 +984,21 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
             harness: profile.id.to_string(),
             label: profile.label.to_string(),
             skills_dir: skills_dir.to_string_lossy().into_owned(),
-            missions_installed: missions.len(),
+            missions_installed,
             hook_wired,
-            deny_hook_wired: hook_wired,
+            deny_hook_wired,
             deny_hook_worktree_armed,
             deny_hook_note,
             settings_path: settings_out,
         });
     }
 
-    let note = if any_user_unarmed_hook {
+    let note = if cfg.floor_only {
+        Some(
+            "Floor-only mode installed Stop/TaskCompleted anti-testwashing hooks with zero mission skills."
+                .to_string(),
+        )
+    } else if any_user_unarmed_hook {
         Some(
             "User-scope install wired Stop/TaskCompleted floor hooks and PreToolUse deny hook; arm per-worktree boundary enforcement with `--scope project` or `open-fleet deny-hook --settings <WORKTREE>`."
                 .to_string(),
@@ -969,6 +1010,7 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
     Ok(InstallReport {
         ok: true,
         dry_run: cfg.dry_run,
+        floor_only: cfg.floor_only,
         mode: cfg.mode.clone(),
         scope: cfg.scope.clone(),
         catalog_root: catalog_root.to_string_lossy().into_owned(),
@@ -1154,6 +1196,7 @@ mod tests {
             home: home.clone(),
             repo: repo.clone(),
             with_hooks: true,
+            floor_only: false,
             dry_run: false,
             json: false,
         };
@@ -1188,6 +1231,7 @@ mod tests {
             home: home.clone(),
             repo: repo.clone(),
             with_hooks: true,
+            floor_only: false,
             dry_run: false,
             json: false,
         };
@@ -1204,6 +1248,57 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("deny-hook --settings"));
+
+        if let Some(v) = saved_root {
+            env::set_var("OPEN_FLEET_ROOT", v);
+        }
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn floor_only_wires_stop_hooks_without_skills_or_deny_hook() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved_root = env::var_os("OPEN_FLEET_ROOT");
+        env::remove_var("OPEN_FLEET_ROOT");
+
+        let home = fresh_tmp("floor-only-home");
+        let repo = fresh_tmp("floor-only-repo");
+        let cfg = InstallConfig {
+            harness: "claude".to_string(),
+            scope: "project".to_string(),
+            mode: "symlink".to_string(),
+            home: home.clone(),
+            repo: repo.clone(),
+            with_hooks: true,
+            floor_only: true,
+            dry_run: false,
+            json: false,
+        };
+        let report = install(&cfg).expect("floor-only install");
+        assert!(report.ok);
+        assert!(report.floor_only);
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(report.targets[0].missions_installed, 0);
+        assert!(report.targets[0].hook_wired);
+        assert!(!report.targets[0].deny_hook_wired);
+        assert!(!repo.join(".claude/skills").exists());
+
+        let sp = repo.join(".claude/settings.json");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read settings")).expect("json");
+        assert_eq!(parsed["hooks"]["Stop"].as_array().expect("stop").len(), 1);
+        assert_eq!(
+            parsed["hooks"]["TaskCompleted"]
+                .as_array()
+                .expect("tc")
+                .len(),
+            1
+        );
+        assert!(
+            parsed["hooks"].get("PreToolUse").is_none(),
+            "floor-only must not install PreToolUse deny hook"
+        );
 
         if let Some(v) = saved_root {
             env::set_var("OPEN_FLEET_ROOT", v);

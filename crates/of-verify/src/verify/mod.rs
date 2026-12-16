@@ -3566,7 +3566,440 @@ fn parse_raw_args(raw: &[OsString]) -> Result<Option<VerifyArgs>, String> {
     Ok(Some(out))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AutoNcArgs {
+    pub base: String,
+    pub head: String,
+    pub test_cmd: String,
+    pub paths: Vec<String>,
+    pub git_dir: Option<String>,
+    pub json: bool,
+}
+
+fn is_doc_only_path(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    if low.starts_with("docs/") || low.starts_with("changelog.d/") {
+        return true;
+    }
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    if matches!(
+        fname,
+        "license"
+            | "license.md"
+            | "license.txt"
+            | "readme"
+            | "readme.md"
+            | "changelog"
+            | "changelog.md"
+    ) {
+        return true;
+    }
+    matches!(
+        low.rsplit('.').next(),
+        Some(
+            "md" | "txt" | "rst" | "adoc" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico"
+        )
+    )
+}
+
+fn resolve_auto_nc_commit(
+    ctx: &mut VerifyCtx,
+    spec: &str,
+    allow_origin_fallback: bool,
+) -> Result<String, String> {
+    if spec.trim().is_empty() || spec.starts_with('-') || spec.contains('\0') {
+        return Err(format!("invalid git ref {spec:?}"));
+    }
+    let query = format!("{spec}^{{commit}}");
+    let (rc, out) = ctx.git_str(&["rev-parse", "--verify", &query], 10);
+    if rc == 0 {
+        let sha = out.trim().to_string();
+        if is_hex40(&sha) {
+            return Ok(sha);
+        }
+    }
+    if allow_origin_fallback && !spec.starts_with("refs/") && !spec.starts_with("origin/") {
+        let orig_q = format!("refs/remotes/origin/{spec}^{{commit}}");
+        let (orc, oout) = ctx.git_str(&["rev-parse", "--verify", &orig_q], 10);
+        if orc == 0 {
+            let sha = oout.trim().to_string();
+            if is_hex40(&sha) {
+                return Ok(sha);
+            }
+        }
+    }
+    Err(format!("cannot resolve commit for ref {spec:?}"))
+}
+
+pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
+    if args.base.trim().is_empty() {
+        return (
+            1,
+            json!({"ok": false, "status": "usage_error", "error": "--auto-nc requires --base <REF>"}),
+        );
+    }
+    if args.test_cmd.trim().is_empty() {
+        return (
+            1,
+            json!({"ok": false, "status": "usage_error", "error": "--auto-nc requires --test-cmd / --nc-command <CMD>"}),
+        );
+    }
+    let mut ctx = VerifyCtx::new();
+    ctx.roots_git = args
+        .git_dir
+        .as_deref()
+        .and_then(|s| fs::canonicalize(s).ok())
+        .filter(|p| p.is_dir());
+    ctx.pin_git();
+    if ctx.git_bin.is_none() {
+        return (
+            1,
+            json!({"ok": false, "status": "usage_error", "error": "dependency: git not on PATH"}),
+        );
+    }
+    match validate_root_arg(&ctx, "--git-dir", args.git_dir.as_deref()) {
+        Ok(gd) => {
+            ctx.roots_git = gd;
+            ctx.split_cache = None;
+            ctx.discovery_cache.clear();
+        }
+        Err(e) => {
+            return (1, json!({"ok": false, "status": "usage_error", "error": e}));
+        }
+    }
+    let head_spec = if args.head.trim().is_empty() {
+        "HEAD"
+    } else {
+        args.head.trim()
+    };
+    let head_sha = match resolve_auto_nc_commit(&mut ctx, head_spec, false) {
+        Ok(s) => s,
+        Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
+    };
+    let base_commit = match resolve_auto_nc_commit(&mut ctx, args.base.trim(), true) {
+        Ok(s) => s,
+        Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
+    };
+    let (mb_rc, mb_out) = ctx.git_str(&["merge-base", &base_commit, &head_sha], 10);
+    if mb_rc != 0 {
+        return (
+            2,
+            json!({
+                "ok": false,
+                "status": "error",
+                "error": format!("git merge-base failed between {} and {}: {}", args.base, head_spec, mb_out.trim()),
+            }),
+        );
+    }
+    let base_sha = mb_out.trim().to_string();
+    if !is_hex40(&base_sha) {
+        return (
+            2,
+            json!({"ok": false, "status": "error", "error": format!("invalid merge-base {base_sha:?}")}),
+        );
+    }
+    if base_sha == head_sha {
+        return (
+            0,
+            json!({
+                "ok": true,
+                "status": "skipped_empty_diff",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "production_paths": [],
+                "reverted_paths": [],
+                "test_paths": [],
+                "notes": ["auto-nc: base_sha == head_sha (empty diff) — negative control skipped cleanly"],
+                "fatal": [],
+            }),
+        );
+    }
+
+    let (all_prod, test_paths) =
+        match changed_paths(&mut ctx, &base_sha, &head_sha, Some(&args.test_cmd)) {
+            Ok(pair) => pair,
+            Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
+        };
+
+    let selected_prod: Vec<String> = if !args.paths.is_empty() {
+        let mut chosen = Vec::new();
+        for raw_p in &args.paths {
+            let p = raw_p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if crate::diff_scope::is_test_path(p) {
+                return (
+                    2,
+                    json!({
+                        "ok": false,
+                        "status": "failed",
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "fatal": [format!("auto-nc: explicit --paths entry {p:?} is a test path; reverting tests is refused (#280)")],
+                        "notes": [],
+                    }),
+                );
+            }
+            if !all_prod.iter().any(|cand| cand == p) {
+                return (
+                    2,
+                    json!({
+                        "ok": false,
+                        "status": "failed",
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "fatal": [format!("auto-nc: explicit --paths entry {p:?} was not changed in base..head")],
+                        "notes": [],
+                    }),
+                );
+            }
+            if !chosen.iter().any(|x| x == p) {
+                chosen.push(p.to_string());
+            }
+        }
+        chosen
+    } else {
+        all_prod
+            .iter()
+            .filter(|p| !is_doc_only_path(p))
+            .cloned()
+            .collect()
+    };
+
+    if selected_prod.is_empty() {
+        return (
+            0,
+            json!({
+                "ok": true,
+                "status": "skipped_no_production_diff",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "production_paths": [],
+                "reverted_paths": [],
+                "test_paths": test_paths,
+                "notes": ["auto-nc: no production code paths changed in base..head — negative control skipped cleanly"],
+                "fatal": [],
+            }),
+        );
+    }
+
+    // Separate files present in base_sha (revertible via git checkout base -- path) from brand-new files.
+    let (ls_rc, ls_out) = ctx.git_str(&["ls-tree", "-r", "-z", "--name-only", &base_sha], 15);
+    if ls_rc != 0 {
+        return (
+            2,
+            json!({
+                "ok": false,
+                "status": "error",
+                "error": format!("git ls-tree at base_sha failed: {}", ls_out.trim()),
+            }),
+        );
+    }
+    let base_files: HashSet<String> = ls_out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut reverted_paths: Vec<String> = Vec::new();
+    let mut added_only_paths: Vec<String> = Vec::new();
+    for p in &selected_prod {
+        if base_files.contains(p) {
+            reverted_paths.push(p.clone());
+        } else {
+            added_only_paths.push(p.clone());
+        }
+    }
+
+    if reverted_paths.is_empty() {
+        if !args.paths.is_empty() {
+            return (
+                2,
+                json!({
+                    "ok": false,
+                    "status": "failed",
+                    "base_sha": base_sha,
+                    "head_sha": head_sha,
+                    "production_paths": selected_prod,
+                    "added_only_paths": added_only_paths,
+                    "fatal": ["auto-nc: explicit --paths are all newly added files absent from base_sha (cannot revert to base; supply a hand mutant for greenfield files)"],
+                    "notes": [],
+                }),
+            );
+        }
+        return (
+            0,
+            json!({
+                "ok": true,
+                "status": "skipped_new_files_only",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "production_paths": selected_prod,
+                "reverted_paths": [],
+                "added_only_paths": added_only_paths,
+                "test_paths": test_paths,
+                "notes": ["auto-nc: all changed production files are newly added (absent at base_sha) — revert control skipped cleanly"],
+                "fatal": [],
+            }),
+        );
+    }
+
+    let synthetic_val = json!({
+        "unit": "auto-nc",
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "negative_control": {
+            "tool": "revert",
+            "command": args.test_cmd,
+            "paths": reverted_paths,
+            "result": "KILLED",
+        }
+    });
+    let synthetic_raw = serde_json::to_vec(&synthetic_val).unwrap_or_default();
+    let mut manifest = EvidenceManifest {
+        data: synthetic_val,
+        raw: synthetic_raw,
+        path: None,
+        artifact_bytes: HashMap::new(),
+        oracle_scope: None,
+    };
+
+    let (ok, msgs) = execute_negative_control(&mut ctx, &mut manifest, Some(&args.test_cmd));
+    let mut notes = Vec::new();
+    let mut fatal = Vec::new();
+    for msg in msgs {
+        if msg.starts_with("NOTE:") {
+            notes.push(msg);
+        } else {
+            fatal.push(msg);
+        }
+    }
+    if !added_only_paths.is_empty() {
+        notes.push(format!(
+            "NOTE: auto-nc reverted {} modified production file(s) and skipped {} newly added file(s)",
+            reverted_paths.len(),
+            added_only_paths.len()
+        ));
+    }
+    let code = if ok { 0 } else { 2 };
+    let payload = json!({
+        "ok": ok,
+        "status": if ok { "killed" } else { "failed" },
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "production_paths": selected_prod,
+        "reverted_paths": reverted_paths,
+        "added_only_paths": added_only_paths,
+        "test_paths": test_paths,
+        "test_cmd": args.test_cmd,
+        "notes": notes,
+        "fatal": fatal,
+    });
+    (code, payload)
+}
+
+fn run_auto_nc_cli(raw: &[OsString]) -> i32 {
+    let mut args = AutoNcArgs {
+        head: "HEAD".to_string(),
+        ..AutoNcArgs::default()
+    };
+    let mut i = 0usize;
+    let take_val = |flag: &str, inline: Option<&str>, i: &mut usize| -> Result<String, String> {
+        if let Some(v) = inline {
+            Ok(v.to_string())
+        } else if *i + 1 < raw.len() {
+            *i += 1;
+            Ok(raw[*i].to_string_lossy().into_owned())
+        } else {
+            Err(format!("argument {flag}: expected one argument"))
+        }
+    };
+    while i < raw.len() {
+        let tok = raw[i].to_string_lossy().into_owned();
+        if tok == "-h" || tok == "--help" {
+            println!(
+                "usage: open-fleet verify --auto-nc --base BASE --test-cmd CMD [--head REF] [--paths P1,P2] [--git-dir DIR] [--json]\n\n\
+                 Manifest-free executed negative control: checks out clean HEAD, reverts changed production files to merge-base(BASE, HEAD),\n\
+                 proves CMD exits non-zero on a real assertion failure (rejecting tautological tests and stillborn errors), then re-checks clean HEAD."
+            );
+            return 0;
+        }
+        let (flag, inline) = match tok.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (tok.as_str(), None),
+        };
+        let parsed = match flag {
+            "--auto-nc" => Ok(()),
+            "--base" => take_val(flag, inline, &mut i).map(|v| args.base = v),
+            "--head" => take_val(flag, inline, &mut i).map(|v| args.head = v),
+            "--test-cmd" | "--nc-command" => {
+                take_val(flag, inline, &mut i).map(|v| args.test_cmd = v)
+            }
+            "--paths" => take_val(flag, inline, &mut i).map(|v| {
+                for p in v.split(',') {
+                    let t = p.trim();
+                    if !t.is_empty() {
+                        args.paths.push(t.to_string());
+                    }
+                }
+            }),
+            "--git-dir" => take_val(flag, inline, &mut i).map(|v| args.git_dir = Some(v)),
+            "--json" => {
+                args.json = true;
+                Ok(())
+            }
+            other => Err(format!("unrecognized arguments: {other}")),
+        };
+        if let Err(msg) = parsed {
+            if args.json {
+                println!(
+                    "{}",
+                    json!({"ok": false, "status": "usage_error", "error": msg})
+                );
+            } else {
+                eprintln!("verify --auto-nc: error: {msg}");
+            }
+            return 2;
+        }
+        i += 1;
+    }
+    let (code, payload) = run_auto_nc(&args);
+    if args.json {
+        if let Ok(s) = serde_json::to_string_pretty(&payload) {
+            println!("{s}");
+        }
+        return code;
+    }
+    if let Some(err) = payload.get("error").and_then(|v| v.as_str()) {
+        eprintln!("verify --auto-nc: {err}");
+        return code;
+    }
+    if let Some(notes) = payload.get("notes").and_then(|v| v.as_array()) {
+        for n in notes.iter().filter_map(|v| v.as_str()) {
+            println!("{n}");
+        }
+    }
+    if let Some(fatal) = payload.get("fatal").and_then(|v| v.as_array()) {
+        for f in fatal.iter().filter_map(|v| v.as_str()) {
+            eprintln!("FAIL: {f}");
+        }
+    }
+    if code == 0 {
+        let status = payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ok");
+        println!("verify --auto-nc: OK ({status})");
+    } else {
+        eprintln!("verify --auto-nc: FAILED — negative control did not prove the change");
+    }
+    code
+}
+
 pub fn run_raw(raw: &[OsString]) -> i32 {
+    if raw.iter().any(|a| a.to_string_lossy() == "--auto-nc") {
+        return run_auto_nc_cli(raw);
+    }
     let args = match parse_raw_args(raw) {
         Ok(Some(a)) => a,
         Ok(None) => return 0,
@@ -3697,5 +4130,207 @@ mod tests {
             normalize_base_ref("--evil"),
             ("--evil".to_string(), "--evil".to_string())
         );
+    }
+
+    #[test]
+    fn auto_nc_skips_docs_only_and_new_files_and_refuses_test_paths() {
+        use std::process::Command;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("of-auto-nc-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .expect("write");
+        fs::write(dir.join("README.md"), "# demo\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // 1. Docs-only change skips cleanly.
+        fs::write(dir.join("README.md"), "# demo updated\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "docs"]);
+        let (rc, val) = run_auto_nc(&AutoNcArgs {
+            base: base_sha.clone(),
+            head: "HEAD".to_string(),
+            test_cmd: "pytest -q".to_string(),
+            paths: Vec::new(),
+            git_dir: Some(dir.to_string_lossy().into_owned()),
+            json: true,
+        });
+        assert_eq!(rc, 0, "docs-only should skip cleanly: {val}");
+        assert_eq!(val["status"], "skipped_no_production_diff");
+
+        // 2. New production file only skips cleanly when --paths is omitted.
+        fs::write(dir.join("src/new_mod.py"), "VALUE = 42\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "new file"]);
+        let (rc2, val2) = run_auto_nc(&AutoNcArgs {
+            base: base_sha.clone(),
+            head: "HEAD".to_string(),
+            test_cmd: "pytest -q".to_string(),
+            paths: Vec::new(),
+            git_dir: Some(dir.to_string_lossy().into_owned()),
+            json: true,
+        });
+        assert_eq!(rc2, 0, "new-files-only should skip cleanly: {val2}");
+        assert_eq!(val2["status"], "skipped_new_files_only");
+
+        // 3. Explicit test path in --paths is refused fail-closed (#280).
+        fs::write(
+            dir.join("tests/test_calc.py"),
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "add test"]);
+        let (rc3, val3) = run_auto_nc(&AutoNcArgs {
+            base: base_sha,
+            head: "HEAD".to_string(),
+            test_cmd: "pytest -q".to_string(),
+            paths: vec!["tests/test_calc.py".to_string()],
+            git_dir: Some(dir.to_string_lossy().into_owned()),
+            json: true,
+        });
+        assert_eq!(rc3, 2, "explicit test path must be refused: {val3}");
+        assert!(val3["fatal"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("is a test path"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_nc_kills_real_fix_and_refuses_tautological_test() {
+        use std::process::Command;
+        let py_bin = if Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("of-auto-nc-exec-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "buggy base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // Fix calc.py + write a REAL test that dies on revert.
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .expect("write");
+        fs::write(
+            dir.join("tests/test_calc.py"),
+            "import sys, unittest\nsys.path.insert(0, '.')\nfrom src.calc import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\nif __name__ == '__main__':\n    unittest.main()\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "real fix"]);
+        let cmd = format!("{py_bin} tests/test_calc.py");
+
+        let (rc_good, val_good) = run_auto_nc(&AutoNcArgs {
+            base: base_sha.clone(),
+            head: "HEAD".to_string(),
+            test_cmd: cmd.clone(),
+            paths: Vec::new(),
+            git_dir: Some(dir.to_string_lossy().into_owned()),
+            json: true,
+        });
+        assert_eq!(rc_good, 0, "real fix must kill revert control: {val_good}");
+        assert_eq!(val_good["status"], "killed");
+        assert_eq!(val_good["reverted_paths"], json!(["src/calc.py"]));
+
+        // Replace with a TAUTOLOGICAL test (passes even when calc.py is reverted to base).
+        fs::write(
+            dir.join("tests/test_calc.py"),
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_tautological(self):\n        self.assertEqual(1 + 1, 2)\n\nif __name__ == '__main__':\n    unittest.main()\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "tautological test"]);
+
+        let (rc_taut, val_taut) = run_auto_nc(&AutoNcArgs {
+            base: base_sha,
+            head: "HEAD".to_string(),
+            test_cmd: cmd,
+            paths: Vec::new(),
+            git_dir: Some(dir.to_string_lossy().into_owned()),
+            json: true,
+        });
+        assert_eq!(rc_taut, 2, "tautological test must fail closed: {val_taut}");
+        assert!(
+            val_taut["fatal"].to_string().contains("TAUTOLOGICAL"),
+            "expected TAUTOLOGICAL refusal: {val_taut}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

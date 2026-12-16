@@ -1055,12 +1055,135 @@ fn evaluate_inner(cfg: &FloorConfig) -> Result<FloorReport, String> {
     })
 }
 
+pub fn report_to_sarif(report: &FloorReport, version: &str) -> serde_json::Value {
+    let rules = vec![
+        serde_json::json!({
+            "id": "silenced-checker",
+            "name": "SilencedChecker",
+            "shortDescription": { "text": "Inline linter, type-checker, coverage, or scanner suppression added" },
+            "defaultConfiguration": { "level": "error" },
+        }),
+        serde_json::json!({
+            "id": "test-made-easier",
+            "name": "TestMadeEasier",
+            "shortDescription": { "text": "Test skipped, ignored, focused, or renamed out of discovery" },
+            "defaultConfiguration": { "level": "error" },
+        }),
+        serde_json::json!({
+            "id": "unfinished-work",
+            "name": "UnfinishedWork",
+            "shortDescription": { "text": "Stub, empty catch/except block, or deferred marker introduced" },
+            "defaultConfiguration": { "level": "error" },
+        }),
+        serde_json::json!({
+            "id": "assertion-removed",
+            "name": "AssertionRemoved",
+            "shortDescription": { "text": "Existing test assertion deleted or weakened without moving" },
+            "defaultConfiguration": { "level": "error" },
+        }),
+        serde_json::json!({
+            "id": "threshold-lowered",
+            "name": "ThresholdLowered",
+            "shortDescription": { "text": "Declared quality or coverage threshold lowered" },
+            "defaultConfiguration": { "level": "error" },
+        }),
+        serde_json::json!({
+            "id": "guard-surface",
+            "name": "GuardSurfaceModified",
+            "shortDescription": { "text": "Frozen lint, coverage, secret-scan, or benchmark guard surface edited" },
+            "defaultConfiguration": { "level": "error" },
+        }),
+    ];
+
+    let results: Vec<serde_json::Value> = report
+        .findings
+        .iter()
+        .map(|f| {
+            let line = f.line.max(1);
+            serde_json::json!({
+                "ruleId": f.rule,
+                "level": "error",
+                "message": {
+                    "text": format!("[{}] {} ({})", f.rule, f.path, f.detail),
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": f.path },
+                            "region": { "startLine": line },
+                        }
+                    }
+                ]
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "open-fleet floor",
+                        "version": version,
+                        "informationUri": "https://github.com/ravidsrk/open-fleet",
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }
+        ]
+    })
+}
+
+pub fn write_sarif_file(path: &Path, report: &FloorReport, version: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let sarif = report_to_sarif(report, version);
+    let body = serde_json::to_string_pretty(&sarif).map_err(|e| format!("serialize SARIF: {e}"))?;
+    fs::write(path, format!("{body}\n")).map_err(|e| format!("write SARIF {}: {e}", path.display()))
+}
+
 pub fn run(cfg: &FloorConfig) -> i32 {
-    let run_res = evaluate_inner(cfg);
+    run_with_options(cfg, false, None, env!("CARGO_PKG_VERSION"))
+}
+
+pub fn run_with_options(
+    cfg: &FloorConfig,
+    sarif: bool,
+    sarif_out: Option<&Path>,
+    version: &str,
+) -> i32 {
+    let eval_cfg = if sarif {
+        FloorConfig {
+            base: cfg.base.clone(),
+            constraints: cfg.constraints.clone(),
+            waivers: cfg.waivers.clone(),
+            repo: cfg.repo.clone(),
+            quiet: true,
+            json: true,
+        }
+    } else {
+        cfg.clone()
+    };
+    let run_res = evaluate_inner(&eval_cfg);
 
     match run_res {
         Ok(report) => {
-            if cfg.json {
+            if let Some(out_path) = sarif_out {
+                if let Err(err) = write_sarif_file(out_path, &report, version) {
+                    eprintln!("floor-guard: could not write SARIF: {err}");
+                    return EXIT_CANNOT_RUN;
+                }
+            }
+            if sarif {
+                let doc = report_to_sarif(&report, version);
+                if let Ok(s) = serde_json::to_string_pretty(&doc) {
+                    println!("{s}");
+                }
+            } else if cfg.json {
                 if let Ok(s) = serde_json::to_string_pretty(&report) {
                     println!("{s}");
                 }
@@ -1068,7 +1191,7 @@ pub fn run(cfg: &FloorConfig) -> i32 {
             report.exit_code
         }
         Err(err) => {
-            if cfg.json {
+            if cfg.json || sarif {
                 let payload = serde_json::json!({
                     "status": "error",
                     "error": err,
@@ -1332,6 +1455,70 @@ mod tests {
                 .iter()
                 .any(|f| f.rule == "threshold-lowered" && f.detail == "duplicate row for d1"),
             "expected duplicate row finding for fullwidth pipe row, got {findings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sarif_210_output_covers_clean_and_violation_reports() {
+        let clean = FloorReport {
+            status: "clean".to_string(),
+            base: "origin/main".to_string(),
+            base_commit: "a".repeat(40),
+            findings: Vec::new(),
+            waived: 0,
+            exit_code: EXIT_CLEAN,
+        };
+        let clean_doc = report_to_sarif(&clean, "1.1.1");
+        assert_eq!(clean_doc["version"], "2.1.0");
+        assert_eq!(
+            clean_doc["runs"][0]["tool"]["driver"]["name"],
+            "open-fleet floor"
+        );
+        assert_eq!(
+            clean_doc["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .expect("rules")
+                .len(),
+            6
+        );
+        assert_eq!(
+            clean_doc["runs"][0]["results"]
+                .as_array()
+                .expect("results")
+                .len(),
+            0
+        );
+
+        let dirty = FloorReport {
+            status: "findings".to_string(),
+            base: "origin/main".to_string(),
+            base_commit: "a".repeat(40),
+            findings: vec![Finding {
+                rule: "assertion-removed".to_string(),
+                path: "tests/app.test.ts".to_string(),
+                line: 42,
+                detail: "assertion".to_string(),
+            }],
+            waived: 0,
+            exit_code: EXIT_FINDINGS,
+        };
+        let dir = temp_dir("sarif-out");
+        let out_file = dir.join("nested").join("floor.sarif");
+        write_sarif_file(&out_file, &dirty, "1.1.1").expect("write sarif");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_file).expect("read sarif"))
+                .expect("parse sarif");
+        let res = &parsed["runs"][0]["results"][0];
+        assert_eq!(res["ruleId"], "assertion-removed");
+        assert_eq!(res["level"], "error");
+        assert_eq!(
+            res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "tests/app.test.ts"
+        );
+        assert_eq!(
+            res["locations"][0]["physicalLocation"]["region"]["startLine"],
+            42
         );
         let _ = fs::remove_dir_all(&dir);
     }
