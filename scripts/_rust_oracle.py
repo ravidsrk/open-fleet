@@ -80,13 +80,15 @@ def add_module_tests(
     return added
 
 
-def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True):
+def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--bin", dest="binary", default=str(default_binary()),
                     help="Path to the compiled open-fleet binary.")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-k", dest="pattern", default=None,
                     help="Only run tests whose Class.method contains this substring.")
+    if extra_args is not None:
+        extra_args(ap)
     args = ap.parse_args(argv)
 
     binary = Path(args.binary).resolve()
