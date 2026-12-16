@@ -98,10 +98,10 @@ jobs:
           # saved there, and the combine in gates read it.
           mkdir -p "$RUNNER_TEMP/coverage-data"
           export COVERAGE_FILE="$RUNNER_TEMP/coverage-data/shard"
-          python3 scripts/shard-tests.py --shard "$SHARD" --of 6 --with-coverage
+          python3 scripts/shard-tests.py --shard "$SHARD" --of 6 --with-coverage --workers 4
       - name: Name the shard's one coverage data file
-        # --parallel-mode writes shard.<host>.<pid>.<random>; exactly one process ran under the
-        # tracer, so exactly one file is expected, and it is uploaded under one exact name.
+        # --parallel-mode writes shard.<host>.<pid>.<random>, or shard.combined when --workers > 1
+        # combines per-worker files; exactly one file is expected and uploaded under one exact name.
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -187,7 +187,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           python3 --version
-          python3 scripts/shard-tests.py --shard "$SHARD" --of 6 --with-coverage
+          python3 scripts/shard-tests.py --shard "$SHARD" --of 6 --with-coverage --workers 4
   checks:
     # Every repository gate that needs nothing the shards produce, started at t=0 beside them
     # (CI speed and bookkeeping change). Until then `gates` waited for the slowest shard (11.4 min
