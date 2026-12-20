@@ -752,12 +752,115 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
-    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
-        let meta = fs::symlink_metadata(dst).map_err(|e| format!("stat {}: {e}", dst.display()))?;
-        if meta.file_type().is_symlink() || meta.is_file() {
-            fs::remove_file(dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
+/// File a copy-mode install writes into each mission directory it copies (AR-19). Its presence
+/// proves the directory is the installer's own, so a later `init` may replace it.
+const COPY_MARKER: &str = ".open-fleet-installed";
+
+/// What sits at a skill destination, and whether `init` may replace it (AR-19).
+enum SkillDest {
+    Missing,
+    Symlink,
+    OwnCopy,
+}
+
+/// True when `dst` holds exactly the regular files and directories of `src` (as
+/// `copy_dir_recursive` would copy them), byte for byte, ignoring the installer's marker.
+fn dir_matches_source(src: &Path, dst: &Path) -> bool {
+    let Ok(src_rd) = fs::read_dir(src) else {
+        return false;
+    };
+    let mut want: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for entry in src_rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let p = entry.path();
+        if p.is_dir() || p.is_file() {
+            want.push((entry.file_name(), p));
+        }
+    }
+    let Ok(dst_rd) = fs::read_dir(dst) else {
+        return false;
+    };
+    let mut have = 0usize;
+    for entry in dst_rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name() != COPY_MARKER {
+            have += 1;
+        }
+    }
+    if have != want.len() {
+        return false;
+    }
+    want.iter().all(|(name, s)| {
+        let d = dst.join(name);
+        let Ok(dm) = fs::symlink_metadata(&d) else {
+            return false;
+        };
+        if s.is_dir() {
+            dm.is_dir() && dir_matches_source(s, &d)
         } else {
+            dm.is_file()
+                && fs::read(s)
+                    .ok()
+                    .is_some_and(|a| fs::read(&d).ok() == Some(a))
+        }
+    })
+}
+
+/// Classify a skill destination. A symlink is replaced (the link only, never its target); a
+/// real directory only when the installer's marker proves it wrote it or it is identical to the
+/// source; anything else is the user's and is refused, so nothing is deleted (AR-19).
+fn check_skill_dest(src: &Path, dst: &Path) -> Result<SkillDest, String> {
+    let meta = match fs::symlink_metadata(dst) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SkillDest::Missing),
+        Err(e) => return Err(format!("stat {}: {e}", dst.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(SkillDest::Symlink);
+    }
+    if meta.is_dir() {
+        let marked = fs::symlink_metadata(dst.join(COPY_MARKER)).is_ok_and(|m| m.is_file());
+        if marked || dir_matches_source(src, dst) {
+            return Ok(SkillDest::OwnCopy);
+        }
+        return Err(format!(
+            "{} exists and is a real directory; remove it before linking",
+            dst.display()
+        ));
+    }
+    if meta.is_file() {
+        return Err(format!(
+            "{} exists and is a regular file; remove it before linking",
+            dst.display()
+        ));
+    }
+    Err(format!(
+        "{} exists and is not a link or a directory; remove it before linking",
+        dst.display()
+    ))
+}
+
+fn copy_skill(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive(src, dst)?;
+    let marker = dst.join(COPY_MARKER);
+    fs::write(
+        &marker,
+        "Copied by `open-fleet init`; init replaces this directory on its next run.\n",
+    )
+    .map_err(|e| format!("write {}: {e}", marker.display()))
+}
+
+fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
+    match check_skill_dest(src, dst)? {
+        SkillDest::Missing => {}
+        SkillDest::Symlink => {
+            fs::remove_file(dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
+        }
+        SkillDest::OwnCopy => {
             fs::remove_dir_all(dst).map_err(|e| format!("rmdir {}: {e}", dst.display()))?;
         }
     }
@@ -770,10 +873,10 @@ fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
         }
         #[cfg(not(unix))]
         {
-            return copy_dir_recursive(src, dst);
+            return copy_skill(src, dst);
         }
     }
-    copy_dir_recursive(src, dst)
+    copy_skill(src, dst)
 }
 
 fn verify_settings_path_safe(settings_path: &Path) -> Result<(), String> {
@@ -1176,6 +1279,38 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
     } else {
         None
     };
+
+    // AR-19: check every skill destination and every settings file before the first write, so a
+    // refusal or a bad settings file never follows a change.
+    for profile in &selected {
+        if !cfg.floor_only {
+            let skills_dir = base_dir.join(profile.skills_rel);
+            if fs::symlink_metadata(&skills_dir).is_ok() && !skills_dir.is_dir() {
+                return Err(format!(
+                    "{} exists and is not a directory",
+                    skills_dir.display()
+                ));
+            }
+            for m in &missions {
+                check_skill_dest(&catalog_root.join("skills").join(m), &skills_dir.join(m))?;
+            }
+        }
+        if (cfg.with_hooks || cfg.floor_only) && profile.supports_hooks {
+            if let Some(rel) = profile.settings_rel {
+                let sp = base_dir.join(rel);
+                if cfg.floor_only {
+                    merge_claude_floor_only_hooks(&sp, &exe_raw, true)?;
+                } else {
+                    merge_claude_floor_hooks_with_worktree(
+                        &sp,
+                        &exe_raw,
+                        project_worktree.as_deref(),
+                        true,
+                    )?;
+                }
+            }
+        }
+    }
 
     let mut targets = Vec::new();
     let mut any_user_unarmed_hook = false;
@@ -1708,6 +1843,128 @@ mod tests {
             env::set_var("OPEN_FLEET_ROOT", v);
         }
         let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    fn user_cfg(home: &Path, repo: &Path, mode: &str) -> InstallConfig {
+        InstallConfig {
+            harness: "claude".to_string(),
+            scope: "user".to_string(),
+            mode: mode.to_string(),
+            home: home.to_path_buf(),
+            repo: repo.to_path_buf(),
+            with_hooks: true,
+            floor_only: false,
+            dry_run: false,
+            json: false,
+        }
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn init_never_deletes_a_users_directory_or_file_at_a_skill_destination() {
+        // AR-19 (#811): init removed a real directory at a skill destination recursively, before
+        // later steps could fail.
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved_root = env::var_os("OPEN_FLEET_ROOT");
+        env::remove_var("OPEN_FLEET_ROOT");
+        let repo = fresh_tmp("ar19-repo");
+        let (catalog, _) = resolve_catalog_root(&repo).expect("catalog");
+        let mission = discover_missions(&catalog)
+            .into_iter()
+            .next()
+            .expect("a mission");
+
+        for mode in ["symlink", "copy"] {
+            let home = fresh_tmp(&format!("ar19-dir-{mode}"));
+            let skills = home.join(".claude/skills");
+            let private = skills.join(&mission).join("notes/private.md");
+            fs::create_dir_all(private.parent().expect("parent")).expect("mkdir");
+            fs::write(&private, "mine\n").expect("write");
+            let err = install(&user_cfg(&home, &repo, mode)).expect_err("must refuse");
+            assert!(
+                err.contains(&mission) && err.contains("real directory"),
+                "{err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&private).expect("kept"),
+                "mine\n",
+                "{mode}"
+            );
+            assert_eq!(
+                dir_names(&skills),
+                vec![mission.clone()],
+                "nothing else written"
+            );
+            assert!(!home.join(".claude/settings.json").exists(), "{mode}");
+            let _ = fs::remove_dir_all(&home);
+
+            let home = fresh_tmp(&format!("ar19-file-{mode}"));
+            let skills = home.join(".claude/skills");
+            fs::create_dir_all(&skills).expect("mkdir");
+            fs::write(skills.join(&mission), "a file\n").expect("write");
+            let err = install(&user_cfg(&home, &repo, mode)).expect_err("must refuse a file");
+            assert!(err.contains(&mission), "{err}");
+            assert_eq!(
+                fs::read_to_string(skills.join(&mission)).expect("kept"),
+                "a file\n"
+            );
+            assert_eq!(dir_names(&skills), vec![mission.clone()]);
+            let _ = fs::remove_dir_all(&home);
+        }
+
+        // A settings failure is found before any skill is written.
+        #[cfg(unix)]
+        {
+            let home = fresh_tmp("ar19-settings");
+            let outside = fresh_tmp("ar19-outside");
+            fs::write(outside.join("settings.json"), "{}").expect("write");
+            fs::create_dir_all(home.join(".claude")).expect("mkdir");
+            std::os::unix::fs::symlink(
+                outside.join("settings.json"),
+                home.join(".claude/settings.json"),
+            )
+            .expect("symlink");
+            assert!(install(&user_cfg(&home, &repo, "symlink")).is_err());
+            assert!(!home.join(".claude/skills").exists(), "no skill written");
+            let _ = fs::remove_dir_all(&home);
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        // Copy mode can be re-run: the installer's marker proves the copy is its own.
+        let home = fresh_tmp("ar19-recopy");
+        install(&user_cfg(&home, &repo, "copy")).expect("first copy");
+        install(&user_cfg(&home, &repo, "copy")).expect("second copy");
+        install(&user_cfg(&home, &repo, "symlink")).expect("then symlink");
+        assert!(
+            fs::symlink_metadata(home.join(".claude/skills").join(&mission))
+                .expect("stat")
+                .file_type()
+                .is_symlink()
+        );
+        let _ = fs::remove_dir_all(&home);
+
+        // A pre-fix copy has no marker but is still identical to the source: replaced.
+        let home = fresh_tmp("ar19-prefix-copy");
+        let dst = home.join(".claude/skills").join(&mission);
+        copy_dir_recursive(&catalog.join("skills").join(&mission), &dst).expect("copy");
+        install(&user_cfg(&home, &repo, "symlink")).expect("identical copy is replaced");
+        let _ = fs::remove_dir_all(&home);
+
+        if let Some(v) = saved_root {
+            env::set_var("OPEN_FLEET_ROOT", v);
+        }
         let _ = fs::remove_dir_all(&repo);
     }
 
