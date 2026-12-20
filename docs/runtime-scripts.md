@@ -179,8 +179,9 @@ partition `base.py`'s `SUPPORTED_HARNESSES` x `{ro, rw}`. It also fails on any o
   own rows);
 - the fields copied from a run receipt that disagree with the witness: a live harness cell's
   `upstream.version` not named in `witnessed.harness_version`, an `in-repo` provider whose
-  `witnessed.upstream_version` is not a commit on HEAD's history (the receipt's
-  `host.catalog_commit`), or a `witnessed.date` that is not `YYYY-MM-DD`;
+  `witnessed.upstream_version` (the receipt's `host.catalog_commit`) is not a commit that is an
+  ancestor of HEAD or whose non-empty tree is the tree of a commit on HEAD's history (an id-only
+  history rewrite keeps the content), or a `witnessed.date` that is not `YYYY-MM-DD`;
 - a provider whose pin (`upstream.pin`, `<file>#<key>`) moved after `certified_against`.
 
 A moved pin also makes every cell of that provider read `stale`. `--pins` points the freshness
