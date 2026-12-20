@@ -1429,6 +1429,18 @@ class TestAdversarialReviewExternalProviders(ProviderTestBase):
         self.assertEqual(ctx_oh.exception.code, "worker_forbidden")
         self.assertEqual(oh_calls, [])
 
+    def test_multiclaude_pretooluse_hooks_block_when_they_fail_or_time_out(self) -> None:
+        # AR-02 (#811): without onFailure a timed-out, crashed or missing PreToolUse hook lets the
+        # call run (Claude Code 2.1.295+ honours "onFailure": "block").
+        mc_mod = MODS["multiclaude"]
+        for profile in ("ro", "rw"):
+            doc = mc_mod.worker_settings(profile, "/tmp/wt")
+            hooks = [h for e in doc["hooks"]["PreToolUse"] for h in e["hooks"]]
+            self.assertTrue(hooks, profile)
+            for hook in hooks:
+                self.assertEqual(hook.get("onFailure"), "block", (profile, hook))
+                self.assertIsInstance(hook.get("timeout"), int, (profile, hook))
+
     def test_774_multiclaude_strict_merge_symlink_refusal_and_repo_validation(self) -> None:
         mc_mod = MODS["multiclaude"]
         ours = mc_mod.worker_settings("ro", "/tmp/wt")
