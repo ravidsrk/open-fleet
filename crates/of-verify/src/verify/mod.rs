@@ -61,6 +61,36 @@ pub const EXECUTABLE_NC_TOOLS: &[&str] = &[
 ];
 const PROSE_SUFFIXES: &[&str] = &[".md", ".markdown", ".rst", ".txt", ".adoc", ".org"];
 
+/// `.txt` is the one prose suffix code also wears: dependency and build manifests
+/// (requirements*.txt, constraints*.txt, CMakeLists.txt) and test oracles (tests/golden.txt). For
+/// the report-only check a `.txt` path is prose only inside a documentation directory, never a
+/// manifest, and never under the tests globs (AR-06, #811). Mirrors verify.py `_is_report_prose`.
+fn is_report_prose(path: &str) -> bool {
+    static DOC_DIR: OnceLock<Regex> = OnceLock::new();
+    static TXT_MANIFEST: OnceLock<Regex> = OnceLock::new();
+    if is_test_path(path) {
+        return false;
+    }
+    let low = path.to_ascii_lowercase();
+    let ext = Path::new(&low)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    if !PROSE_SUFFIXES.contains(&ext.as_str()) {
+        return false;
+    }
+    if ext != ".txt" {
+        return true;
+    }
+    let doc_dir = DOC_DIR.get_or_init(|| Regex::new(r"(^|/)docs?/").expect("regex"));
+    let manifest = TXT_MANIFEST.get_or_init(|| {
+        Regex::new(r"^(requirements[^/]*|constraints[^/]*|cmakelists)\.txt$").expect("regex")
+    });
+    let name = low.rsplit('/').next().unwrap_or(&low);
+    doc_dir.is_match(&low) && !manifest.is_match(name)
+}
+
 fn crit_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1212,7 +1242,9 @@ fn production_changes(ctx: &VerifyCtx, base: &str, head: &str) -> Result<Vec<Str
         );
     }
     let range = format!("{base}..{head}");
-    let (code, out_b, _) = ctx.git_bytes(&["diff", "--name-only", "-z", &range], 20);
+    // --no-renames: `git mv app.py app.txt` lists app.py too, so a rename cannot hide code (AR-06).
+    let (code, out_b, _) =
+        ctx.git_bytes(&["diff", "--name-only", "--no-renames", "-z", &range], 20);
     if code != 0 {
         return Err(
             "cannot diff base_sha..head_sha, so the class claim cannot be measured".to_string(),
@@ -1222,14 +1254,7 @@ fn production_changes(ctx: &VerifyCtx, base: &str, head: &str) -> Result<Vec<Str
     let prod: Vec<String> = out
         .split('\0')
         .filter(|p| !p.is_empty())
-        .filter(|p| {
-            let ext = Path::new(p)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                .unwrap_or_default();
-            !PROSE_SUFFIXES.contains(&ext.as_str())
-        })
+        .filter(|p| !is_report_prose(p))
         .map(|s| s.to_string())
         .collect();
     Ok(prod)
@@ -4085,6 +4110,34 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar06_report_prose_excludes_code_wearing_a_txt_suffix() {
+        for code in [
+            "requirements.txt",
+            "requirements-dev.txt",
+            "constraints.txt",
+            "CMakeLists.txt",
+            "src/CMakeLists.txt",
+            "docs/requirements.txt",
+            "tests/golden.txt",
+            "tests/README.md",
+            "notes.txt",
+            "app.py",
+            "src/docs/parser.py",
+        ] {
+            assert!(!is_report_prose(code), "{code} must count as code");
+        }
+        for prose in [
+            "docs/reports/u/findings.txt",
+            "doc/notes.TXT",
+            "docs/report.md",
+            "src/notes.md",
+            "README.rst",
+        ] {
+            assert!(is_report_prose(prose), "{prose} must count as prose");
+        }
+    }
 
     #[test]
     fn w3_11_engine_binary_drift_fails_closed_when_none() {

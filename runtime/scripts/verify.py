@@ -2523,6 +2523,26 @@ def _is_test_path(path):
 # which is a change a reader sees in the diff.
 _PROSE_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc", ".org"})
 
+# `.txt` is the one prose suffix code also wears: dependency and build manifests
+# (requirements*.txt, constraints*.txt, CMakeLists.txt) and test oracles (tests/golden.txt). For
+# the report-only check a `.txt` path is prose only inside a documentation directory, never a
+# manifest, and never under the tests globs (AR-06, #811).
+_DOC_DIR_RE = re.compile(r"(^|/)docs?/")
+_TXT_MANIFEST_RE = re.compile(r"(requirements[^/]*|constraints[^/]*|cmakelists)\.txt")
+
+
+def _is_report_prose(path):
+    """True when a report-only unit may change `path` as prose rather than code."""
+    if _is_test_path(path) is not False:   # a test path, or an unloadable classifier: code
+        return False
+    low = str(path).lower()
+    suffix = Path(low).suffix
+    if suffix not in _PROSE_SUFFIXES:
+        return False
+    if suffix != ".txt":
+        return True
+    return bool(_DOC_DIR_RE.search(low)) and not _TXT_MANIFEST_RE.fullmatch(low.rsplit("/", 1)[-1])
+
 
 def _production_changes(base, head):
     """Changed paths that are not prose — the CODE a report-only unit must not touch.
@@ -2534,16 +2554,17 @@ def _production_changes(base, head):
 
     Tests count as code here, which is stricter than the first cut. A report-only unit editing the
     oracle under a class that skips the negative control is exactly the move this check exists to
-    refuse, so there is no reason to exempt it."""
+    refuse, so there is no reason to exempt it, whatever the file's suffix (AR-06)."""
     if not (base and head and HEX40_RE.match(str(base)) and HEX40_RE.match(str(head))):
         return None, ("base_sha and head_sha must both be pinned 40-hex commits before the class "
                       "claim can be measured against the change")
-    code, out = _git(["diff", "--name-only", "-z", f"{base}..{head}"])
+    # --no-renames: `git mv app.py app.txt` lists app.py too, so a rename cannot hide code (AR-06).
+    code, out = _git(["diff", "--name-only", "--no-renames", "-z", f"{base}..{head}"])
     if code != 0:
         return None, "cannot diff base_sha..head_sha, so the class claim cannot be measured"
     # -z: a filename containing a newline must not split into phantom paths (#382)
     changed = [p for p in out.split("\0") if p]
-    return [p for p in changed if Path(p).suffix.lower() not in _PROSE_SUFFIXES], None
+    return [p for p in changed if not _is_report_prose(p)], None
 
 
 def _changed_paths(base, head, nc_command=None):

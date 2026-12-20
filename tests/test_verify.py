@@ -3153,6 +3153,70 @@ class DispatchProvenance(RepoCase):
         self.assertTrue(res and all(e.startswith("NOTE:") for e in res), res)
 
 
+class ReportOnlyCodeWearingATxtSuffix(RepoCase):
+    """AR-06 (#811): `.txt` is the one prose suffix code also wears. A report-only unit that
+    changed a dependency or build manifest, a test oracle, or renamed code to a prose name, was
+    graded `verify: OK` with no negative control. Driven through main() so both engines run it."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract = self.src(["AC-1"])
+
+    def _unit(self, base, head):
+        """argv for a report-only unit over base..head that addresses its frozen contract."""
+        digest = self.digest(self.contract)
+        path = self.write("m.json", json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head, "criteria": _crit("AC-1"),
+            "contract": {"source": self.contract, "digest": digest, "criterion_ids": ["AC-1"]}}))
+        return ["--manifest", path, "--contract-source", self.contract, "--contract-digest", digest,
+                "--unit-class", "report-only"]
+
+    def test_a_txt_manifest_or_oracle_is_code(self):
+        for rel in ("requirements.txt", "requirements-dev.txt", "constraints.txt", "CMakeLists.txt",
+                    "src/CMakeLists.txt", "docs/requirements.txt", "tests/golden.txt", "notes.txt"):
+            with self.subTest(path=rel):
+                self.write("app.py", f"x = {rel!r}\n")
+                base = self.commit("base")
+                self.write(rel, "pinned==1.0\n")
+                head = self.commit(f"change {rel}")
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._unit(base, head))
+                err = errbuf.getvalue()
+                self.assertEqual(rc, 2, buf.getvalue())
+                self.assertTrue(any("report-only unit changed code" in ln and rel in ln
+                                    for ln in err.splitlines()), err)
+
+    def test_code_renamed_to_a_prose_name_is_code(self):
+        self.write("app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        (self.repo / "docs").mkdir()
+        self.git("mv", "app.py", "docs/app.txt")
+        head = self.commit("rename")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._unit(base, head))
+        err = errbuf.getvalue()
+        self.assertEqual(rc, 2, buf.getvalue())
+        self.assertTrue(any("report-only unit changed code" in ln and "app.py" in ln
+                            for ln in err.splitlines()), err)
+
+    def test_prose_under_a_docs_directory_is_still_prose(self):
+        self.write("app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        self.write("docs/reports/u/findings.txt", "what I found\n")
+        self.write("docs/report.md", "# what I found\n")
+        self.write("src/notes.md", "# notes\n")
+        head = self.commit("the report")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._unit(base, head))
+        out, err = buf.getvalue(), errbuf.getvalue()
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("unit changed code", out + err)
+        self.assertIn("report-only (unsupervised)", out + err)
+
+
 class TranscriptFixture(RepoCase):
     """#281 / #386: the verdict leaves verify.py as a SIGNED transcript, not only as stdout text.
 
