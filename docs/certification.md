@@ -438,7 +438,7 @@ A live receipt becomes evidence in two steps, both a maintainer's.
 |---|---|---|
 | `witnessed.route` | the `witness` line, quoted whole from the bound `receipt.json` | the quotes name the provider and `PROFILE=<p>` beside the harness. A fixture line (`worker=inert`, `tier=fixture-tested`) is refused, and a harness cell needs a provider other than `orca` |
 | `witnessed.harness_version` | `facts.harness.version`, such as `2.1.304 (Claude Code)` | quoted in the bound evidence, and naming the harness |
-| `witnessed.upstream_version` | `host.catalog_commit` | quoted, and for the in-repo `posix` provider a commit on HEAD's history |
+| `witnessed.upstream_version` | `host.catalog_commit` | quoted, and for the in-repo `posix` provider a commit that is an ancestor of HEAD, or whose non-empty tree is the tree of a commit on HEAD's history (an id-only history rewrite keeps the content) |
 | `harnesses.<h>.upstream.version` | the version number in `facts.harness.version`, such as `2.1.304` | named in `witnessed.harness_version` |
 | `witnessed.host`, `witnessed.date` | `host.platform`, and the date of `started_at` | the date is `YYYY-MM-DD` |
 | `evidence` | the bound `docs/runs/*.md` report | it binds (`verifier=GREEN`, a self-run or external-run tier) |
