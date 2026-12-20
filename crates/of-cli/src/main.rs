@@ -720,7 +720,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run a guardrail hook natively (`floor` or `deny`).
+    /// Run a guardrail hook natively (`floor`: Stop/TaskCompleted, exit 2 blocks; or `deny`).
     #[command(disable_help_flag = true)]
     Hook {
         #[arg(long, default_value = "floor")]
@@ -753,6 +753,18 @@ enum Commands {
     /// Delegate remaining catalog-only verbs (queue, upstream-probe) to the Python runtime.
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+/// The host's hook input on stdin, at most 1 MiB; nothing when stdin is a terminal.
+fn read_hook_input() -> Vec<u8> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    let _ = stdin.lock().take(1 << 20).read_to_end(&mut buf);
+    buf
 }
 
 fn default_home() -> PathBuf {
@@ -2010,14 +2022,19 @@ fn run() -> i32 {
             }
         }
         Commands::Hook { mode, repo, rest } => match mode.as_str() {
-            "floor" => of_floor::run(&FloorConfig {
-                base: None,
-                constraints: "CONSTRAINTS.md".to_string(),
-                waivers: "docs/DECISIONS.md".to_string(),
-                repo,
-                quiet: true,
-                json: false,
-            }),
+            // AR-04: the installed Stop/TaskCompleted hook, with the host's exit codes (only 2
+            // blocks); `open-fleet floor` keeps 0/1/2 for CI.
+            "floor" => of_floor::run_hook(
+                &FloorConfig {
+                    base: None,
+                    constraints: "CONSTRAINTS.md".to_string(),
+                    waivers: "docs/DECISIONS.md".to_string(),
+                    repo,
+                    quiet: true,
+                    json: false,
+                },
+                of_floor::hook_input_stop_active(&read_hook_input()),
+            ),
             "deny" => of_hook::run_raw(&rest),
             other => {
                 eprintln!("open-fleet hook: unknown --mode {other:?} (expected 'floor' or 'deny')");
