@@ -875,6 +875,20 @@ class _Authority:
         except (OSError, ImportError, SyntaxError, AttributeError) as err:
             return None, name, f"could not be classed (gitexec.py: {err})"
 
+    @staticmethod
+    def origin_branch(base):
+        """The branch a --base names on origin (AR-07, #811), as the Rust engine's
+        normalize_base_ref reads it: `main`, `origin/main` and `refs/remotes/origin/main` all name
+        `main`, which the ancestry, base-binding and symbol legs look up as
+        refs/remotes/origin/main. The Action and the MCP tool pass `origin/main`, and prefixing it
+        again (refs/remotes/origin/origin/main) found no ref and turned a requested ancestry proof
+        into a skipped one. Any other spelling is kept, so it resolves as before."""
+        b = str(base).strip()
+        for prefix in ("refs/remotes/origin/", "origin/"):
+            if b.startswith(prefix):
+                return b[len(prefix):]
+        return b
+
     @classmethod
     def key_source(cls, source, what, *, probe_git=True):
         """(where, the source to READ, pinned, refusal or None) for trust material named `path`
@@ -2523,27 +2537,6 @@ def _is_test_path(path):
 # which is a change a reader sees in the diff.
 _PROSE_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc", ".org"})
 
-# `.txt` is the one prose suffix code also wears: dependency and build manifests
-# (requirements*.txt, constraints*.txt, CMakeLists.txt) and test oracles (tests/golden.txt). For
-# the report-only check a `.txt` path is prose only inside a documentation directory, never a
-# manifest, and never under the tests globs (AR-06, #811).
-_DOC_DIR_RE = re.compile(r"(^|/)docs?/")
-_TXT_MANIFEST_RE = re.compile(r"(requirements[^/]*|constraints[^/]*|cmakelists)\.txt")
-
-
-def _is_report_prose(path):
-    """True when a report-only unit may change `path` as prose rather than code."""
-    if _is_test_path(path) is not False:   # a test path, or an unloadable classifier: code
-        return False
-    low = str(path).lower()
-    suffix = Path(low).suffix
-    if suffix not in _PROSE_SUFFIXES:
-        return False
-    if suffix != ".txt":
-        return True
-    return bool(_DOC_DIR_RE.search(low)) and not _TXT_MANIFEST_RE.fullmatch(low.rsplit("/", 1)[-1])
-
-
 def _production_changes(base, head):
     """Changed paths that are not prose — the CODE a report-only unit must not touch.
 
@@ -2564,7 +2557,23 @@ def _production_changes(base, head):
         return None, "cannot diff base_sha..head_sha, so the class claim cannot be measured"
     # -z: a filename containing a newline must not split into phantom paths (#382)
     changed = [p for p in out.split("\0") if p]
-    return [p for p in changed if not _is_report_prose(p)], None
+
+    def is_prose(path):
+        # `.txt` is the one prose suffix code also wears: dependency and build manifests
+        # (requirements*.txt, constraints*.txt, CMakeLists.txt) and test oracles
+        # (tests/golden.txt). A `.txt` path is prose only inside a documentation directory, never
+        # a manifest, and never under the tests globs (AR-06, #811). Mirrors Rust is_report_prose.
+        if _is_test_path(path) is not False:   # a test path, or an unloadable classifier: code
+            return False
+        low = str(path).lower()
+        suffix = Path(low).suffix
+        if suffix not in _PROSE_SUFFIXES:
+            return False
+        if suffix != ".txt":
+            return True
+        return (bool(re.search(r"(^|/)docs?/", low)) and not re.fullmatch(
+            r"(requirements[^/]*|constraints[^/]*|cmakelists)\.txt", low.rsplit("/", 1)[-1]))
+    return [p for p in changed if not is_prose(p)], None
 
 
 def _changed_paths(base, head, nc_command=None):
@@ -4033,28 +4042,6 @@ def check_redaction(m, manifest_path):
     return errs
 
 
-def _normalize_base_ref(base):
-    """(full ref the anchor resolves, the name a message shows) for a --base spelling, mirroring the
-    Rust engine's normalize_base_ref (AR-07, #811). `main`, `origin/main` and
-    `refs/remotes/origin/main` all name refs/remotes/origin/main: the Action and the MCP tool pass
-    the prefixed form, and prefixing it again (`refs/remotes/origin/origin/main`) found no ref and
-    turned a requested ancestry proof into a skipped one. A full commit id stays itself; any other
-    full `refs/` name is kept exactly, and _Authority.anchor_commit refuses what is not
-    remote-tracking."""
-    b = str(base).strip()
-    if not b or b.startswith("-"):
-        return b, b
-    if len(b) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in b):
-        return b.lower(), b
-    if b.startswith("refs/remotes/"):
-        return b, b[len("refs/remotes/"):]
-    if b.startswith("refs/"):
-        return b, b
-    if b.startswith("origin/"):
-        return f"refs/remotes/{b}", b
-    return f"refs/remotes/origin/{b}", f"origin/{b}"
-
-
 def check_ancestry(m, base):
     """7. head_sha is an ancestor of origin/<base> (post-merge).
 
@@ -4070,7 +4057,8 @@ def check_ancestry(m, base):
     # a tag (or local branch) named origin/<base> that a worker can push shadowed the
     # remote-tracking branch and put any commit "on base" (2026-10-26 review) — and the full name
     # is looked up EXACTLY, never expanded (W3-07).
-    ref, shown = _normalize_base_ref(base)
+    branch = _Authority.origin_branch(base)
+    shown, ref = f"origin/{branch}", f"refs/remotes/origin/{branch}"
     tip, _target, why = _Authority.anchor_commit(ref)  # once; every read below names `tip`
     if tip is None:
         why = f"{ref} {why}"
@@ -4089,10 +4077,11 @@ def check_symbol_on_base(symbol, base):
     read at the commit _Authority.anchor_commit resolves by exact name (W3-07)."""
     if not symbol or not base:
         return []
-    ref, shown = _normalize_base_ref(base)
+    branch = _Authority.origin_branch(base)
+    ref = f"refs/remotes/origin/{branch}"
     tip, _target, why = _Authority.anchor_commit(ref)  # once (W3-07); the grep names `tip`
     if tip is None:
-        return [f"symbol '{symbol}' not found on {shown}: the base does not resolve by its "
+        return [f"symbol '{symbol}' not found on origin/{branch}: the base does not resolve by its "
                 f"exact name ({ref} {why})"]
     # timeout=20 is the LEGACY allowance, restored explicitly (#442 S2-R3). This leg used to
     # call _run, whose default is 20s; routing it through _git for the SHA root (#442) silently
@@ -4100,7 +4089,7 @@ def check_symbol_on_base(symbol, base):
     # on base into a fatal "not found". The root selection was the change; the clock was not.
     code, out = _git(["grep", "-l", "-e", symbol, tip], timeout=20)
     if code != 0 or not out.strip():
-        return [f"symbol '{symbol}' not found on {shown} (change may not be on base)"]
+        return [f"symbol '{symbol}' not found on origin/{branch} (change may not be on base)"]
     return []
 
 
@@ -4130,12 +4119,12 @@ def check_base_binding(m, base, execute_nc):
             return ["NOTE: --base not given — base_sha, the content the executed control restores, "
                     "is bound to no branch (worker-chosen on this lane)"]
         return []
-    ref, shown = _normalize_base_ref(base)
-    tip, _target, _why = _Authority.anchor_commit(ref)  # once (W3-07)
+    branch = _Authority.origin_branch(base)
+    tip, _target, _why = _Authority.anchor_commit(f"refs/remotes/origin/{branch}")  # once (W3-07)
     if tip is None:
         return []  # check_ancestry reports the unresolved ref (a NOTE or fatal by lane)
     if _git(["merge-base", "--is-ancestor", base_sha, tip])[0] != 0:
-        return [f"base_sha {base_sha[:12]} is not an ancestor of {shown} — the control would restore "
+        return [f"base_sha {base_sha[:12]} is not an ancestor of origin/{branch} — the control would restore "
                 "content the integration branch never held, so the worker chose its own base "
                 "(2026-10-26 review)"]
     return []
