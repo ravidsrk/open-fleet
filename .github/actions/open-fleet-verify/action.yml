@@ -33,15 +33,15 @@ inputs:
     required: false
     default: "false"
   sarif-file:
-    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning)
+    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set
     required: false
     default: ""
   auto-nc:
-    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails)
+    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set
     required: false
     default: "false"
   test-cmd:
-    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true)
+    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set
     required: false
     default: ""
   auto-download:
@@ -222,5 +222,12 @@ runs:
             "$OF_BIN" "${args[@]}"
           fi
         else
+          native_only=""
+          case "$(_lc "$OF_AUTO_NC")" in 1|true|yes|on) native_only="auto-nc" ;; esac
+          [ -n "$OF_TEST_CMD" ] && native_only="${native_only:+$native_only, }test-cmd"
+          [ -n "$OF_SARIF_FILE" ] && native_only="${native_only:+$native_only, }sarif-file"
+          if [ -n "$native_only" ]; then
+            echo "::error::open-fleet-verify: input(s) $native_only need the native open-fleet engine, and none is in use (no release asset for this platform, auto-download off, or OPEN_FLEET_ENGINE=python); the Python fallback refuses them (exit 2)"
+          fi
           python3 -I "$ROOT_DIR/open_fleet/ci_action.py" --root "$ROOT_DIR" --repo "$OF_REPO"
         fi
