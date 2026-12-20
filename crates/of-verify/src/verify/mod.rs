@@ -3602,11 +3602,7 @@ fn is_doc_only_path(path: &str) -> bool {
     )
 }
 
-fn resolve_auto_nc_commit(
-    ctx: &mut VerifyCtx,
-    spec: &str,
-    allow_origin_fallback: bool,
-) -> Result<String, String> {
+fn resolve_auto_nc_commit(ctx: &mut VerifyCtx, spec: &str) -> Result<String, String> {
     if spec.trim().is_empty() || spec.starts_with('-') || spec.contains('\0') {
         return Err(format!("invalid git ref {spec:?}"));
     }
@@ -3618,17 +3614,55 @@ fn resolve_auto_nc_commit(
             return Ok(sha);
         }
     }
-    if allow_origin_fallback && !spec.starts_with("refs/") && !spec.starts_with("origin/") {
-        let orig_q = format!("refs/remotes/origin/{spec}^{{commit}}");
-        let (orc, oout) = ctx.git_str(&["rev-parse", "--verify", &orig_q], 10);
-        if orc == 0 {
-            let sha = oout.trim().to_string();
-            if is_hex40(&sha) {
-                return Ok(sha);
-            }
+    Err(format!("cannot resolve commit for ref {spec:?}"))
+}
+
+/// Resolve the `--auto-nc` base by exact name only (AR-03). `git rev-parse origin/main` takes
+/// `refs/tags/origin/main` or `refs/heads/origin/main` before `refs/remotes/origin/main`, so a
+/// planted ref at HEAD made base == head and a tautological test a clean skip. Accepted: a full
+/// commit id; an exact `refs/...` name; otherwise the remote-tracking branch through
+/// `normalize_base_ref` (as the ancestry check reads it), then, for a name not spelled
+/// `origin/...`, the exact local branch `refs/heads/<name>` (a repo with no remote). A short
+/// name never reaches `rev-parse`.
+fn resolve_auto_nc_base(ctx: &mut VerifyCtx, spec: &str) -> Result<String, String> {
+    if spec.trim().is_empty() || spec.starts_with('-') || spec.contains('\0') {
+        return Err(format!("invalid git ref {spec:?}"));
+    }
+    let (full_ref, _) = normalize_base_ref(spec);
+    let mut candidates = vec![full_ref];
+    if !spec.starts_with("refs/") && !spec.starts_with("origin/") && !is_full_hex_id(spec) {
+        candidates.push(format!("refs/heads/{spec}"));
+    }
+    for name in candidates {
+        let exact = if name.starts_with("refs/remotes/") || is_full_hex_id(&name) {
+            ctx.anchor_commit(&name).0
+        } else {
+            exact_ref_commit(ctx, &name)
+        };
+        if let Some(sha) = exact {
+            return Ok(sha);
         }
     }
     Err(format!("cannot resolve commit for ref {spec:?}"))
+}
+
+fn is_full_hex_id(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The commit an exact, full `refs/...` name points at (peeling a tag), or `None`.
+fn exact_ref_commit(ctx: &VerifyCtx, name: &str) -> Option<String> {
+    if !name.starts_with("refs/") || name.contains('\0') || name.contains('\n') {
+        return None;
+    }
+    let (rc, out) = ctx.git_str(&["show-ref", "--verify", "--hash", "--", name], 10);
+    let oid = out.trim();
+    if rc != 0 || !is_full_hex_id(oid) {
+        return None;
+    }
+    let (prc, pout) = ctx.git_str(&["rev-parse", "--verify", &format!("{oid}^{{commit}}")], 10);
+    let sha = pout.trim().to_string();
+    (prc == 0 && is_full_hex_id(&sha)).then_some(sha)
 }
 
 pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
@@ -3672,11 +3706,11 @@ pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
     } else {
         args.head.trim()
     };
-    let head_sha = match resolve_auto_nc_commit(&mut ctx, head_spec, false) {
+    let head_sha = match resolve_auto_nc_commit(&mut ctx, head_spec) {
         Ok(s) => s,
         Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
     };
-    let base_commit = match resolve_auto_nc_commit(&mut ctx, args.base.trim(), true) {
+    let base_commit = match resolve_auto_nc_base(&mut ctx, args.base.trim()) {
         Ok(s) => s,
         Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
     };
@@ -4330,6 +4364,104 @@ mod tests {
             val_taut["fatal"].to_string().contains("TAUTOLOGICAL"),
             "expected TAUTOLOGICAL refusal: {val_taut}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_nc_base_is_not_hijacked_by_a_ref_named_like_the_remote_branch() {
+        // AR-03 (#811): `git rev-parse origin/main` prefers refs/tags/origin/main and
+        // refs/heads/origin/main over refs/remotes/origin/main, so a planted ref at HEAD made
+        // base == head and a tautological test passed as `skipped_empty_diff`.
+        use std::process::Command;
+        let py_bin = if Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("of-auto-nc-ref-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "buggy base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &base_sha]);
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .expect("write");
+        fs::write(
+            dir.join("tests/test_calc.py"),
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_tautological(self):\n        self.assertEqual(1 + 1, 2)\n\nif __name__ == '__main__':\n    unittest.main()\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "fix with a tautological test"]);
+        let cmd = format!("{py_bin} tests/test_calc.py");
+        let run = |base: &str| {
+            run_auto_nc(&AutoNcArgs {
+                base: base.to_string(),
+                head: "HEAD".to_string(),
+                test_cmd: cmd.clone(),
+                paths: Vec::new(),
+                git_dir: Some(dir.to_string_lossy().into_owned()),
+                json: true,
+            })
+        };
+        let assert_tautological = |label: &str, (rc, val): (i32, Value)| {
+            assert_eq!(rc, 2, "{label}: tautological test must fail closed: {val}");
+            assert!(
+                val["fatal"].to_string().contains("TAUTOLOGICAL"),
+                "{label}: expected TAUTOLOGICAL refusal: {val}"
+            );
+            assert_eq!(val["base_sha"], json!(base_sha), "{label}");
+        };
+
+        // Control: no planted ref.
+        assert_tautological("plain", run("origin/main"));
+        // The local branch `main` is HEAD here; the remote-tracking branch is the base.
+        assert_tautological("main", run("main"));
+        git(&["tag", "origin/main", "HEAD"]);
+        assert_tautological("tag", run("origin/main"));
+        assert_tautological("tag, short name", run("main"));
+        git(&["tag", "-d", "origin/main"]);
+        git(&["branch", "origin/main", "HEAD"]);
+        assert_tautological("branch", run("origin/main"));
+        assert_tautological("full ref", run("refs/remotes/origin/main"));
 
         let _ = fs::remove_dir_all(&dir);
     }
