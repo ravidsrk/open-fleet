@@ -133,6 +133,14 @@ def _resolve_runtime(requested: str | None, env: dict[str, str] | None = None) -
     }
 
 
+def _gate_script_exists(cmd: str) -> bool:
+    """True when the verify-gate.sh a hook command names is a file (AR-61): a hook whose script is
+    gone cannot start, so it guards nothing and is not wired."""
+    head = cmd[: cmd.index("verify-gate.sh") + len("verify-gate.sh")].strip()
+    candidates = [head.strip("'\""), head.split()[-1].strip("'\"") if head.split() else ""]
+    return any(c and Path(c).is_file() for c in candidates)
+
+
 def _check_claude_hooks(settings_path: Path, root: Path) -> dict[str, Any]:
     gate_path = str((root / "runtime" / "scripts" / "verify-gate.sh").resolve())
     if not settings_path.is_file():
@@ -155,7 +163,7 @@ def _check_claude_hooks(settings_path: Path, root: Path) -> dict[str, Any]:
                     continue
                 for hook in inner:
                     cmd = str(hook.get("command") or "") if isinstance(hook, dict) else ""
-                    if "verify-gate.sh" in cmd:
+                    if "verify-gate.sh" in cmd and _gate_script_exists(cmd):
                         if target_flag == "stop":
                             stop_wired = True
                         else:
