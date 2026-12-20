@@ -1947,12 +1947,27 @@ mod tests {
         install(&user_cfg(&home, &repo, "copy")).expect("first copy");
         install(&user_cfg(&home, &repo, "copy")).expect("second copy");
         install(&user_cfg(&home, &repo, "symlink")).expect("then symlink");
+        // `--mode symlink` links only on unix; elsewhere install_skill falls back to a marked copy.
+        #[cfg(unix)]
         assert!(
             fs::symlink_metadata(home.join(".claude/skills").join(&mission))
                 .expect("stat")
                 .file_type()
                 .is_symlink()
         );
+        #[cfg(not(unix))]
+        {
+            let dst = home.join(".claude/skills").join(&mission);
+            let meta = fs::symlink_metadata(&dst).expect("stat");
+            assert!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "a real copy"
+            );
+            assert!(
+                fs::symlink_metadata(dst.join(COPY_MARKER)).is_ok_and(|m| m.is_file()),
+                "the copy fallback carries the installer's marker"
+            );
+        }
         let _ = fs::remove_dir_all(&home);
 
         // A pre-fix copy has no marker but is still identical to the source: replaced.
