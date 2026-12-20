@@ -350,7 +350,10 @@ def install_worktree_hooks(
             "PreToolUse": [
                 {
                     "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
-                    "hooks": [{"type": "command", "command": cmd_str}],
+                    # AR-02: a timed-out, crashed or missing hook blocks the call (Claude Code
+                    # 2.1.295+); the hook ends its own evaluation at 10 s.
+                    "hooks": [{"type": "command", "command": cmd_str, "timeout": 30,
+                               "onFailure": "block"}],
                 }
             ]
         }

@@ -508,7 +508,15 @@ with the reason on stderr. On Claude Code's own path (none of those set, no `GOO
 output is the `hookSpecificOutput` object alone: the host validates the whole reply, and a
 top-level `decision` other than `approve`/`block` makes it drop the reply and run the call.
 `--verify-settings` for a Claude registration refuses a probe reply of that shape. Minimum
-Claude Code host: 2.1.295. `--settings` exits 2 when the worktree is missing/invalid or python3 is absent;
+Claude Code host: 2.1.295. Deadline: an evaluation that runs past 10 s ends with exit 2 and the
+reason on stderr (`OPEN_FLEET_HOOK_DEADLINE_MS` can only lower it), because a hook the host
+times out renders no decision and the call runs. Every Claude registration this repo writes
+(`open-fleet init`, `--settings`, `install_worktree_hooks`) carries `"timeout": 30` and
+`"onFailure": "block"`, so a hook that times out, crashes or cannot start blocks the call on
+Claude Code 2.1.295 or later; an older host ignores the key and still lets such a call run. The
+cost: a moved or deleted hook binary blocks every matched call until a human re-runs
+`open-fleet init`, which rewrites its own entries (a missing executable, a missing key).
+`--settings` exits 2 when the worktree is missing/invalid or python3 is absent;
 `--verify-settings` exits 2 when the registration is not armed; any other argument exits 2
 as well.
 

@@ -249,7 +249,8 @@ Environment:
 
 Exit: 0 with the decision on stdout (Claude Code); 2 with the reason on stderr
 on a strict or headless-strict deny, for unparseable input, and when grep, sed
-or tr is missing or errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.
+or tr is missing or errors, and when an evaluation runs past its 10 s deadline
+(OPEN_FLEET_HOOK_DEADLINE_MS can only lower it). Fail-closed: unparseable input, or a matcher that cannot run, denies.
 USAGE
 }
 
@@ -300,7 +301,8 @@ print(json.dumps({
     "env": env,
     "hooks": {"PreToolUse": [{
         "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
-        "hooks": [{"type": "command", "command": shlex.quote(sys.argv[2])}],
+        "hooks": [{"type": "command", "command": shlex.quote(sys.argv[2]),
+                   "timeout": 30, "onFailure": "block"}],
     }]},
 }, indent=2))' "$_wt" "$_self" "$_settings_ro" || {
     echo "deny-hook.sh --settings: python3 is required to emit valid JSON" >&2
@@ -1000,6 +1002,29 @@ if [ $# -gt 0 ]; then
   exit 2
 fi
 
+# DEADLINE (AR-02). A timed-out hook renders no decision on the host, so the call would run
+# unchecked. A watcher sends TERM to this shell when the budget is spent; the trap runs as soon
+# as the current (short) command returns and refuses with exit 2, the reason on stderr.
+# OPEN_FLEET_HOOK_DEADLINE_MS may only LOWER the 10 s default. The watcher holds none of the
+# host's pipes (it would keep the host waiting) and is stopped when the hook exits. The trap
+# waits for a running child, so the one long child, the payload reader, carries the same
+# budget as signal.alarm: killed, it exits non-zero and the payload is refused below.
+_DH_BUDGET_MS=10000
+case "${OPEN_FLEET_HOOK_DEADLINE_MS:-}" in
+  ''|*[!0-9]*) ;;
+  *) if [ "$OPEN_FLEET_HOOK_DEADLINE_MS" -gt 0 ] 2>/dev/null \
+       && [ "$OPEN_FLEET_HOOK_DEADLINE_MS" -lt "$_DH_BUDGET_MS" ] 2>/dev/null; then
+       _DH_BUDGET_MS=$OPEN_FLEET_HOOK_DEADLINE_MS
+     fi ;;
+esac
+_DH_BUDGET_S=$(( (_DH_BUDGET_MS + 999) / 1000 ))
+trap 'printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2; exit 2' TERM
+( trap 'kill "$_dh_sleep" 2>/dev/null || :; exit 0' TERM
+  sleep "$_DH_BUDGET_S" & _dh_sleep=$!
+  wait "$_dh_sleep" && kill -s TERM "$$" ) </dev/null >/dev/null 2>&1 &
+_DH_WATCHER=$!
+trap '_dh_rc=$?; kill "$_DH_WATCHER" 2>/dev/null || :; exit "$_dh_rc"' EXIT
+
 UNIT_WORKTREE=${OPEN_FLEET_UNIT_WORKTREE:-${ORCA_UNIT_WORKTREE:-}}
 if [ -n "${OPEN_FLEET_EGRESS_LEDGER:-}" ] && [ -z "${ORCA_EGRESS_LEDGER:-}" ]; then
   export ORCA_EGRESS_LEDGER="$OPEN_FLEET_EGRESS_LEDGER"
@@ -1087,7 +1112,8 @@ PAYLOAD=$(cat 2>/dev/null || true)
 # python3 on a pipe as its program (python3 -), with the payload on fd 3. No argv
 # or env string carries either, and nothing is written to disk: a heredoc this
 # size is a temp file under bash, which a read-only sandbox would refuse.
-_READER='import fnmatch,json,os,re,shlex,shutil,sys
+_READER='import fnmatch,json,os,re,shlex,shutil,signal,sys
+signal.alarm(int(sys.argv[1]) if sys.argv[1:] else 10)   # the hook deadline (AR-02)
 d = json.loads(open(3, encoding=sys.stdin.encoding, errors=sys.stdin.errors, closefd=False).read())
 if not isinstance(d, dict):
     raise SystemExit(1)
@@ -5698,7 +5724,7 @@ if any(_has_write(_part) for _part in _parts):
 elif _FED_BLIND:
     record("Z", "blind")
 '
-FIELDS=$(printf '%s' "$PAYLOAD" | { printf '%s' "$_READER" | python3 -I - 3<&4 4<&- 2>/dev/null; } 4<&0) || {
+FIELDS=$(printf '%s' "$PAYLOAD" | { printf '%s' "$_READER" | python3 -I - "$_DH_BUDGET_S" 3<&4 4<&- 2>/dev/null; } 4<&0) || {
   # Exit 2 UNCONDITIONALLY: OpenHands and jcode fail OPEN on exit 1 and on an
   # exit-0 reply they cannot attribute, and Claude Code reads exit 2 as block.
   HOOK_STRICT=1

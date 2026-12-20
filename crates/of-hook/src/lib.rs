@@ -13,7 +13,42 @@ pub mod types;
 
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 use types::{emit_decision, truthy_env, DecisionKind, HookConfig};
+
+/// Wall-clock budget for one hook evaluation (AR-02), well under the host's hook timeout: a
+/// timed-out hook renders no decision, so the call would run unchecked.
+pub const DEFAULT_DEADLINE_MS: u64 = 10_000;
+
+/// The evaluation budget: `OPEN_FLEET_HOOK_DEADLINE_MS` may only LOWER the default.
+pub fn deadline_budget() -> Duration {
+    deadline_budget_from(std::env::var("OPEN_FLEET_HOOK_DEADLINE_MS").ok().as_deref())
+}
+
+fn deadline_budget_from(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map_or(DEFAULT_DEADLINE_MS, |v| v.min(DEFAULT_DEADLINE_MS));
+    Duration::from_millis(ms)
+}
+
+/// Start a watchdog that calls `on_expire` unless the returned sender is dropped (or sent to)
+/// within `budget`. Evaluation stays on the caller's thread, so its stack is unchanged.
+pub fn spawn_watchdog<F>(budget: Duration, on_expire: F) -> mpsc::Sender<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(budget) {
+            on_expire();
+        }
+    });
+    tx
+}
 
 /// Run `f` under `catch_unwind`, returning exit code `2` with a fail-closed decision on panic.
 pub fn run_fail_closed<F>(f: F) -> i32
@@ -81,6 +116,17 @@ fn run_raw_inner(args: &[OsString]) -> i32 {
             }
         }
     }
+
+    // AR-02: an evaluation that outlives its budget ends here with exit 2 (nothing more on
+    // stdout), so a slow hook is a refused call, never an unchecked one.
+    let budget = deadline_budget();
+    let _deadline = spawn_watchdog(budget, move || {
+        eprintln!(
+            "deny-hook: the hook did not finish within {} ms. Fail-closed: refusing tool call.",
+            budget.as_millis()
+        );
+        std::process::exit(2);
+    });
 
     let cfg = HookConfig::from_env();
     let mut payload = String::new();
@@ -152,6 +198,38 @@ mod tests {
             "tool_input": { "file_path": path, "content": "{}" }
         })
         .to_string()
+    }
+
+    #[test]
+    fn the_watchdog_fires_after_its_budget_and_not_when_released() {
+        let (fired_tx, fired_rx) = mpsc::channel::<()>();
+        let _held = spawn_watchdog(Duration::from_millis(50), move || {
+            let _ = fired_tx.send(());
+        });
+        assert!(
+            fired_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the watchdog did not fire after its 50 ms budget"
+        );
+
+        let (quiet_tx, quiet_rx) = mpsc::channel::<()>();
+        let released = spawn_watchdog(Duration::from_millis(200), move || {
+            let _ = quiet_tx.send(());
+        });
+        drop(released);
+        assert!(quiet_rx.recv_timeout(Duration::from_millis(600)).is_err());
+    }
+
+    #[test]
+    fn the_deadline_knob_only_lowers_the_budget() {
+        let default = Duration::from_millis(DEFAULT_DEADLINE_MS);
+        assert_eq!(deadline_budget_from(Some("600000")), default);
+        assert_eq!(
+            deadline_budget_from(Some("250")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(deadline_budget_from(Some("0")), default);
+        assert_eq!(deadline_budget_from(Some("junk")), default);
+        assert_eq!(deadline_budget_from(None), default);
     }
 
     #[test]

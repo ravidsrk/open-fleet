@@ -457,6 +457,40 @@ fn rebuild_own_command(cmd: &str, quoted_bin: &str) -> Option<String> {
     Some(parts.join(" "))
 }
 
+/// Host timeout for our PreToolUse deny hook. The hook ends its own evaluation at 10 s
+/// (`of_hook::DEFAULT_DEADLINE_MS`), well inside this.
+const DENY_HOOK_TIMEOUT_SECS: u64 = 30;
+
+/// AR-02: give each of our PreToolUse deny entries `"onFailure": "block"` and a numeric
+/// `timeout`, so a hook that times out, crashes or cannot start blocks the call (Claude Code
+/// 2.1.295 or later; older hosts ignore the key). Older installs lacked both.
+fn upgrade_own_deny_entries(entries: &mut [Value]) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for h in arr.iter_mut() {
+            let ours = h
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(is_own_deny_command);
+            let Some(map) = h.as_object_mut().filter(|_| ours) else {
+                continue;
+            };
+            if map.get("onFailure").and_then(Value::as_str) != Some("block") {
+                map.insert("onFailure".to_string(), json!("block"));
+                changed = true;
+            }
+            if !map.get("timeout").is_some_and(Value::is_number) {
+                map.insert("timeout".to_string(), json!(DENY_HOOK_TIMEOUT_SECS));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Replace, in place, every one of our commands in `entries` whose executable is gone (AR-61).
 fn repair_gone_commands(
     entries: &mut [Value],
@@ -911,6 +945,9 @@ fn merge_claude_hooks_inner(
         if repair_gone_commands(pre_entries, is_own_deny_command, &quoted_bin) {
             changed = true;
         }
+        if upgrade_own_deny_entries(pre_entries) {
+            changed = true;
+        }
         if worktree.is_some() {
             let already_armed = pre_entries.iter().any(|entry| {
                 entry
@@ -963,7 +1000,8 @@ fn merge_claude_hooks_inner(
                             {
                                 "type": "command",
                                 "command": deny_cmd,
-                                "timeout": 30
+                                "timeout": DENY_HOOK_TIMEOUT_SECS,
+                                "onFailure": "block"
                             }
                         ]
                     }));
@@ -992,7 +1030,8 @@ fn merge_claude_hooks_inner(
                         {
                             "type": "command",
                             "command": deny_cmd,
-                            "timeout": 30
+                            "timeout": DENY_HOOK_TIMEOUT_SECS,
+                            "onFailure": "block"
                         }
                     ]
                 }));
@@ -1333,6 +1372,38 @@ mod tests {
         assert!(pre.contains(&user_pre.to_string()));
         assert!(pre.contains(&"'open-fleet' hook --mode deny".to_string()));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_deny_hook_blocks_on_failure_and_old_entries_are_upgraded() {
+        // AR-02 (#811): a timed-out, crashed or missing deny hook let the call run.
+        let tmp = fresh_tmp("on-failure");
+        let fresh = tmp.join("fresh.json");
+        merge_claude_floor_hooks(&fresh, "open-fleet", false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&fresh).expect("read")).expect("json");
+        let hook = &parsed["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["onFailure"], "block", "{hook}");
+        assert!(hook["timeout"].is_number(), "{hook}");
+
+        let old = tmp.join("old.json");
+        fs::write(
+            &old,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'open-fleet' hook --mode deny"},{"type":"command","command":"/usr/local/bin/user-hook"}]}]}}"#,
+        )
+        .expect("write");
+        merge_claude_floor_hooks(&old, "open-fleet", false).expect("merge old");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&old).expect("read")).expect("json");
+        let pre = parsed["hooks"]["PreToolUse"].as_array().expect("arr");
+        assert_eq!(pre.len(), 1, "the old entry is upgraded, not duplicated");
+        assert_eq!(pre[0]["hooks"][0]["onFailure"], "block");
+        assert!(pre[0]["hooks"][0]["timeout"].is_number());
+        assert!(
+            pre[0]["hooks"][1].get("onFailure").is_none(),
+            "a user's own hook is not touched"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(not(windows))]

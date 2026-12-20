@@ -157,7 +157,8 @@ pub fn usage_text() -> &'static str {
         "\n",
         "Exit: 0 with the decision on stdout (Claude Code); 2 with the reason on stderr\n",
         "on a strict or headless-strict deny, for unparseable input, and when grep, sed\n",
-        "or tr is missing or errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.\n",
+        "or tr is missing or errors, and when an evaluation runs past its 10 s deadline\n",
+        "(OPEN_FLEET_HOOK_DEADLINE_MS can only lower it). Fail-closed: unparseable input, or a matcher that cannot run, denies.\n",
     )
 }
 
@@ -236,6 +237,10 @@ pub fn run_settings(args: &[OsString]) -> i32 {
                 "hooks": [{
                     "type": "command",
                     "command": command_str,
+                    // AR-02: a hook that times out, crashes or cannot start blocks the call
+                    // (Claude Code 2.1.295+); the hook ends its own evaluation at 10 s.
+                    "timeout": 30,
+                    "onFailure": "block",
                 }],
             }],
         },
