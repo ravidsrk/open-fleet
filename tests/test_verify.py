@@ -3217,6 +3217,67 @@ class ReportOnlyCodeWearingATxtSuffix(RepoCase):
         self.assertIn("report-only (unsupervised)", out + err)
 
 
+class EveryBaseSpellingIsTheSameBase(RepoCase):
+    """AR-07 (#811): the Action and the MCP tool pass `--base origin/main`. Python prefixed it again
+    (`refs/remotes/origin/origin/main`), found no ref and printed `verify: OK` with the ancestry
+    check skipped, where the Rust engine refused. Driven through main() so both engines run it."""
+
+    SPELLINGS = ("main", "origin/main", "refs/remotes/origin/main")
+
+    def setUp(self):
+        super().setUp()
+        self.contract = self.src(["AC-1"])
+        self.write("app.py", "MARKER = 1\n")
+        self.base_sha = self.commit("base")
+        self.write("docs/report.md", "# what I found\n")
+        self.head_sha = self.commit("the report")
+
+    def _argv(self, base, *extra):
+        digest = self.digest(self.contract)
+        path = self.write("m.json", json.dumps({
+            "unit": "u", "base_sha": self.base_sha, "head_sha": self.head_sha, "criteria": _crit("AC-1"),
+            "contract": {"source": self.contract, "digest": digest, "criterion_ids": ["AC-1"]}}))
+        return ["--manifest", path, "--contract-source", self.contract, "--contract-digest", digest,
+                "--unit-class", "report-only", "--base", base, *extra]
+
+    def test_an_unmerged_head_is_refused_under_every_spelling(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base_sha)
+        for base in self.SPELLINGS:
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 2, out)
+                self.assertIn("head_sha is not an ancestor of origin/main", out)
+                self.assertNotIn("origin/origin", out)
+
+    def test_a_merged_head_passes_under_every_spelling(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.head_sha)
+        for base in self.SPELLINGS:
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base, "--symbol", "MARKER"))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("ancestry check skipped", out)
+                self.assertNotIn("not found on", out)
+
+    def test_a_base_sha_off_the_base_is_refused_under_every_spelling(self):
+        unrelated = self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                             f"{self.head_sha}^{{tree}}", "-m", "unrelated history")
+        self.git("update-ref", "refs/remotes/origin/main", unrelated)
+        for base in self.SPELLINGS:
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 2, out)
+                self.assertIn(f"base_sha {self.base_sha[:12]} is not an ancestor of origin/main", out)
+
+
 class TranscriptFixture(RepoCase):
     """#281 / #386: the verdict leaves verify.py as a SIGNED transcript, not only as stdout text.
 

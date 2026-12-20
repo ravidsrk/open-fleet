@@ -4033,6 +4033,28 @@ def check_redaction(m, manifest_path):
     return errs
 
 
+def _normalize_base_ref(base):
+    """(full ref the anchor resolves, the name a message shows) for a --base spelling, mirroring the
+    Rust engine's normalize_base_ref (AR-07, #811). `main`, `origin/main` and
+    `refs/remotes/origin/main` all name refs/remotes/origin/main: the Action and the MCP tool pass
+    the prefixed form, and prefixing it again (`refs/remotes/origin/origin/main`) found no ref and
+    turned a requested ancestry proof into a skipped one. A full commit id stays itself; any other
+    full `refs/` name is kept exactly, and _Authority.anchor_commit refuses what is not
+    remote-tracking."""
+    b = str(base).strip()
+    if not b or b.startswith("-"):
+        return b, b
+    if len(b) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in b):
+        return b.lower(), b
+    if b.startswith("refs/remotes/"):
+        return b, b[len("refs/remotes/"):]
+    if b.startswith("refs/"):
+        return b, b
+    if b.startswith("origin/"):
+        return f"refs/remotes/{b}", b
+    return f"refs/remotes/origin/{b}", f"origin/{b}"
+
+
 def check_ancestry(m, base):
     """7. head_sha is an ancestor of origin/<base> (post-merge).
 
@@ -4048,7 +4070,7 @@ def check_ancestry(m, base):
     # a tag (or local branch) named origin/<base> that a worker can push shadowed the
     # remote-tracking branch and put any commit "on base" (2026-10-26 review) — and the full name
     # is looked up EXACTLY, never expanded (W3-07).
-    shown, ref = f"origin/{base}", f"refs/remotes/origin/{base}"
+    ref, shown = _normalize_base_ref(base)
     tip, _target, why = _Authority.anchor_commit(ref)  # once; every read below names `tip`
     if tip is None:
         why = f"{ref} {why}"
@@ -4067,10 +4089,10 @@ def check_symbol_on_base(symbol, base):
     read at the commit _Authority.anchor_commit resolves by exact name (W3-07)."""
     if not symbol or not base:
         return []
-    ref = f"refs/remotes/origin/{base}"
+    ref, shown = _normalize_base_ref(base)
     tip, _target, why = _Authority.anchor_commit(ref)  # once (W3-07); the grep names `tip`
     if tip is None:
-        return [f"symbol '{symbol}' not found on origin/{base}: the base does not resolve by its "
+        return [f"symbol '{symbol}' not found on {shown}: the base does not resolve by its "
                 f"exact name ({ref} {why})"]
     # timeout=20 is the LEGACY allowance, restored explicitly (#442 S2-R3). This leg used to
     # call _run, whose default is 20s; routing it through _git for the SHA root (#442) silently
@@ -4078,7 +4100,7 @@ def check_symbol_on_base(symbol, base):
     # on base into a fatal "not found". The root selection was the change; the clock was not.
     code, out = _git(["grep", "-l", "-e", symbol, tip], timeout=20)
     if code != 0 or not out.strip():
-        return [f"symbol '{symbol}' not found on origin/{base} (change may not be on base)"]
+        return [f"symbol '{symbol}' not found on {shown} (change may not be on base)"]
     return []
 
 
@@ -4108,11 +4130,12 @@ def check_base_binding(m, base, execute_nc):
             return ["NOTE: --base not given — base_sha, the content the executed control restores, "
                     "is bound to no branch (worker-chosen on this lane)"]
         return []
-    tip, _target, _why = _Authority.anchor_commit(f"refs/remotes/origin/{base}")  # once (W3-07)
+    ref, shown = _normalize_base_ref(base)
+    tip, _target, _why = _Authority.anchor_commit(ref)  # once (W3-07)
     if tip is None:
         return []  # check_ancestry reports the unresolved ref (a NOTE or fatal by lane)
     if _git(["merge-base", "--is-ancestor", base_sha, tip])[0] != 0:
-        return [f"base_sha {base_sha[:12]} is not an ancestor of origin/{base} — the control would restore "
+        return [f"base_sha {base_sha[:12]} is not an ancestor of {shown} — the control would restore "
                 "content the integration branch never held, so the worker chose its own base "
                 "(2026-10-26 review)"]
     return []
