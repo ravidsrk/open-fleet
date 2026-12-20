@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -3877,3 +3878,39 @@ class TestHostDecisionContract(ReviewHookBase):
         g = self.fire(event("Bash", command=self.FORCE_PUSH), {"GOOSE_MODE": "1"})
         self.assertEqual(g.returncode, 0, g.stderr)
         self.assertEqual(json.loads(g.stdout)["decision"], "block")
+
+
+class TestHookDeadline(ReviewHookBase):
+    """AR-02 (#811): 48 KB of `env ` prefixes kept the hook busy past the host's limit, and a
+    timed-out hook renders no decision, so the refused call ran. The hook now ends a too-long
+    evaluation itself with exit 2 and the reason on stderr. OPEN_FLEET_HOOK_DEADLINE_MS can only
+    lower the budget (default 10 s), which keeps this test short."""
+
+    def test_a_padded_refused_command_is_refused_at_the_deadline(self):
+        command = "env " * 12000 + "git push --force origin main"
+        started = time.monotonic()
+        r = self.fire(event("Bash", command=command), {"OPEN_FLEET_HOOK_DEADLINE_MS": "1000"})
+        elapsed = time.monotonic() - started
+        self.assertEqual(r.returncode, 2, f"{r.stdout[:200]} {r.stderr[:200]}")
+        self.assertIn("did not finish", r.stderr)
+        self.assertLess(elapsed, 1.0 + 4.0, "the deadline did not end the evaluation")
+
+    def test_a_large_benign_command_is_still_allowed_inside_the_default_budget(self):
+        body = "\n".join(f"line {i} of a benign heredoc body" for i in range(3500))
+        command = f"cat <<'EOF'\n{body}\nEOF"
+        self.assertGreater(len(command), 100_000)
+        started = time.monotonic()
+        r = self.fire(event("Bash", command=command))
+        elapsed = time.monotonic() - started
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
+        self.assertLess(elapsed, 5.0)
+
+    def test_the_budget_knob_cannot_raise_the_default(self):
+        command = "env " * 12000 + "git push --force origin main"
+        started = time.monotonic()
+        r = self.fire(event("Bash", command=command), {"OPEN_FLEET_HOOK_DEADLINE_MS": "600000"})
+        self.assertLess(time.monotonic() - started, 10.0 + 5.0)
+        if r.returncode == 0:
+            self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        else:
+            self.assertEqual(r.returncode, 2, r.stderr[:200])
