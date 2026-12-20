@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -394,6 +395,12 @@ def build_mcp_config(
     }
 
 
+# Host limit for the Stop/TaskCompleted verify-gate hooks: above the gate's own verifier deadline
+# (verify-gate.sh GATE_TIMEOUT, 2100 s), as in hooks/hooks.json and hooks/settings-snippet.json. A
+# host that cancels the gate first renders no decision and the stop goes through (AR-05).
+GATE_HOOK_TIMEOUT_S = 2400
+
+
 def merge_claude_hooks(
     existing: dict[str, Any],
     root: Path,
@@ -401,7 +408,7 @@ def merge_claude_hooks(
     remove: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Non-destructively add or remove open-fleet's Stop/TaskCompleted verify-gate hooks."""
-    gate = str((root / "runtime" / "scripts" / "verify-gate.sh").resolve())
+    gate = shlex.quote(str((root / "runtime" / "scripts" / "verify-gate.sh").resolve()))
     result = json.loads(json.dumps(existing)) if isinstance(existing, dict) else {}
     hooks = result.get("hooks")
     if not isinstance(hooks, dict):
@@ -409,10 +416,10 @@ def merge_claude_hooks(
 
     desired = {
         "Stop": {
-            "hooks": [{"type": "command", "command": f"{gate} --event stop", "timeout": 120}]
+            "hooks": [{"type": "command", "command": f"{gate} --event stop", "timeout": GATE_HOOK_TIMEOUT_S}]
         },
         "TaskCompleted": {
-            "hooks": [{"type": "command", "command": f"{gate} --event task", "timeout": 120}]
+            "hooks": [{"type": "command", "command": f"{gate} --event task", "timeout": GATE_HOOK_TIMEOUT_S}]
         },
     }
 
