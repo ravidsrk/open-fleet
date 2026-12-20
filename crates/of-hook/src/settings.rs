@@ -153,11 +153,11 @@ pub fn usage_text() -> &'static str {
         "  OPEN_FLEET_HOOK_STRICT_EXIT=1, OPEN_FLEET_HOOK_EXIT2=1 or the legacy\n",
         "  ORCA_HOOK_STRICT_EXIT=1  strict mode (any one): ask becomes deny, deny exits 2.\n",
         "  CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT  set to anything but\n",
-        "                      empty or 0: ask becomes deny, the exit stays 0.\n",
+        "                      empty or 0: ask becomes deny, deny exits 2.\n",
         "\n",
         "Exit: 0 with the decision on stdout (Claude Code); 2 with the reason on stderr\n",
-        "in strict mode, for unparseable input, and when grep, sed or tr is missing or\n",
-        "errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.\n",
+        "on a strict or headless-strict deny, for unparseable input, and when grep, sed\n",
+        "or tr is missing or errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.\n",
     )
 }
 
@@ -1384,6 +1384,22 @@ fn run_subprocess_with_timeout(
     Ok((stdout, rc))
 }
 
+/// AR-01: Claude Code validates the whole exit-0 reply and drops one whose top-level
+/// `decision` is anything but `approve` or `block`, then runs the call. A probe reply of that
+/// shape is not a deny the host would honour, so arming must fail on it.
+fn claude_reply_violation(harness: &str, doc: Option<&Value>, rc: i32) -> Option<String> {
+    if rc != 0 || !matches!(harness, "claude" | "generic") {
+        return None;
+    }
+    match doc?.get("decision") {
+        None => None,
+        Some(Value::String(d)) if d == "approve" || d == "block" => None,
+        Some(other) => Some(format!(
+            "host-invalid:top-level decision {other} (Claude Code accepts only approve|block and drops the reply)"
+        )),
+    }
+}
+
 struct ProbeRunner<'a> {
     harness: &'a str,
     commands: &'a BTreeMap<String, String>,
@@ -1439,6 +1455,9 @@ impl<'a> ProbeRunner<'a> {
             }
         } else {
             let parsed = serde_json::from_str::<Value>(out).ok();
+            if let Some(why) = claude_reply_violation(self.harness, parsed.as_ref(), rc) {
+                return (why, rc);
+            }
             let raw_dec = parsed.as_ref().and_then(|doc| {
                 doc.get("hookSpecificOutput")
                     .and_then(|h| h.get("permissionDecision"))
@@ -2322,5 +2341,23 @@ mod tests {
         )
         .expect("open-fleet.exe must be accepted as Native hook");
         assert!(matches!(parsed_win.kind, ParsedHookKind::Native { .. }));
+    }
+
+    #[test]
+    fn a_claude_probe_reply_the_host_would_drop_is_not_armed() {
+        let bad = json!({"decision": "deny", "hookSpecificOutput": {"permissionDecision": "deny"}});
+        for harness in ["claude", "generic"] {
+            let why = claude_reply_violation(harness, Some(&bad), 0).expect("refused");
+            assert!(why.starts_with("host-invalid:"), "{why}");
+        }
+        let ask = json!({"decision": "ask"});
+        assert!(claude_reply_violation("claude", Some(&ask), 0).is_some());
+        let nested = json!({"hookSpecificOutput": {"permissionDecision": "deny"}});
+        assert_eq!(claude_reply_violation("claude", Some(&nested), 0), None);
+        let goose = json!({"decision": "block"});
+        assert_eq!(claude_reply_violation("claude", Some(&goose), 0), None);
+        // Exit 2 blocks whatever stdout says; other hosts read their own channel.
+        assert_eq!(claude_reply_violation("claude", Some(&bad), 2), None);
+        assert_eq!(claude_reply_violation("goose", Some(&bad), 0), None);
     }
 }
