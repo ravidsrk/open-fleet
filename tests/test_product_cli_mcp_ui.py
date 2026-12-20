@@ -143,6 +143,25 @@ class TestSetupAndDoctor(unittest.TestCase):
             stop_after = [h["command"] for e in after["hooks"]["Stop"] for h in e["hooks"]]
             self.assertEqual(stop_after, ["/usr/local/bin/custom-hook"])
 
+    def test_doctor_does_not_count_a_gate_script_that_is_gone(self):
+        # AR-61 (#811): a hook naming a verify-gate.sh that no longer exists never runs, so
+        # it is not wired; the real gate path is (positive control).
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "settings.json"
+
+            def write(gate):
+                sp.write_text(json.dumps({"hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": f"{gate} --event stop"}]}],
+                    "TaskCompleted": [{"hooks": [{"type": "command", "command": f"{gate} --event task"}]}],
+                }}), encoding="utf-8")
+
+            write(Path(tmp) / "moved" / "runtime" / "scripts" / "verify-gate.sh")
+            gone = OF["setup"]._check_claude_hooks(sp, ROOT)
+            self.assertFalse(gone["wired"], gone)
+            self.assertFalse(gone["stop_wired"], gone)
+            write((ROOT / "runtime" / "scripts" / "verify-gate.sh").resolve())
+            self.assertTrue(OF["setup"]._check_claude_hooks(sp, ROOT)["wired"])
+
     def test_setup_refuses_stacked_claude_plugin(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
