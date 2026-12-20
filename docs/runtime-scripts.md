@@ -503,7 +503,12 @@ Exits: 0 in hook-decision mode — the decision is the output, not the status �
 and strict mode (`ORCA_HOOK_STRICT_EXIT=1`, `OPEN_FLEET_HOOK_STRICT_EXIT=1`,
 `OPEN_FLEET_HOOK_EXIT2=1`, a set `JCODE_HOOK_TOOL_NAME`, or a non-Claude tool name), where an ask
 also becomes a deny. Outside strict mode, `CODEX_CI`, `CODEX_SANDBOX` or
-`OPEN_FLEET_HEADLESS_STRICT` also turn an ask into a deny, still at exit 0. `--settings` exits 2 when the worktree is missing/invalid or python3 is absent;
+`OPEN_FLEET_HEADLESS_STRICT` (headless-strict) also turn an ask into a deny, and a deny exits 2
+with the reason on stderr. On Claude Code's own path (none of those set, no `GOOSE_MODE`) the
+output is the `hookSpecificOutput` object alone: the host validates the whole reply, and a
+top-level `decision` other than `approve`/`block` makes it drop the reply and run the call.
+`--verify-settings` for a Claude registration refuses a probe reply of that shape. Minimum
+Claude Code host: 2.1.295. `--settings` exits 2 when the worktree is missing/invalid or python3 is absent;
 `--verify-settings` exits 2 when the registration is not armed; any other argument exits 2
 as well.
 
@@ -511,7 +516,9 @@ as well.
 > with prompts turned down, so the hook is the only thing between an improvised command
 > and the disk. Polarity is fail-closed (unparseable input denies) and the decision
 > nesting is load-bearing (`runtime/scripts/deny-hook.sh:permissionDecision` — a
-> top-level decision is ignored, which is how a deny silently becomes an allow). HIGH
+> top-level `permissionDecision` is ignored, and a top-level `decision` of `deny` or `ask`
+> fails the host's schema check so the whole reply is dropped: either way a deny silently
+> becomes an allow). HIGH
 > denies what has no legitimate form while the Never list asks what does; the worktree
 > boundary (`runtime/scripts/deny-hook.sh:ORCA_UNIT_WORKTREE`) resolves the full symlink
 > chain because a worker that can run a shell can spell any write as a redirect. The peeler

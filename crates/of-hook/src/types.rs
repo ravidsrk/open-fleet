@@ -351,21 +351,42 @@ pub fn format_decision(
     } else {
         dec
     };
-    let obj = json!({
-        "decision": top_dec,
-        "reason": reason,
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": dec,
-            "permissionDecisionReason": reason,
+    // Claude Code's own path prints ONLY the nested block: the host validates the whole reply,
+    // and a top-level `decision` other than approve|block makes it drop the reply and run the
+    // call (AR-01). The strict, headless-strict and goose bytes keep their top-level decision.
+    let nested_only = !strict && !headless_strict && !goose_mode;
+    let obj = if nested_only {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": dec,
+                "permissionDecisionReason": reason,
+            }
+        })
+    } else {
+        json!({
+            "decision": top_dec,
+            "reason": reason,
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": dec,
+                "permissionDecisionReason": reason,
+            }
+        })
+    };
+    let line = serde_json::to_string(&obj).unwrap_or_else(|_| {
+        if nested_only {
+            format!(
+                "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"{dec}\",\"permissionDecisionReason\":\"denied by policy\"}}}}"
+            )
+        } else {
+            format!(
+                "{{\"decision\":\"{top_dec}\",\"reason\":\"denied by policy\",\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"{dec}\",\"permissionDecisionReason\":\"denied by policy\"}}}}"
+            )
         }
     });
-    let line = serde_json::to_string(&obj).unwrap_or_else(|_| {
-        format!(
-            "{{\"decision\":\"{top_dec}\",\"reason\":\"denied by policy\",\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"{dec}\",\"permissionDecisionReason\":\"denied by policy\"}}}}"
-        )
-    });
-    if dec == "deny" && strict {
+    // Headless-strict blocks with exit 2 too: on a Claude host an exit-0 deny there was dropped.
+    if dec == "deny" && (strict || headless_strict) {
         (line, Some(reason.to_string()), 2)
     } else {
         (line, None, 0)
@@ -386,4 +407,46 @@ pub fn emit_decision(
         eprintln!("{err}");
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Value {
+        serde_json::from_str(line).expect("decision line is JSON")
+    }
+
+    #[test]
+    fn claude_path_prints_only_the_nested_decision() {
+        for (kind, want) in [(DecisionKind::Deny, "deny"), (DecisionKind::Ask, "ask")] {
+            let (line, err, code) = format_decision(kind, "why", false, false, false);
+            let doc = parse(&line);
+            let keys: Vec<&String> = doc.as_object().expect("object").keys().collect();
+            assert_eq!(keys, vec!["hookSpecificOutput"], "{line}");
+            assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], want);
+            assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(doc["hookSpecificOutput"]["permissionDecisionReason"], "why");
+            assert_eq!((err, code), (None, 0));
+        }
+    }
+
+    #[test]
+    fn strict_headless_and_goose_lanes_keep_their_bytes_and_block() {
+        let (line, err, code) = format_decision(DecisionKind::Deny, "why", true, false, false);
+        assert_eq!(parse(&line)["decision"], "deny");
+        assert_eq!((err.as_deref(), code), (Some("why"), 2));
+
+        for kind in [DecisionKind::Deny, DecisionKind::Ask] {
+            let (line, err, code) = format_decision(kind, "why", false, true, false);
+            let doc = parse(&line);
+            assert_eq!(doc["decision"], "deny");
+            assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert_eq!((err.as_deref(), code), (Some("why"), 2));
+        }
+
+        let (line, err, code) = format_decision(DecisionKind::Deny, "why", false, false, true);
+        assert_eq!(parse(&line)["decision"], "block");
+        assert_eq!((err, code), (None, 0));
+    }
 }

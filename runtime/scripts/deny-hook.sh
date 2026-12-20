@@ -12,8 +12,10 @@
 #   {"hookSpecificOutput":{"hookEventName":"PreToolUse",
 #     "permissionDecision":"deny|ask","permissionDecisionReason":"…"}}
 #
-# The nesting is load-bearing: a top-level permissionDecision is ignored, which
-# is how a deny silently becomes an allow. Every field is JSON-encoded by
+# The nesting is load-bearing: a top-level permissionDecision is ignored, and a
+# top-level "decision" other than approve|block fails the host's schema check so
+# the whole reply is dropped -- either way a deny silently becomes an allow, so
+# this path prints the nested block alone (AR-01). Every field is JSON-encoded by
 # python3 — never printf-interpolated, since a path carrying a quote produces
 # malformed JSON and a malformed decision is no decision at all.
 #
@@ -142,9 +144,10 @@
 # both names are unset or empty the boundary is not enforced — an unset boundary is a
 # configuration choice, and this hook says so rather than guessing one.
 #
-# Exit codes. For Claude Code the DECISION is the output and the exit is 0 — a
-# non-zero exit from a hook is a hook error there. Two exceptions, both exit 2
-# with the reason on stderr (every audited host reads exit 2 as "block"):
+# Exit codes. For Claude Code the DECISION is the output and the exit is 0 (an ask
+# has no exit-code form; exit 2 also blocks there, any other non-zero exit is a
+# non-blocking error that lets the call run). Exceptions, all exit 2 with the
+# reason on stderr (every audited host reads exit 2 as "block"):
 #   * an empty or unparseable payload, ALWAYS — OpenHands and jcode fail OPEN on
 #     exit 1 and on an exit-0 reply they cannot read (#577);
 #   * STRICT mode, where an "ask" also becomes a deny (Codex rejects "ask" and
@@ -154,8 +157,9 @@
 #     or a payload naming a non-Claude tool (exec_command, apply_patch, terminal,
 #     shell, write_file, file_editor, any lowercase tool name). Claude Code's own
 #     tool names are PascalCase, so its contract above is unchanged.
-# Outside strict mode, CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT (set
-# to anything but empty or 0) still turn an "ask" into a deny, at exit 0.
+#   * headless-strict: CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT (set
+#     to anything but empty or 0) turn an "ask" into a deny, and a deny exits 2.
+# Minimum Claude Code host: 2.1.295 (the first with `onFailure`).
 #
 # Self-guard. A worker that can rewrite its own hook config is not guarded, so a
 # write, edit, redirect, tee, rm/mv/cp/ln/install/rsync, sed -i/perl -i,
@@ -241,11 +245,11 @@ Environment:
   OPEN_FLEET_HOOK_STRICT_EXIT=1, OPEN_FLEET_HOOK_EXIT2=1 or the legacy
   ORCA_HOOK_STRICT_EXIT=1  strict mode (any one): ask becomes deny, deny exits 2.
   CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT  set to anything but
-                      empty or 0: ask becomes deny, the exit stays 0.
+                      empty or 0: ask becomes deny, deny exits 2.
 
 Exit: 0 with the decision on stdout (Claude Code); 2 with the reason on stderr
-in strict mode, for unparseable input, and when grep, sed or tr is missing or
-errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.
+on a strict or headless-strict deny, for unparseable input, and when grep, sed
+or tr is missing or errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.
 USAGE
 }
 
@@ -914,6 +918,12 @@ def probe(command, tool_name, tool_input):
             dec = (doc.get("hookSpecificOutput") or {}).get("permissionDecision") or doc.get("decision")
         except (ValueError, AttributeError):
             return f"unparsable:{out[:60]!r}", r.returncode
+        # AR-01: Claude Code drops an exit-0 reply whose top-level decision is not approve|block
+        # and runs the call, so such a reply is not a deny the host would honour.
+        if (harness in ("claude", "generic") and r.returncode == 0 and "decision" in doc
+                and doc["decision"] not in ("approve", "block")):
+            return (f"host-invalid:top-level decision {json.dumps(doc['decision'])} (Claude Code "
+                    "accepts only approve|block and drops the reply)"), r.returncode
         dec = "deny" if dec == "block" else dec
     if harness in BRIDGES and (dec == "ask" or r.returncode != 0):
         dec = "deny"  # the bridges block on ask and on any non-zero exit
@@ -1040,9 +1050,27 @@ decide() {
   if [ "$_dec" = "deny" ] && truthy "${GOOSE_MODE:-}"; then
     _top_dec="block"
   fi
-  python3 -I -c 'import json,sys; print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || \
-    printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec"
-  if [ "$_dec" = "deny" ] && [ "$HOOK_STRICT" = "1" ]; then
+  # Claude Code's own path (not strict, not headless-strict, not goose) prints ONLY the nested
+  # block: the host validates the whole reply and a top-level decision other than
+  # approve|block makes it drop the reply and run the call (AR-01). Headless-strict blocks
+  # with exit 2. The strict and goose bytes keep their top-level decision.
+  _headless=0
+  if truthy "${CODEX_CI:-}" || truthy "${CODEX_SANDBOX:-}" \
+    || truthy "${OPEN_FLEET_HEADLESS_STRICT:-}"; then
+    _headless=1
+  fi
+  _nested=0
+  if [ "$HOOK_STRICT" != "1" ] && [ "$_headless" != "1" ] && ! truthy "${GOOSE_MODE:-}"; then
+    _nested=1
+  fi
+  if [ "$_nested" = "1" ]; then
+    python3 -I -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" 2>/dev/null || \
+      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_dec"
+  else
+    python3 -I -c 'import json,sys; print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || \
+      printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec"
+  fi
+  if [ "$_dec" = "deny" ] && { [ "$HOOK_STRICT" = "1" ] || [ "$_headless" = "1" ]; }; then
     printf '%s\n' "$_reason" >&2
     exit 2
   fi

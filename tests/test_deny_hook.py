@@ -100,6 +100,11 @@ class HookBase(unittest.TestCase):
         if not result.stdout.strip():
             return None
         parsed = json.loads(result.stdout)
+        # AR-01: the host validates the WHOLE reply; a top-level `decision` other than
+        # approve|block fails that check, the reply is dropped and the tool call runs.
+        if "decision" in parsed:
+            self.assertIn(parsed["decision"], ("approve", "block"),
+                          f"an exit-0 reply the host would discard: {result.stdout}")
         self.assertIn("hookSpecificOutput", parsed,
                       "a top-level permissionDecision is ignored by the host — it must be nested")
         block = parsed["hookSpecificOutput"]
@@ -3833,3 +3838,42 @@ class TestAdversarialHardeningW2(HookBase):
             event("Bash", command="python3 runtime/scripts/guard_text.py --source issue --fetch gh issue view 42 --json title,body"),
         )
         self.assertEqual(got_ok, "allow", why_ok)
+
+
+class TestHostDecisionContract(ReviewHookBase):
+    """AR-01 (#811): the hook printed a top-level `"decision": "deny"|"ask"` at exit 0. The host
+    accepts only approve|block there, rejects the whole reply as invalid and runs the call (a
+    force-push ran live). The Claude path now prints only `hookSpecificOutput`; headless-strict
+    blocks with exit 2 and the reason on stderr; the strict and goose bytes are unchanged."""
+
+    FORCE_PUSH = "git push --force origin main"
+    NEVER_ASK = "git reset --hard"
+
+    def test_the_claude_path_prints_only_the_nested_decision(self):
+        for command, want in ((self.FORCE_PUSH, "deny"), (self.NEVER_ASK, "ask")):
+            with self.subTest(command=command):
+                r = self.fire(event("Bash", command=command))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                doc = json.loads(r.stdout)
+                self.assertEqual(sorted(doc), ["hookSpecificOutput"], r.stdout)
+                self.assertEqual(doc["hookSpecificOutput"]["permissionDecision"], want)
+                self.assertEqual(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+                self.assertTrue(doc["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_headless_strict_blocks_with_exit_2(self):
+        for env_var in ("CODEX_CI", "CODEX_SANDBOX", "OPEN_FLEET_HEADLESS_STRICT"):
+            for command in (self.FORCE_PUSH, self.NEVER_ASK):
+                with self.subTest(env_var=env_var, command=command):
+                    r = self.fire(event("Bash", command=command), {env_var: "1"})
+                    self.assertEqual(r.returncode, 2, r.stdout)
+                    self.assertTrue(r.stderr.strip(), "exit 2 must carry the reason on stderr")
+                    block = json.loads(r.stdout)["hookSpecificOutput"]
+                    self.assertEqual(block["permissionDecision"], "deny")
+
+    def test_strict_and_goose_bytes_keep_their_top_level_decision(self):
+        r = self.fire(event("Bash", command=self.FORCE_PUSH), {"OPEN_FLEET_HOOK_STRICT_EXIT": "1"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+        g = self.fire(event("Bash", command=self.FORCE_PUSH), {"GOOSE_MODE": "1"})
+        self.assertEqual(g.returncode, 0, g.stderr)
+        self.assertEqual(json.loads(g.stdout)["decision"], "block")
