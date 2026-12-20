@@ -306,6 +306,65 @@ class TestSoloReviewAndCIAction(unittest.TestCase):
             self.assertIn("execute-nc", snippet)
 
 
+class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
+    """AR-12 (#811): without a native binary the Action runs ci_action.py, which has no auto-nc and
+    writes no SARIF. It used to drop those inputs and report PASS where the Rust engine said FAIL."""
+
+    def _main(self, env, argv=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            keys = ("OF_AUTO_NC", "OF_TEST_CMD", "OF_SARIF_FILE", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")
+            saved = {k: os.environ.get(k) for k in keys}
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                for k in keys:
+                    os.environ.pop(k, None)
+                os.environ.update(env)
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = OF["ci_action"].main(["--root", str(ROOT), "--repo", str(repo), "--base", base_sha, *argv])
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return rc, out.getvalue(), err.getvalue(), repo
+
+    def test_each_native_only_input_exits_2_and_is_named(self):
+        for env, name in (({"OF_AUTO_NC": "true"}, "auto-nc"), ({"OF_AUTO_NC": "On"}, "auto-nc"),
+                          ({"OF_TEST_CMD": "pytest -q"}, "test-cmd"),
+                          ({"OF_SARIF_FILE": "open-fleet-floor.sarif"}, "sarif-file")):
+            with self.subTest(env=env):
+                rc, out, err, _repo = self._main(env)
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn(name, err)
+                self.assertIn("native", err)
+                self.assertNotIn("PASS", out)
+
+    def test_all_three_are_named_together(self):
+        rc, _out, err, repo = self._main({"OF_AUTO_NC": "true", "OF_TEST_CMD": "pytest -q",
+                                          "OF_SARIF_FILE": "x.sarif"})
+        self.assertEqual(rc, 2)
+        for name in ("auto-nc", "test-cmd", "sarif-file"):
+            self.assertIn(name, err)
+        self.assertFalse((repo / "x.sarif").exists())
+
+    def test_unset_or_false_inputs_still_run_the_gate(self):
+        rc, out, err, _repo = self._main({"OF_AUTO_NC": "false", "OF_TEST_CMD": "", "OF_SARIF_FILE": ""})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("PASS", out)
+
+    def test_the_action_prints_an_error_before_the_fallback(self):
+        text = (ROOT / ".github" / "actions" / "open-fleet-verify" / "action.yml").read_text(encoding="utf-8")
+        run_section = text.split("run: |", 1)[1]
+        fallback = run_section.split("python3 -I", 1)[0].rsplit("else", 1)[1]
+        self.assertIn("::error::", fallback)
+        for name in ("auto-nc", "test-cmd", "sarif-file"):
+            self.assertIn(name, fallback)
+            described = text.split(f"  {name}:", 1)[1].split("required:", 1)[0]
+            self.assertIn("native engine only", described.lower(), name)
+
+
 class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
     def test_readiness_honest_counts_and_live_cert_check(self):
         rep = OF["readiness"].readiness_report(ROOT, run_cert_check=True)
