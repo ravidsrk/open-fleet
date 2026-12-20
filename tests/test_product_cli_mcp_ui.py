@@ -162,6 +162,35 @@ class TestSetupAndDoctor(unittest.TestCase):
             write((ROOT / "runtime" / "scripts" / "verify-gate.sh").resolve())
             self.assertTrue(OF["setup"]._check_claude_hooks(sp, ROOT)["wired"])
 
+    def test_wired_gate_hooks_outlast_the_gates_own_deadline_and_quote_the_path(self):
+        # AR-05 (#811): `setup --wire-hooks` gave the gate 120 s against its 2100 s deadline, so
+        # the host cancelled a long verification and the stop went through; a spaced path split.
+        import re
+        import shlex
+        gate_src = (ROOT / "runtime" / "scripts" / "verify-gate.sh").read_text(encoding="utf-8")
+        gate_default = int(re.search(r"GATE_TIMEOUT=(\d+)\n", gate_src).group(1))
+        plugin = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        plugin_timeouts = {h["timeout"] for es in plugin["hooks"].values() for e in es for h in e["hooks"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "my root dir" / "open-fleet"
+            (root / "runtime" / "scripts").mkdir(parents=True)
+            gate = (root / "runtime" / "scripts" / "verify-gate.sh").resolve()
+            gate.write_text("#!/bin/sh\n", encoding="utf-8")
+            doc, changed = OF["setup"].merge_claude_hooks({}, root)
+            self.assertTrue(changed)
+            for event, flag in (("Stop", "stop"), ("TaskCompleted", "task")):
+                hooks = [h for e in doc["hooks"][event] for h in e["hooks"]]
+                self.assertEqual(len(hooks), 1, event)
+                self.assertGreater(hooks[0]["timeout"], gate_default, event)
+                self.assertEqual({hooks[0]["timeout"]}, plugin_timeouts, event)
+                self.assertEqual(shlex.split(hooks[0]["command"]), [str(gate), "--event", flag])
+            sp = Path(tmp) / "settings.json"
+            sp.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertTrue(OF["setup"]._check_claude_hooks(sp, root)["wired"])
+            undone, removed = OF["setup"].merge_claude_hooks(doc, root, remove=True)
+            self.assertTrue(removed)
+            self.assertNotIn("hooks", undone)
+
     def test_setup_refuses_stacked_claude_plugin(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
