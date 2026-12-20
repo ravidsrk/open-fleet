@@ -418,7 +418,54 @@ fn parse_own_open_fleet(cmd: &str) -> Option<OwnCommand> {
 }
 
 fn is_own_floor_command(cmd: &str) -> bool {
-    parse_own_open_fleet(cmd).is_some_and(|c| c.args.first().map(String::as_str) == Some("floor"))
+    parse_own_open_fleet(cmd).is_some_and(|c| {
+        c.args.first().map(String::as_str) == Some("floor")
+            || c.args
+                .iter()
+                .map(String::as_str)
+                .eq(["hook", "--mode", "floor"])
+    })
+}
+
+/// The floor hook command older installs wrote. `open-fleet floor` exits 1 on findings and 2
+/// when it cannot run, so as a Stop/TaskCompleted hook it never blocked on findings (AR-04).
+fn is_old_floor_hook_command(cmd: &str) -> bool {
+    parse_own_open_fleet(cmd)
+        .is_some_and(|c| c.args.iter().map(String::as_str).eq(["floor", "--quiet"]))
+}
+
+/// AR-04: rewrite, in place, each of our old `floor --quiet` entries to the current binary's
+/// `hook --mode floor`, keeping its assignments and other keys. A user's own hook, or a floor
+/// command with other arguments, is left alone.
+fn upgrade_own_floor_entries(entries: &mut [Value], quoted_bin: &str) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for h in arr.iter_mut() {
+            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if !is_old_floor_hook_command(cmd) {
+                continue;
+            }
+            let Some(own) = parse_own_open_fleet(cmd) else {
+                continue;
+            };
+            let mut parts: Vec<String> = own
+                .assigns
+                .iter()
+                .map(|(n, v)| format!("{n}={}", shell_single_quote(v)))
+                .collect();
+            parts.push(format!("{quoted_bin} hook --mode floor"));
+            if let Some(map) = h.as_object_mut() {
+                map.insert("command".to_string(), Value::String(parts.join(" ")));
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn is_own_deny_command(cmd: &str) -> bool {
@@ -880,7 +927,7 @@ fn merge_claude_hooks_inner(
         .ok_or_else(|| "settings.json `hooks` must be a JSON object".to_string())?;
 
     let quoted_bin = shell_single_quote(bin_cmd);
-    let floor_cmd = format!("{quoted_bin} floor --quiet");
+    let floor_cmd = format!("{quoted_bin} hook --mode floor");
     let deny_cmd = if let Some(wt) = worktree {
         let canon_wt = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
         let wt_str = canon_wt.to_string_lossy();
@@ -904,6 +951,9 @@ fn merge_claude_hooks_inner(
             .ok_or_else(|| format!("settings.json `hooks.{event}` must be an array"))?;
 
         if repair_gone_commands(entries, is_own_floor_command, &quoted_bin) {
+            changed = true;
+        }
+        if upgrade_own_floor_entries(entries, &quoted_bin) {
             changed = true;
         }
         let already = entries.iter().any(|entry| {
@@ -1328,7 +1378,7 @@ mod tests {
             );
             assert_eq!(
                 hook_commands(&parsed, event),
-                vec![format!("{q} floor --quiet")]
+                vec![format!("{q} hook --mode floor")]
             );
         }
         assert_eq!(
@@ -1366,7 +1416,7 @@ mod tests {
         let stop = hook_commands(&parsed, "Stop");
         assert_eq!(stop.len(), 2, "{stop:?}");
         assert!(stop.contains(&user_stop.to_string()));
-        assert!(stop.contains(&"'open-fleet' floor --quiet".to_string()));
+        assert!(stop.contains(&"'open-fleet' hook --mode floor".to_string()));
         let pre = hook_commands(&parsed, "PreToolUse");
         assert_eq!(pre.len(), 2, "{pre:?}");
         assert!(pre.contains(&user_pre.to_string()));
@@ -1404,6 +1454,60 @@ mod tests {
             "a user's own hook is not touched"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn old_floor_entries_are_rewritten_to_the_blocking_hook_command() {
+        // AR-04 (#811): `floor --quiet` exits 1 on findings, which never blocks a Stop.
+        let home = fresh_tmp("floor-upgrade-home");
+        let claude = home.join(".claude");
+        fs::create_dir_all(&claude).expect("mkdir");
+        let sp = claude.join("settings.json");
+        let old_bin = home.join("old/open-fleet");
+        fs::create_dir_all(old_bin.parent().expect("parent")).expect("mkdir");
+        fs::write(&old_bin, b"#!/bin/sh\n").expect("write bin");
+        let old_q = shell_single_quote(&old_bin.to_string_lossy());
+        let user_stop = "/usr/local/bin/user-stop-hook";
+        let doc = json!({"hooks": {
+            "Stop": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": format!("{old_q} floor --quiet"), "timeout": 30},
+                {"type": "command", "command": user_stop}]}],
+            "TaskCompleted": [{"matcher": "*", "hooks": [{"type": "command", "command": "'open-fleet' floor --quiet", "timeout": 30}]}],
+        }});
+        fs::write(&sp, serde_json::to_string(&doc).expect("ser")).expect("write");
+        merge_claude_floor_hooks(&sp, "open-fleet", false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read")).expect("json");
+        assert_eq!(
+            hook_commands(&parsed, "Stop"),
+            vec![
+                "'open-fleet' hook --mode floor".to_string(),
+                user_stop.to_string()
+            ],
+            "rewritten in place, not duplicated; the user's hook kept"
+        );
+        assert_eq!(
+            hook_commands(&parsed, "TaskCompleted"),
+            vec!["'open-fleet' hook --mode floor".to_string()]
+        );
+        assert!(check_claude_floor_hook(&home));
+        let before = fs::read_to_string(&sp).expect("read");
+        merge_claude_floor_hooks(&sp, "open-fleet", false).expect("again");
+        assert_eq!(fs::read_to_string(&sp).expect("read"), before, "idempotent");
+
+        let fresh = home.join("fresh.json");
+        merge_claude_floor_only_hooks(&fresh, "open-fleet", false).expect("fresh");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&fresh).expect("read")).expect("json");
+        for event in ["Stop", "TaskCompleted"] {
+            assert_eq!(
+                hook_commands(&parsed, event),
+                vec!["'open-fleet' hook --mode floor".to_string()],
+                "{event}"
+            );
+        }
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[cfg(not(windows))]
@@ -1518,12 +1622,12 @@ mod tests {
         #[cfg(not(windows))]
         {
             let expected_q = "'/tmp/dir $(id) `uname` \"quoted\" it'\\''s/open-fleet'";
-            assert_eq!(floor_cmd, format!("{expected_q} floor --quiet"));
+            assert_eq!(floor_cmd, format!("{expected_q} hook --mode floor"));
             assert_eq!(deny_cmd, format!("{expected_q} hook --mode deny"));
         }
         #[cfg(windows)]
         {
-            assert!(floor_cmd.contains("floor --quiet"));
+            assert!(floor_cmd.contains("hook --mode floor"));
             assert!(deny_cmd.contains("hook --mode deny"));
         }
 

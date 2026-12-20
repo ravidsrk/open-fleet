@@ -17,6 +17,12 @@ pub const EXIT_CLEAN: i32 = 0;
 pub const EXIT_FINDINGS: i32 = 1;
 pub const EXIT_CANNOT_RUN: i32 = 2;
 
+/// Exit codes of `open-fleet hook --mode floor`, the installed Stop/TaskCompleted hook (AR-04).
+/// The host blocks those events only on exit 2 and feeds stderr back to the model; any other
+/// code lets the turn end. `open-fleet floor` keeps 0/1/2 for CI.
+pub const HOOK_EXIT_PASS: i32 = 0;
+pub const HOOK_EXIT_BLOCK: i32 = 2;
+
 const MOVE_SIMILARITY: f64 = 0.5;
 const SUBSTANTIVE_LEN: usize = 6;
 const DISCOVERY_PREFIXES: &[&str] = &["test", "Test"];
@@ -1206,6 +1212,57 @@ pub fn run_with_options(
     }
 }
 
+/// True when the hook input (the host's JSON on stdin) says the stop already continued once
+/// because of a Stop hook (`"stop_hook_active": true`).
+pub fn hook_input_stop_active(input: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(input)
+        .ok()
+        .and_then(|v| {
+            v.get("stop_hook_active")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+fn inside_work_tree(start: &Path) -> Result<bool, String> {
+    let out = gitexec::run_git_repo(start, &["rev-parse", "--is-inside-work-tree"], &[])?;
+    Ok(out.code == 0 && String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+fn hook_cannot_run(err: &str, stop_hook_active: bool) -> i32 {
+    if stop_hook_active {
+        eprintln!(
+            "floor-guard: WARNING: could not run, and this stop already continued once; letting it end unchecked: {err}"
+        );
+        HOOK_EXIT_PASS
+    } else {
+        eprintln!("floor-guard: could not run: {err}");
+        HOOK_EXIT_BLOCK
+    }
+}
+
+/// The installed Stop/TaskCompleted hook (AR-04): findings exit 2 with the violations on
+/// stderr; a clean tree, or a directory that is no git work tree (nothing to guard), exits 0;
+/// any other failure to run exits 2, except on a stop that already continued once
+/// (`stop_hook_active`), where it warns and exits 0, so it never loops on its own failure.
+pub fn run_hook(cfg: &FloorConfig, stop_hook_active: bool) -> i32 {
+    match inside_work_tree(&cfg.repo) {
+        Ok(true) => {}
+        Ok(false) => return HOOK_EXIT_PASS,
+        Err(err) => return hook_cannot_run(&err, stop_hook_active),
+    }
+    let hook_cfg = FloorConfig {
+        quiet: true,
+        json: false,
+        ..cfg.clone()
+    };
+    match evaluate_inner(&hook_cfg) {
+        Ok(report) if report.exit_code == EXIT_CLEAN => HOOK_EXIT_PASS,
+        Ok(_) => HOOK_EXIT_BLOCK,
+        Err(err) => hook_cannot_run(&err, stop_hook_active),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,5 +1578,112 @@ mod tests {
             42
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?}");
+    }
+
+    /// A repo on `main` whose one test file has an assertion, committed.
+    fn repo_with_assertion(label: &str) -> PathBuf {
+        let dir = temp_dir(label);
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            dir.join("tests/test_a.py"),
+            "def test_a():\n    assert 1 == 1\n",
+        )
+        .expect("w");
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-qm", "init"]);
+        dir
+    }
+
+    fn hook_cfg(repo: &Path) -> FloorConfig {
+        FloorConfig {
+            base: None,
+            constraints: "CONSTRAINTS.md".to_string(),
+            waivers: "docs/DECISIONS.md".to_string(),
+            repo: repo.to_path_buf(),
+            quiet: true,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn the_floor_hook_blocks_a_stop_on_findings_and_passes_a_clean_tree() {
+        // AR-04 (#811): the host blocks a Stop/TaskCompleted only on exit 2; findings exited 1.
+        let dir = repo_with_assertion("hook-findings");
+        assert_eq!(run_hook(&hook_cfg(&dir), false), HOOK_EXIT_PASS, "clean");
+        fs::write(dir.join("tests/test_a.py"), "def test_a():\n    pass\n").expect("w");
+        assert_eq!(
+            run_hook(&hook_cfg(&dir), false),
+            HOOK_EXIT_BLOCK,
+            "findings"
+        );
+        assert_eq!(
+            run_hook(&hook_cfg(&dir), true),
+            HOOK_EXIT_BLOCK,
+            "findings block even on a continued stop"
+        );
+        // The CI command keeps its own codes.
+        assert_eq!(run(&hook_cfg(&dir)), EXIT_FINDINGS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_floor_hook_passes_outside_a_git_work_tree() {
+        // AR-04 (#811): "not inside a git work tree" exited 2 and refused every Stop.
+        let dir = temp_dir("hook-nogit");
+        assert_eq!(run_hook(&hook_cfg(&dir), false), HOOK_EXIT_PASS);
+        assert_eq!(
+            run(&hook_cfg(&dir)),
+            EXIT_CANNOT_RUN,
+            "the CI command is unchanged"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_floor_hook_that_cannot_run_blocks_once_then_lets_a_continued_stop_end() {
+        // A repo with no base ref (no origin, no main/master) cannot be checked.
+        let dir = temp_dir("hook-nobase");
+        git_in(&dir, &["init", "-q", "-b", "work"]);
+        fs::write(dir.join("f.txt"), "x\n").expect("w");
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-qm", "init"]);
+        assert_eq!(run_hook(&hook_cfg(&dir), false), HOOK_EXIT_BLOCK);
+        assert_eq!(run_hook(&hook_cfg(&dir), true), HOOK_EXIT_PASS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_stop_hook_active_flag_is_read_from_the_hook_input() {
+        assert!(hook_input_stop_active(
+            br#"{"hook_event_name":"Stop","stop_hook_active":true}"#
+        ));
+        assert!(!hook_input_stop_active(
+            br#"{"hook_event_name":"Stop","stop_hook_active":false}"#
+        ));
+        assert!(!hook_input_stop_active(
+            br#"{"hook_event_name":"TaskCompleted"}"#
+        ));
+        assert!(!hook_input_stop_active(b"not json"));
+        assert!(!hook_input_stop_active(b""));
+        assert!(!hook_input_stop_active(br#"{"stop_hook_active":"true"}"#));
     }
 }
