@@ -1755,6 +1755,26 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
         code, out, _err = run_main(self.repo, "--base", "main")
         self.assertEqual(code, 1, out)
 
+    def test_a_retirement_stays_retired_after_an_append_onto_an_unterminated_ledger(self):
+        # #811 AR-08: the human pasted a signed grant and its signed retirement with no final
+        # newline; the next `decisions append` glued its record onto the retirement, which no
+        # longer verified, so the retired grant was the newest standing record and granted again.
+        seed = os.urandom(32)
+        ledger = Path(self.tmp) / "ledger" / "DECISIONS.md"
+        ledger.parent.mkdir()
+        ledger.write_text(self._signed_row(seed) + "\n" + self._signed_row(
+            seed, ts="2026-09-11T00:00:00Z", answer="superseded"), encoding="utf-8")
+        appended = subprocess.run(
+            [sys.executable, str(ROOT / "runtime" / "scripts" / "decisions.py"), "--file",
+             str(ledger), "append", "--id", "lens-tally:perf", "--class", "mechanical",
+             "--answer", "0", "--why", "diff touched no hot path", "--ts", "2026-09-12T00:00:00Z"],
+            capture_output=True, text=True)
+        self.assertEqual(appended.returncode, 0, appended.stderr)
+        land_on_base(self.repo, {**self._pin(seed),
+                                 "docs/DECISIONS.md": ledger.read_text(encoding="utf-8")})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, f"a retired waiver granted again: {r.stdout}")
+
     def test_a_pinned_base_key_requires_a_signature_that_verifies(self):
         seed = os.urandom(32)
         cases = (("unsigned", grant_row(self.ID), 1),
