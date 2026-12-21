@@ -144,7 +144,7 @@ MIN_SELECTED = {
     "rust_proof_status_oracle": 8,
     "rust_quarantine_oracle": 23,
     "rust_run_report_oracle": 85,
-    "rust_verify_oracle": 42,
+    "rust_verify_oracle": 44,
 }
 
 
