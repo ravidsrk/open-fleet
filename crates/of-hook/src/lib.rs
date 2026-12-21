@@ -239,6 +239,30 @@ mod tests {
         assert_eq!(deadline_budget_from(None), default);
     }
 
+    /// AR-26: 8 000 stacked `env` prefixes (32 KB) in front of a force-push still reach the push
+    /// rule, and a benign tail behind them is still allowed. Peeling them took about 20 s before.
+    /// The linear-time bound itself is asserted on `plain_words` in `shlex_util`; the receipt
+    /// scan in the frozen `shell_parse.rs` still copies per prefix, so no timing is asserted here.
+    #[test]
+    fn eight_thousand_env_prefixes_still_reach_the_push_rule() {
+        let tmp = TempDir::new("ar26");
+        let cfg = strict_cfg(tmp.path());
+        let prefixes = "env ".repeat(8_000);
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload(&format!("{prefixes}git push --force origin main")),
+                &cfg
+            ),
+            2,
+            "a force-push behind 8 000 env prefixes must be refused"
+        );
+        assert_eq!(
+            evaluate_payload(&bash_payload(&format!("{prefixes}git status")), &cfg),
+            0,
+            "a benign command behind 8 000 env prefixes must still be allowed"
+        );
+    }
+
     #[test]
     fn panic_in_hook_fails_closed_with_exit_2() {
         let code = run_fail_closed(|| -> i32 {
