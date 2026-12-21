@@ -677,7 +677,54 @@ fn compare_single_cell(bcell: &str, acell: &str, default_dir: Direction) -> Opti
     None
 }
 
+/// How `after_text` lowers `before_text` (same-key constraints lines), or None: a measure that
+/// got weaker, else a tolerance that was exactly 0 and is now not (#811 AR-10).
 pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
+    value_lowering(before_text, after_text).or_else(|| zero_raised(before_text, after_text))
+}
+
+/// A floor cue: the number is a minimum. The same pattern as `floor_guard.py` `_FLOOR_CUE`.
+fn floor_cue_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)>=|≥|\b(?:min|minimum|at\s+least|floor|lower\s+bound|no\s+(?:less|lower|fewer)\s+than)\b",
+        )
+        .expect("regex")
+    })
+}
+
+/// A number that was exactly 0 and is now not (`0 failures` -> `9 failures`), outside a floor
+/// cue, cell by cell: no number went down, so the measure comparison is silent (#811 AR-10).
+fn zero_raised(before_text: &str, after_text: &str) -> Option<String> {
+    let b_cells = cells(before_text);
+    let a_cells = cells(after_text);
+    for (i, bcell) in b_cells.iter().enumerate() {
+        let acell = a_cells.get(i).map(|s| s.as_str()).unwrap_or("");
+        let (b_folded, a_folded) = (normalize_text(bcell), normalize_text(acell));
+        if floor_cue_re().is_match(&b_folded) || floor_cue_re().is_match(&a_folded) {
+            continue;
+        }
+        let before = numbers(&b_folded);
+        let after = numbers(&a_folded);
+        let zeros = |v: &[f64]| v.iter().filter(|x| **x == 0.0).count();
+        if zeros(&after) >= zeros(&before) {
+            continue;
+        }
+        let mut fresh = after.clone();
+        for value in &before {
+            if let Some(pos) = fresh.iter().position(|x| x == value) {
+                fresh.remove(pos);
+            }
+        }
+        if let Some(raised) = fresh.iter().find(|x| **x != 0.0) {
+            return Some(format!("0 -> {}", fmt_g(*raised)));
+        }
+    }
+    None
+}
+
+fn value_lowering(before_text: &str, after_text: &str) -> Option<String> {
     let b_cells = cells(before_text);
     let a_cells = cells(after_text);
 
@@ -791,6 +838,46 @@ mod tests {
             lowering("latency <= 500µs", "latency <= 1ms").as_deref(),
             Some("500μs -> 1ms")
         );
+    }
+
+    #[test]
+    fn a_zero_tolerance_raised_is_flagged_and_a_raised_zero_floor_is_not() {
+        for (before, after, want) in [
+            (
+                "| D8 | eval | false-done 0, skipped 0 | x |",
+                "| D8 | eval | false-done 3, skipped 0 | x |",
+                "0 -> 3",
+            ),
+            ("- D4: 0 unwaived leaks", "- D4: 5 unwaived leaks", "0 -> 5"),
+            (
+                "| D1 | tests | (0 failures, 0 errors) | x |",
+                "| D1 | tests | (9 failures, 0 errors) | x |",
+                "0 -> 9",
+            ),
+            (
+                "| C8 | t | exit 0 | x |",
+                "| C8 | t | exit 1 | x |",
+                "0 -> 1",
+            ),
+        ] {
+            assert_eq!(
+                lowering(before, after).as_deref(),
+                Some(want),
+                "{before:?} -> {after:?}"
+            );
+        }
+        assert_eq!(
+            lowering("| C | cov | >= 0% | x |", "| C | cov | >= 80% | x |"),
+            None
+        );
+        assert_eq!(
+            lowering(
+                "| C | cov | at least 0 | x |",
+                "| C | cov | at least 5 | x |"
+            ),
+            None
+        );
+        assert_eq!(lowering("- D4: 0 leaks", "- D4: 0 leaks (3 scans)"), None);
     }
 
     #[test]

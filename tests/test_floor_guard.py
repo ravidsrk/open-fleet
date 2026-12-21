@@ -421,6 +421,60 @@ class TestConstraintsFile(FloorGuardBase):
         self.assertIn("threshold-lowered", r.stderr)
 
 
+
+class TestLoosenedTolerancesAR10(FloorGuardBase):
+    """#811 AR-10: a zero tolerance raised (`0 failures` -> `9 failures`) and a ceiling raised
+    (`at most 3` -> `at most 30`) went silent: no number went down, so nothing read as lowered."""
+
+    BEFORE = """# CONSTRAINTS
+
+| id | dimension | floor |
+|----|-----------|-------|
+| D1 | tests | full suite green (0 failures, 0 errors) |
+| D3 | lint | `ruff check` 0 findings |
+| D4 | secrets | 0 unwaived leaks |
+| D8 | eval | false-done 0, skipped 0 |
+| D9 | coverage | line >= 0% |
+| P1 | latency | p95 <= 200 ms |
+| P2 | retries | at most 5 |
+| P3 | memory | max 100 MB |
+
+- N1: at most 3 retries per run
+"""
+
+    def _move(self, old, new):
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE)
+        self.commit("constraints")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE.replace(old, new, 1))
+        self.commit("loosen")
+        return run_guard(self.repo, "--base", "main")
+
+    def test_a_raised_zero_tolerance_is_flagged(self):
+        for old, new, detail in (("(0 failures, 0 errors)", "(9 failures, 0 errors)", "0 -> 9"),
+                                 ("`ruff check` 0 findings", "`ruff check` 40 findings", "0 -> 40"),
+                                 ("0 unwaived leaks", "5 unwaived leaks", "0 -> 5"),
+                                 ("false-done 0, skipped 0", "false-done 3, skipped 0", "0 -> 3")):
+            with self.subTest(old=old):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("threshold-lowered", r.stderr)
+                self.assertIn(f"({detail})", r.stderr)
+
+    def test_a_raised_ceiling_is_flagged(self):
+        for old, new, detail in (("p95 <= 200 ms", "p95 <= 500 ms", "200 -> 500"),
+                                 ("at most 5 |", "at most 50 |", "5 -> 50"),
+                                 ("max 100 MB", "max 500 MB", "100 -> 500"),
+                                 ("at most 3 retries", "at most 30 retries", "3 -> 30")):
+            with self.subTest(old=old):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"({detail})", r.stderr)
+
+    def test_a_raised_zero_floor_is_a_tightening(self):
+        r = self._move("line >= 0%", "line >= 80%")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 class TestUntrackedAndWaivers(FloorGuardBase):
     def test_untracked_file_is_in_scope(self):
         write(self.repo, "src/new.py", "value = 1  # noqa\n")
