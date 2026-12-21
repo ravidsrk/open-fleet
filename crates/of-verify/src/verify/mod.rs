@@ -1499,18 +1499,17 @@ fn check_oracle_scope(
         Ok(pt) => pt,
         Err(e) => return vec![format!("oracle scope: {e}")],
     };
-    for p in prod.iter().chain(tests.iter()) {
-        let ext = Path::new(p)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_ascii_lowercase()))
-            .unwrap_or_default();
-        if !is_test_path(p) && !PROSE_SUFFIXES.contains(&ext.as_str()) {
-            return vec![
-                "oracle scope: this unit changes production code; default mutation binding required"
-                    .to_string(),
-            ];
-        }
+    // The report-prose rule decides what is code (AR-06, AR-115): `.txt` is prose only under
+    // docs/, never a requirements/constraints/CMakeLists manifest. A test path is the lane's own.
+    let code = match production_changes(ctx, &base, &head) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("oracle scope: {e}")],
+    };
+    if code.iter().any(|p| !is_test_path(p)) {
+        return vec![
+            "oracle scope: this unit changes production code; default mutation binding required"
+                .to_string(),
+        ];
     }
     if kind == "characterization" && tests.is_empty() {
         return vec!["oracle scope: characterization must change a test".to_string()];
