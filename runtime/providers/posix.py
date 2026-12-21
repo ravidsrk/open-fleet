@@ -3484,11 +3484,19 @@ if {repr(self.backend)} == "cmux":
                 "UPDATE terminals SET state = 'exited' WHERE handle = ? AND state = 'running'",
                 (r["terminal_handle"],),
             )
+        last_tail = "(monitor process vanished without reporting an exit)"
+        if not _stop_confirmed({"termination": {"orphans": orphans}}):
+            # A process of the worker outlived SIGKILL (a `sudo` child): the mail is the only answer
+            # the sweep's caller ever reads, so it carries the fact (AR-118, #811).
+            survivors = sorted({*(orphans.get("survivors") or []),
+                                *((orphans.get("descendants") or {}).get("survivors") or [])})
+            last_tail += (f"; processes it left outlived SIGKILL (survivors: {survivors}): do not respawn "
+                          "into or remove its worktree until they are gone")
         died = self.state.ensure_terminal_or_died(
             dispatch_id=r["dispatch_id"],
             worker_handle=r["terminal_handle"],
             exit_code=-1,
-            last_tail="(monitor process vanished without reporting an exit)",
+            last_tail=last_tail,
             worktree_head_sha=head,
             run_id=r["run_id"],
         )
