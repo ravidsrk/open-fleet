@@ -317,6 +317,22 @@ def start_session(
     }
 
 
+def _workspace_refusal(data: dict[str, Any], sid: str, workspace: Path) -> str | None:
+    """Why a session may not be used from ``workspace``, or None when it was started there.
+
+    A session is bound to the workspace that created it: workspaces with no ``.git`` share one
+    store under the home directory, so the stored ``repo`` is the only thing that keeps one
+    workspace from reading or advancing another's session (AR-116, #811). A file that records
+    no workspace cannot show it belongs here and is refused too.
+    """
+    stored = data.get("repo")
+    if not isinstance(stored, str) or not stored.strip():
+        return f"session {sid} records no workspace, so it cannot be bound to {workspace}; refused"
+    if Path(stored).expanduser().resolve() != workspace.expanduser().resolve():
+        return f"session {sid} was not started in this workspace ({workspace}); refused"
+    return None
+
+
 def load_session(
     session_id: str,
     *,
@@ -324,13 +340,17 @@ def load_session(
     sessions_dir: Path | None = None,
 ) -> dict[str, Any]:
     sid = _validate_session_id(session_id)
-    sdir = (sessions_dir or default_sessions_dir(repo or Path.cwd())).resolve()
+    workspace = (repo or Path.cwd()).resolve()
+    sdir = (sessions_dir or default_sessions_dir(workspace)).resolve()
     path = sdir / f"{sid}.json"
     if not path.is_file():
         raise FileNotFoundError(f"session not found: {sid}")
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"corrupt or incompatible session file: {path}")
+    refusal = _workspace_refusal(data, sid, workspace)
+    if refusal:
+        raise ValueError(refusal)
     return data
 
 
@@ -339,7 +359,8 @@ def list_sessions(
     repo: Path | None = None,
     sessions_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    sdir = (sessions_dir or default_sessions_dir(repo or Path.cwd())).resolve()
+    workspace = (repo or Path.cwd()).resolve()
+    sdir = (sessions_dir or default_sessions_dir(workspace)).resolve()
     if not sdir.is_dir():
         return []
     out: list[dict[str, Any]] = []
@@ -349,6 +370,8 @@ def list_sessions(
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+            continue
+        if _workspace_refusal(data, str(data.get("session_id")), workspace):
             continue
         out.append({
             "session_id": data.get("session_id"),

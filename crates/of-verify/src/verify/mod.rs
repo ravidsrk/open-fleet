@@ -245,7 +245,7 @@ pub fn artifact_inventory(m: &Value) -> HashMap<String, String> {
                     obj.get("path").and_then(|v| v.as_str()),
                     obj.get("sha256").and_then(|v| v.as_str()),
                 ) {
-                    let norm = d.trim().to_ascii_lowercase();
+                    let norm = py_strip(d).to_ascii_lowercase();
                     let stripped = norm.strip_prefix("sha256:").unwrap_or(&norm).to_string();
                     out.insert(p.to_string(), stripped);
                 }
@@ -1499,18 +1499,17 @@ fn check_oracle_scope(
         Ok(pt) => pt,
         Err(e) => return vec![format!("oracle scope: {e}")],
     };
-    for p in prod.iter().chain(tests.iter()) {
-        let ext = Path::new(p)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_ascii_lowercase()))
-            .unwrap_or_default();
-        if !is_test_path(p) && !PROSE_SUFFIXES.contains(&ext.as_str()) {
-            return vec![
-                "oracle scope: this unit changes production code; default mutation binding required"
-                    .to_string(),
-            ];
-        }
+    // The report-prose rule decides what is code (AR-06, AR-115): `.txt` is prose only under
+    // docs/, never a requirements/constraints/CMakeLists manifest. A test path is the lane's own.
+    let code = match production_changes(ctx, &base, &head) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("oracle scope: {e}")],
+    };
+    if code.iter().any(|p| !is_test_path(p)) {
+        return vec![
+            "oracle scope: this unit changes production code; default mutation binding required"
+                .to_string(),
+        ];
     }
     if kind == "characterization" && tests.is_empty() {
         return vec!["oracle scope: characterization must change a test".to_string()];
@@ -2038,13 +2037,31 @@ pub fn normalize_base_ref(base: &str) -> (String, String) {
     (format!("refs/remotes/origin/{b}"), format!("origin/{b}"))
 }
 
+/// The branch a manifest `--base` names on origin, as verify.py `_Authority.origin_branch` reads it
+/// (the documented rule, docs/verify-gate.md): `main`, `origin/main` and
+/// `refs/remotes/origin/main` are one branch; any other spelling (a commit id, another remote's
+/// ref) is a branch name origin does not hold, so it does not resolve and the lane rule decides (a
+/// NOTE on the advisory lane, fatal on a lane claiming soundness) (AR-121, #811).
+/// `normalize_base_ref` keeps its wider reading for `--auto-nc` only.
+fn origin_base_ref(base: &str) -> (String, String) {
+    let b = py_strip(base);
+    let branch = b
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| b.strip_prefix("origin/"))
+        .unwrap_or(b);
+    (
+        format!("refs/remotes/origin/{branch}"),
+        format!("origin/{branch}"),
+    )
+}
+
 fn check_ancestry(ctx: &VerifyCtx, m: &Value, base: Option<&str>) -> Vec<String> {
     let Some(b) = base.filter(|s| !s.is_empty()) else {
         return vec![
             "NOTE: --base not given — ancestry check skipped (pre-merge/offline)".to_string(),
         ];
     };
-    let (full_ref, shown) = normalize_base_ref(b);
+    let (full_ref, shown) = origin_base_ref(b);
     let (tip_opt, _, why_opt) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         let why = format!("{full_ref} {}", why_opt.unwrap_or_default());
@@ -2093,7 +2110,7 @@ fn check_base_binding(
         }
         return Vec::new();
     };
-    let (full_ref, shown) = normalize_base_ref(b);
+    let (full_ref, shown) = origin_base_ref(b);
     let (tip_opt, _, _) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         return Vec::new();
@@ -2118,7 +2135,7 @@ fn check_symbol_on_base(ctx: &VerifyCtx, symbol: Option<&str>, base: Option<&str
     ) else {
         return Vec::new();
     };
-    let (full_ref, shown) = normalize_base_ref(b);
+    let (full_ref, shown) = origin_base_ref(b);
     let (tip_opt, _, why_opt) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         return vec![format!(
@@ -2253,7 +2270,7 @@ fn check_provenance(m: &Value) -> Vec<String> {
     let std_s = prov
         .get("standard")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim())
+        .map(py_strip)
         .unwrap_or("");
     if std_s.is_empty() || std_s.eq_ignore_ascii_case("none") {
         return Vec::new();
@@ -2264,7 +2281,7 @@ fn check_provenance(m: &Value) -> Vec<String> {
             !prov
                 .get(*k)
                 .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
+                .map(|s| !py_strip(s).is_empty())
                 .unwrap_or(false)
         })
         .collect();
@@ -3695,7 +3712,7 @@ fn resolve_auto_nc_commit(ctx: &mut VerifyCtx, spec: &str) -> Result<String, Str
 /// `refs/tags/origin/main` or `refs/heads/origin/main` before `refs/remotes/origin/main`, so a
 /// planted ref at HEAD made base == head and a tautological test a clean skip. Accepted: a full
 /// commit id; an exact `refs/...` name; otherwise the remote-tracking branch through
-/// `normalize_base_ref` (as the ancestry check reads it), then, for a name not spelled
+/// `normalize_base_ref`, then, for a name not spelled
 /// `origin/...`, the exact local branch `refs/heads/<name>` (a repo with no remote). A short
 /// name never reaches `rev-parse`.
 fn resolve_auto_nc_base(ctx: &mut VerifyCtx, spec: &str) -> Result<String, String> {
@@ -4193,6 +4210,38 @@ mod tests {
                      Read ac-2. Then sha256, utf-8, RFC-7519.\n";
         let counted = extract_criterion_ids(prose).expect("ids");
         assert!(hidden_criterion_ids(prose, &counted).is_empty());
+    }
+
+    #[test]
+    fn ar120_provenance_and_digests_strip_information_separators() {
+        // Python's str.strip() removes U+001C..U+001F at the provenance fields and the artifact
+        // digest too; `trim()` did not, so the engines gave different verdicts (AR-120).
+        let full = json!({"standard": "eu-ai-act", "spec_version": "1", "model": "m",
+                          "reviewer": "r", "retention": "90d"});
+        assert!(check_provenance(&json!({ "provenance": full })).is_empty());
+        for (field, blank) in [
+            ("model", "\u{1f}"),
+            ("reviewer", "\u{1c}\u{1d}"),
+            ("retention", " \u{1e} "),
+        ] {
+            let mut prov = full.clone();
+            prov[field] = json!(blank);
+            let errs = check_provenance(&json!({ "provenance": prov }));
+            assert_eq!(errs.len(), 1, "{field}: {errs:?}");
+            assert!(errs[0].contains(&format!("'{field}'")), "{errs:?}");
+        }
+        for standard in ["\u{1c}", "none\u{1d}"] {
+            let m = json!({"provenance": {"standard": standard}});
+            assert!(
+                check_provenance(&m).is_empty(),
+                "{standard:?} claims a standard"
+            );
+        }
+        let m = json!({"artifacts": [{"path": "r.md", "sha256": "sha256:ABC\u{1f}"}]});
+        assert_eq!(
+            artifact_inventory(&m).get("r.md").map(String::as_str),
+            Some("abc")
+        );
     }
 
     #[test]

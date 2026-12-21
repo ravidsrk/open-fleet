@@ -132,8 +132,7 @@ GUARDS = {
         ('    if nc.get("tool") != "hand" or err:\n',
          "    if err:\n")],
     "oracle-scope-production-1": [
-        ("    if any(_is_test_path(p) is not True and Path(p).suffix.lower() not in _PROSE_SUFFIXES\n"
-         "           for p in prod + tests):\n",
+        ("    if any(_is_test_path(p) is not True for p in code):\n",
          "    if False:\n")],
     "oracle-scope-artifact-swap-1": [
         ('    if hashlib.sha256(content).hexdigest() != scope.get("artifact_sha256"):\n',

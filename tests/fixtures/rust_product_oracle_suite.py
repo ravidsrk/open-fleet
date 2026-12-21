@@ -247,6 +247,38 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
             self.assertEqual(closed["session"]["terminal_state"], "PROMOTION-READY")
             self.assertEqual(closed["session"]["terminal_class"], "clean")
 
+    def test_native_session_is_bound_to_the_workspace_that_started_it(self):
+        # AR-116: one shared store, two workspaces; only the starting workspace sees the session.
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "sessions"
+            ws_a, ws_b = Path(tmp) / "projA", Path(tmp) / "projB"
+            ws_a.mkdir()
+            ws_b.mkdir()
+            started = json.loads(self._cli(
+                "session", "start", "ship-it", "projA private goal", "--repo", str(ws_a),
+                "--sessions-dir", str(sdir), "--json",
+            ).stdout)
+            sid = started["session"]["session_id"]
+            for ws, want in ((ws_b, []), (ws_a, [sid])):
+                listed = json.loads(self._cli(
+                    "session", "list", "--repo", str(ws), "--sessions-dir", str(sdir), "--json",
+                ).stdout)
+                self.assertEqual([s["session_id"] for s in listed["sessions"]], want)
+            for verb in (["packet", sid], ["advance", sid, "--ok"]):
+                with self.subTest(verb=verb[0]):
+                    proc = subprocess.run(
+                        [str(BINARY), "session", *verb, "--repo", str(ws_b),
+                         "--sessions-dir", str(sdir), "--json"],
+                        cwd=str(ROOT), capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    self.assertIn("not started in this workspace", proc.stdout + proc.stderr)
+                    self.assertNotIn("projA private goal", proc.stdout + proc.stderr)
+            packet = json.loads(self._cli(
+                "session", "packet", sid, "--repo", str(ws_a), "--sessions-dir", str(sdir), "--json",
+            ).stdout)
+            self.assertEqual(packet["phase"]["id"], "preflight")
+
     def test_native_solo_review_ci_check_readiness_and_mcp_wave3b(self):
         rdy = json.loads(self._cli("readiness", "--repo", str(ROOT), "--json").stdout)
         self.assertGreaterEqual(rdy["total_missions"], 22)

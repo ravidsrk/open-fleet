@@ -69,17 +69,33 @@ def live_disabled():
 
 
 def environ_of(pid):
-    """A Linux process's environment as it was started (empty when it is not ours to read)."""
-    try:
-        raw = Path("/proc", str(pid), "environ").read_bytes()
-    except OSError:
-        return ()
-    return tuple(raw.decode("utf-8", errors="replace").split("\0"))
+    """A Linux process's environment as it was started (empty when it is not ours to read). A
+    process whose main thread has exited refuses its own; a thread of it that still runs answers
+    (AR-117, #811)."""
+    proc = Path("/proc", str(pid))
+    for path in (proc / "environ", *sorted((proc / "task").glob("*/environ"))):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if raw:
+            return tuple(raw.decode("utf-8", errors="replace").split("\0"))
+    return ()
+
+
+def _exited(fields):
+    """Whether the fields of /proc/<pid>/stat after `pid (comm)` describe a process that runs
+    nothing: state Z or X with no thread but the exited one. A main thread that left through
+    `pthread_exit` while another thread works reads Z too, with num_threads above 1, and the
+    process still runs (AR-117, #811)."""
+    threads = fields[17] if len(fields) > 17 else ""
+    return fields[0] in ("Z", "X") and not (threads.isdigit() and int(threads) > 1)
 
 
 def process_table():
     """{pid: (ppid, pgid, environment entries)} for every live process this user can see; a zombie
-    runs nothing and is left out. Linux reads /proc; elsewhere `ps -E` lists each of this user's
+    runs nothing and is left out (a main thread that exited while other threads run is not one).
+    Linux reads /proc; elsewhere `ps -E` lists each of this user's
     own processes with the environment it started with (others' read as empty). OSError when the
     table cannot be read: a sweep that cannot see cannot vouch for anything."""
     table = {}
@@ -92,7 +108,7 @@ def process_table():
             except OSError:
                 continue  # gone since the listing
             fields = stat.rsplit(")", 1)[-1].split()  # after `pid (comm)`: comm may hold spaces
-            if len(fields) > 2 and fields[0] not in ("Z", "X") and fields[1].isdigit() and fields[2].isdigit():
+            if len(fields) > 2 and not _exited(fields) and fields[1].isdigit() and fields[2].isdigit():
                 table[int(entry)] = (int(fields[1]), int(fields[2]), environ_of(entry))
         return table
     scan = subprocess.Popen(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,pgid=,stat=,command="],

@@ -3,6 +3,7 @@
 
 use crate::diff_scope::scope_to_json;
 use crate::verify::authority::run_bounded;
+use crate::verify::execute_nc::NC_TIMEOUT_S;
 use crate::verify::{run_auto_nc, AutoNcArgs};
 use of_floor::{evaluate as eval_floor, write_sarif_file, FloorConfig};
 use serde_json::{json, Value};
@@ -139,7 +140,7 @@ pub fn render_workflow_snippet(base_branch: &str, include_manifest: bool) -> Str
         "name: open-fleet PR Verification\n\n\
 on:\n  pull_request:\n    branches: [{base_branch}]\n\n\
 permissions:\n  contents: read\n\n\
-jobs:\n  open-fleet-verify:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n\
+jobs:\n  open-fleet-verify:\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n\
       - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n\
       - name: Run open-fleet PR verification gate\n        uses: ./.github/actions/open-fleet-verify\n        with:\n\
           base-ref: origin/${{{{ github.base_ref }}}}\n          run-floor-guard: \"true\"\n          run-diff-scope: \"true\"\n\
@@ -276,7 +277,7 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         if !args.github_repo.trim().is_empty() {
             cmd.env("GITHUB_REPOSITORY", args.github_repo.trim());
         }
-        match run_verify_child(&mut cmd, Duration::from_secs(VERIFY_CHILD_TIMEOUT_S)) {
+        match run_verify_child(&mut cmd, verify_child_timeout(args.execute_nc)) {
             Ok((code, out)) => {
                 let ok = code == 0;
                 (
@@ -386,8 +387,24 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
     Ok(res)
 }
 
-/// How long the `verify` leg may run, as the Python twin's `_run_script` allows (AR-33, #811).
+/// How long the `verify` leg may run without the executed negative control, as the Python twin
+/// allows (AR-33, #811).
 const VERIFY_CHILD_TIMEOUT_S: u64 = 180;
+/// With `--execute-nc` the child runs the bound command three times under its own `NC_TIMEOUT_S`
+/// each, so the bound sits above that: the child then times its own run out first, says which,
+/// and removes its scratch checkouts. 2100 s, what `verify-gate.sh` allows the same verifier
+/// (AR-123, #811).
+const VERIFY_CHILD_EXECUTE_NC_TIMEOUT_S: u64 = 3 * NC_TIMEOUT_S + 300;
+
+/// The bound on a `verify` child, by whether it executes the negative control; `solo-review`
+/// uses the same pair.
+pub(crate) fn verify_child_timeout(execute_nc: bool) -> Duration {
+    Duration::from_secs(if execute_nc {
+        VERIFY_CHILD_EXECUTE_NC_TIMEOUT_S
+    } else {
+        VERIFY_CHILD_TIMEOUT_S
+    })
+}
 
 /// Run the `verify` child under `run_bounded`: `(returncode, stdout + stderr)`, 124 with a
 /// `timed out` line when it, or a process it left holding a pipe, outlasts `timeout`.
@@ -735,6 +752,26 @@ mod tests {
         assert!(summary.contains("| `verify` | `SKIPPED` |"), "{summary}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar123_the_verify_child_bound_covers_three_runs_of_the_executed_control() {
+        assert_eq!(verify_child_timeout(false), Duration::from_secs(180));
+        assert!(
+            verify_child_timeout(true) > Duration::from_secs(3 * NC_TIMEOUT_S),
+            "the verifier is stopped before three runs of the bound command can finish"
+        );
+        let snippet = render_workflow_snippet("main", true);
+        let minutes: u64 = snippet
+            .split("timeout-minutes:")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .and_then(|m| m.trim().parse().ok())
+            .expect("the snippet names a job timeout");
+        assert!(
+            Duration::from_secs(minutes * 60) > verify_child_timeout(true),
+            "the job is cancelled before the verify child's own bound: {minutes} min"
+        );
     }
 
     #[cfg(unix)]

@@ -1,8 +1,8 @@
 # Runtime policy — threat model and the four boundaries
 
 The fleet is a software factory: coordinators dispatch workers that read untrusted text,
-hold real authority, and ship code. Security here does not rely on a worker obeying its
-TASK; it relies on what the layers below the model make impossible or evident. This page
+hold real authority, and ship code. Security does not rely on a worker obeying its
+TASK but on what the layers below the model make impossible or evident. This page
 names the trust assumptions and the four boundaries (after Agent Baseline's *Secure
 Software Factory* reference architecture, v1), states what enforces each today, and
 grades the residue honestly. Per-control detail:
@@ -42,7 +42,8 @@ are denied; relative redirects, `cp`/`mv`/`dd` and interpreter writes, credentia
 reads, network egress, and nested agent spawns are pinned gaps. Hard links to a guard file are refused (an interpreter's: a gap). Strict lanes judge an unknown tool's
 `command` as Bash; `PowerShell` routing is open. A slow hook exits 2 at 10 s; a failed one blocks only via `onFailure`
 (host 2.1.295+), so a moved hook binary blocks until `open-fleet init`. A stop lists, never
-ends, a daemon that left its session. *Invariant we owe:* worker code runs
+ends, a daemon that left its session; under `hidepid` it can miss another user's
+member (a `sudo` child) and say `terminated` (open, owner's call). *Invariant we owe:* worker code runs
 only where it cannot reach the host or another task, and that isolation is probed, not
 asserted.
 
@@ -54,11 +55,11 @@ Since #561 the deny-hook refuses an unreceipted `gh` write wherever the hook is 
 (worker sessions; coordinator sessions whose settings register it), and run close
 anchors the chain head in committed records. Where the hook is not wired, receipting
 remains coordinator discipline checked at close — receipts record sends; only the hook
-gates them, and nobody should mistake the ledger for an exfiltration control.
+gates them, so the ledger is no exfiltration control.
 
-Residue: exfiltration resistance rests on review of diffs and the deny-hook, not on a
+Residue: exfiltration resistance rests on diff review and the deny-hook, not on a
 network boundary. Destination allowlisting is a platform (Orca/host) capability; the
-fleet names it a platform gap and does not simulate it in prompts.
+fleet names it a gap and does not simulate it in prompts.
 
 ### 3. Supply chain — which components and sources a worker may use
 
@@ -70,7 +71,7 @@ enforced by `tests/test_pins.py`; the orca pin is exempt — its re-pin is the r
 `validate.py`, `preflight.py --mission` and `quarantine_check.py` (#558; the deny-hook never
 reads it); one worker-pack router per worker prevents composition clashes; and external text
 enters only through the `guard_text.py`
-fence, continuously regression-tested against the adversarial prompt-injection drill suite
+fence, continuously regression-tested against the prompt-injection drill suite
 (`evals/injection-drills.json`, `scripts/eval.py run --suite injection`, `tests/test_injection_drills.py`, #560).
 
 Residue: upstream pack reviews rely on commit-pinned static inspection rather than cryptographic
@@ -82,14 +83,14 @@ choose.
 ### 4. Identity and access — who a worker acts for and what it may do
 
 Today: out-of-band dispatch signing (ed25519, `dispatch-sign.py`) is opt-in (`.orca/dispatch-pubkey`
-or `--dispatch-pubkey` to `verify.py`) and dormant by default in current mission/playbook usage;
-gates classify every decision mechanical/taste/one-way, one-way being human-only and never
+or `--dispatch-pubkey` to `verify.py`) and dormant by default in missions and playbooks;
+gates classify every decision mechanical/taste/one-way, one-way being human-only, never
 defaulted on timeout; verification is independent and SHA-bound (`evidence-manifest.md`).
 
 Residue — the fleet's top risk: **workers hold ambient host credentials** (`gh` auth,
 token files). Nothing issues short-lived, task-scoped credentials, so possession, not
-misuse, is the exposure. Mitigations in force are the deny-hook, `ro` for report-only
-work, `danger` off-host doctrine, and review before merge; the boundary itself awaits
+misuse, is the exposure. Mitigations: the deny-hook, `ro` for report-only
+work, `danger` off-host doctrine, and review before merge; the boundary awaits
 platform credential brokering.
 
 ## Execution and observability invariants (as held)
@@ -122,4 +123,4 @@ platform credential brokering.
 
 Model-provider security, abuse by a legitimate maintainer, and the host OS itself.
 Anything a memory store or upstream pack feeds a worker is untrusted input under
-boundary 3, not an exception to it.
+boundary 3.

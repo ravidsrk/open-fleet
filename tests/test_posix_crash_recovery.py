@@ -1508,6 +1508,32 @@ class TestOrphanedWorkerIsStopped(CrashRecoveryBase):
         self.assertEqual([(e["pgid"], e["action"]) for e in stopped], [(monitor_pid, "terminated")])
         self.assertIn(agent_pid, stopped[0]["members"])
 
+    def test_an_unconfirmed_orphan_stop_names_its_survivors_in_the_death_mail(self):
+        # AR-118 (#811): the sweep detected a survivor of SIGKILL (a `sudo` child) and then dropped
+        # the fact, so the worker_died mail read like any vanished monitor and invited a respawn
+        # into a worktree a live process still writes to.
+        prov, did, agent_pid, monitor_pid = self.launch_and_orphan()
+        self.addCleanup(lambda: _alive(agent_pid) and os.killpg(monitor_pid, signal.SIGKILL))
+        unconfirmed = {"pgid": monitor_pid, "members": [agent_pid], "action": "kill_unconfirmed",
+                       "survivors": [4243], "descendants": {"action": "kill_unconfirmed", "survivors": [4244]}}
+        with mock.patch.object(prov, "_stop_orphaned_group", return_value=unconfirmed):
+            states = {w["dispatchId"]: w["state"] for w in prov.worker_list()["workers"]}
+        self.assertEqual(states[did], "died")
+        died = [json.loads(m["payload"]) for m in prov.check_messages(terminal="coordinator", run="run-r04")["messages"]
+                if m["subject"].startswith(f"worker_died:{did}")]
+        self.assertEqual(len(died), 1, died)
+        self.assertIn("4243", died[0]["lastTail"])
+        self.assertIn("4244", died[0]["lastTail"])
+        self.assertIn("do not respawn into or remove its worktree until they are gone", died[0]["lastTail"])
+
+    def test_a_confirmed_orphan_stop_keeps_the_plain_death_mail(self):
+        prov, did, agent_pid, monitor_pid = self.launch_and_orphan()
+        prov.worker_list()
+        self.assertTrue(_wait_for(lambda: not _alive(agent_pid), timeout=10))
+        died = [json.loads(m["payload"]) for m in prov.check_messages(terminal="coordinator", run="run-r04")["messages"]
+                if m["subject"].startswith(f"worker_died:{did}")]
+        self.assertEqual([d["lastTail"] for d in died], ["(monitor process vanished without reporting an exit)"])
+
     def test_a_stop_after_the_death_was_recorded_still_ends_a_live_orphan(self):
         prov, did, agent_pid, monitor_pid = self.launch_and_orphan()
         with prov.state._connect() as conn:  # an older sweep recorded the death and stopped nothing

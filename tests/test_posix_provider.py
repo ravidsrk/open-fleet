@@ -663,6 +663,41 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
             {"termination": {"skipped": "dispatch already finished",
                              "orphans": {"pgid": 7, "action": "kill_unconfirmed"}}}))
 
+    def stop_group_with_a_foreign_member(self, live_pids):
+        """AR-124 (#811): stop a group whose members left after SIGTERM are not this user's to
+        signal (a `sudo` child): `killpg(pgid, 0)` answers EPERM, which is not an absent group."""
+        clock = [1000.0]
+        sent: list[int] = []
+
+        def killpg(pgid, sig):
+            sent.append(sig)
+            if sig != signal.SIGTERM:
+                raise PermissionError(1, "Operation not permitted")
+
+        fake_time = _Stub(time, time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        with mock.patch.object(self.posix, "os", _Stub(os, killpg=killpg)), \
+                mock.patch.object(self.posix, "time", fake_time), \
+                mock.patch.object(self.posix, "_group_live_pids", lambda pgid: live_pids):
+            report = self.prov._terminate_backend("setsid", None, 4242, grace_s=0.2)
+        return report, sent
+
+    def test_a_running_member_of_another_user_is_a_survivor(self):
+        report, sent = self.stop_group_with_a_foreign_member(live_pids=[4243])
+        self.assertIn(signal.SIGKILL, sent, "EPERM was read as an empty group: no escalation")
+        self.assertEqual(report["pidGroup"], "kill_unconfirmed", report)
+        self.assertEqual(report["survivors"], [4243])
+        self.assertFalse(self.posix._stop_confirmed({"termination": report}))
+
+    def test_only_zombies_of_another_user_is_gone(self):
+        report, sent = self.stop_group_with_a_foreign_member(live_pids=[])
+        self.assertEqual(report["pidGroup"], "terminated", report)
+        self.assertNotIn(signal.SIGKILL, sent)
+
+    def test_without_a_process_table_a_group_that_answers_eperm_is_not_reported_gone(self):
+        report, sent = self.stop_group_with_a_foreign_member(live_pids=None)
+        self.assertIn(signal.SIGKILL, sent)
+        self.assertEqual(report["pidGroup"], "kill_unconfirmed", report)
+
     def test_a_real_unreaped_group_is_gone_as_soon_as_it_exits(self):
         # Reads /proc, so Linux, where this suite runs; without /proc the stop keeps the killpg-only
         # judgement, covered with a fake in test_without_proc_the_group_check_falls_back_to_killpg.
@@ -676,6 +711,54 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
         self.assertEqual(child.wait(), -signal.SIGTERM, "SIGTERM ended it; no SIGKILL was needed")
         self.assertLess(took, 15.0, "the stop waited out its grace on a group that held only a zombie")
         self.assertEqual(self.posix._group_live_pids(os.getpgid(0)).count(os.getpid()), 1, "a live member is listed")
+
+
+class TestAProcThatIsNotThisProcessesTableIsNoTable(unittest.TestCase):
+    """AR-125 (#811): a /proc that is not THIS process's table is no process table. An empty
+    directory (procfs not mounted) and the /proc of another pid namespace both read as "nothing is
+    running", and a stop then never escalated to SIGKILL. /proc is this process's table only when
+    `/proc/self` names this process's own pid; otherwise the stop falls back to `killpg`."""
+
+    def setUp(self):
+        self.posix = _posix()
+
+    @staticmethod
+    def no_such(path, *a, **k):
+        raise FileNotFoundError(2, "No such file or directory", path)
+
+    def test_an_unmounted_proc_is_no_process_table(self):
+        with mock.patch.object(self.posix, "os", _Stub(os, listdir=lambda p: [], readlink=self.no_such)):
+            self.assertIsNone(self.posix._group_live_pids(4242))
+            self.assertIsNone(self.posix._process_table())
+
+    def test_the_proc_of_another_pid_namespace_is_no_process_table(self):
+        # A pid namespace entered without remounting /proc: the listing is the OUTER namespace's
+        # (this process's own pid number exists there, as someone else), /proc/self names the outer pid.
+        outer = [str(os.getpid()), "1", "2"]
+        with mock.patch.object(self.posix, "os",
+                               _Stub(os, listdir=lambda p: outer, readlink=lambda p: str(os.getpid() + 1))):
+            self.assertIsNone(self.posix._group_live_pids(4242))
+            self.assertIsNone(self.posix._process_table())
+
+    def test_a_stop_still_escalates_where_proc_is_not_mounted(self):
+        clock = [1000.0]
+        sent: list[int] = []
+        killed = {"at": None}
+
+        def killpg(pgid, sig):  # a group that ignores SIGTERM and dies on SIGKILL
+            sent.append(sig)
+            if sig == signal.SIGKILL:
+                killed["at"] = clock[0]
+            elif sig == 0 and killed["at"] is not None:
+                raise ProcessLookupError(3, "No such process")
+
+        fake_time = _Stub(time, time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        with mock.patch.object(self.posix, "os",
+                               _Stub(os, killpg=killpg, listdir=lambda p: [], readlink=self.no_such)), \
+                mock.patch.object(self.posix, "time", fake_time):
+            result = self.posix._kill_group(4242, 0.2)
+        self.assertIn(signal.SIGKILL, sent, "an empty /proc was read as an empty group: no escalation")
+        self.assertEqual(result, "terminated")
 
 
 # A looper the tests below start in different places: it rewrites its marker every 0.05 s.
@@ -704,6 +787,46 @@ def _running(pid):
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[0] not in ("Z", "X")
     except OSError:
         return False
+
+
+class TestAProcessWhoseMainThreadExitedIsAlive(unittest.TestCase):
+    """A main thread that left through pthread_exit reads Z while the process still works in its
+    worktree: the orphan proof and the backend probe count it alive (AR-117)."""
+
+    def setUp(self):
+        self.posix = _posix()
+        self.has_proc = os.path.exists("/proc/self/stat")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.worktree = Path(tmp.name).resolve()
+        marker = self.worktree / "tick"
+        proc = subprocess.Popen([sys.executable, str(ROOT / "tests" / "fixtures" / "main_thread_exits.py"), str(marker)],
+                                cwd=str(self.worktree), start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
+        self.pid = proc.pid
+
+        def shaped():
+            if not self.has_proc:
+                return marker.exists()
+            fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[-1].split()
+            return marker.exists() and fields[0] == "Z" and int(fields[17]) > 1
+
+        self.assertTrue(_wait_for(shaped, timeout=10, step=0.02), "the main thread never exited")
+        size = marker.stat().st_size
+        self.assertTrue(_wait_for(lambda: marker.stat().st_size > size, timeout=5), "the process stopped working")
+
+    def test_the_orphan_proof_finds_it_in_its_worktree(self):
+        self.assertEqual(self.posix._group_members_under(self.pid, (self.worktree,)), [self.pid])
+        if self.has_proc:  # the group listing already counted it alive by the thread count
+            self.assertEqual(self.posix._group_live_pids(self.pid), [self.pid])
+        else:
+            self.assertIsNone(self.posix._group_live_pids(self.pid))
+
+    def test_the_backend_probe_reports_it_alive(self):
+        fake = types.SimpleNamespace(runner=None, backend="setsid", env=dict(os.environ))
+        row = {"backend": "setsid", "pid": self.pid, "backend_ref": None}
+        self.assertIs(self.posix.PosixWorktreeProvider._backend_alive(fake, row), True)
 
 
 class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
