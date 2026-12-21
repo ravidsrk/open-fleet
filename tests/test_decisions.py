@@ -1780,5 +1780,47 @@ class TestSecurityHardening772(TestPinRefIsTheTrustAnchor):
         self.assertNotIn(":3:", with_base.stdout + with_base.stderr)
 
 
+class TestAppendEndsAnUnterminatedLastLineAR08(DecisionsBase):
+    """#811 AR-08: an append onto a ledger whose last record has no final newline glued the new
+    record onto it, so neither parsed as itself and a retirement could vanish."""
+
+    def _seed_unterminated(self, lines):
+        self.seed(lines)
+        self.log.write_bytes(self.log.read_bytes().rstrip(b"\n"))
+
+    def test_the_new_record_lands_on_its_own_line(self):
+        self._seed_unterminated(["2026-09-01T00:00:00Z · gate-a8 · taste · option-a · first · t-1"])
+        r = self.append("gate-b8", "taste", "option-b", "second decision",
+                        extra=("--ts", "2026-09-02T00:00:00Z"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        records = [ln for ln in self.log.read_text(encoding="utf-8").splitlines()
+                   if ln.startswith("2026-")]
+        self.assertEqual(len(records), 2, records)
+        data = self.log.read_bytes()
+        self.assertIn(b"t-1\n2026-09-02T00:00:00Z", data)
+        self.assertTrue(data.endswith(b"second decision\n"), data[-40:])
+        rows = json.loads(self.run_dec("active", "--json").stdout)
+        self.assertEqual(sorted(r["id"] for r in rows), ["gate-a8", "gate-b8"], rows)
+        self.assertEqual(self.run_dec("check").returncode, 0)
+
+    def test_a_retirement_appended_after_an_unterminated_line_still_retires(self):
+        self._seed_unterminated([
+            "2026-09-01T00:00:00Z · gate-c8 · taste · option-a · first · t-1",
+            "2026-09-02T00:00:00Z · gate-c8 · taste · superseded · dropped · t-1",
+        ])
+        r = self.append("gate-d8", "taste", "option-d", "unrelated",
+                        extra=("--ts", "2026-09-03T00:00:00Z"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        active_out = self.run_dec("active").stdout
+        self.assertNotIn("gate-c8", active_out, "the retirement was glued away")
+        self.assertIn("gate-d8", active_out)
+
+    def test_a_terminated_ledger_gets_no_blank_line(self):
+        self.seed(["2026-09-01T00:00:00Z · gate-e8 · taste · option-a · first · t-1"])
+        self.append("gate-f8", "taste", "option-f", "second",
+                    extra=("--ts", "2026-09-02T00:00:00Z"))
+        self.assertNotIn(b"\n\n2026-09-02", self.log.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1033,11 +1033,17 @@ def cmd_append(args, net):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         exists = path.exists()
-        with path.open("a", encoding="utf-8") as fh:
+        with path.open("a+b") as fh:
+            # One write per record: end an unterminated last line first, or the new record is
+            # glued onto it and neither parses as itself (#811 AR-08, as events.py does).
+            head = ""
             if not exists:
-                fh.write("# DECISIONS\n\n"
-                         "`ts · gate-or-ask-id · class · answer · why · task_id?`\n\n")
-            fh.write(line + "\n")
+                head = "# DECISIONS\n\n`ts · gate-or-ask-id · class · answer · why · task_id?`\n\n"
+            elif fh.seek(0, os.SEEK_END) > 0:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    head = "\n"
+            fh.write((head + line + "\n").encode("utf-8"))
     except OSError as err:
         raise DecisionsError(f"{path} could not be appended: {err}") from err
     print(line)
