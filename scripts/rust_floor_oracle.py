@@ -34,10 +34,13 @@ SKIP_METHODS = frozenset({
 
 
 def _build(binary, suite, args):
-    help_run = subprocess.run([str(binary), "floor", "--help"], capture_output=True, text=True)
-    if help_run.returncode != 0 or "--base" not in help_run.stdout:
-        print("rust_floor_oracle: `open-fleet floor --help` failed contract", file=sys.stderr)
-        return None
+    # The help probe is for a real binary. Under --self-check the engine is a stub that prints no
+    # help, and failing the probe there built no test at all (#811 AR-68).
+    if not getattr(args, "self_check", False):
+        help_run = subprocess.run([str(binary), "floor", "--help"], capture_output=True, text=True)
+        if help_run.returncode != 0 or "--base" not in help_run.stdout:
+            print("rust_floor_oracle: `open-fleet floor --help` failed contract", file=sys.stderr)
+            return None
     mod = _O.load_module("test_floor_guard_oracle", _O.ROOT / "tests" / "test_floor_guard.py")
     mod.run_guard = lambda repo, *a: subprocess.run(
         [str(binary), "floor", "--repo", str(repo), *a], capture_output=True, text=True)
