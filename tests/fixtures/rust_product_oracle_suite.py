@@ -74,6 +74,17 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
                 self.assertAlmostEqual(rs_res["matches"][0]["score"], py_res["matches"][0]["score"], places=3)
                 self.assertEqual(rs_res["above_floor"], py_res["above_floor"])
 
+    def test_route_json_carries_the_reference_keys_in_its_order(self):
+        # #811 AR-78: an unscored query ("a" has no token) printed an extra `min_evidence` key
+        # natively. Both shapes, unscored and scored, now carry the reference keys in its order.
+        for query in ("a", "Review this PR and return a read-only GO/NO-GO verdict"):
+            with self.subTest(query=query):
+                py_res = PY_CATALOG.route_intent(query, ROOT, top_k=3)
+                rs_res = json.loads(self._cli("route", "--repo", str(ROOT), "--top-k", "3", "--json", query).stdout)
+                self.assertEqual(list(rs_res), list(py_res))
+        unscored = json.loads(self._cli("route", "--repo", str(ROOT), "--json", "a").stdout)
+        self.assertEqual(unscored, {"query": "a", "matches": [], "recommended": None, "above_floor": False})
+
     def test_overview_and_certification_parity(self):
         py_ov = PY_CATALOG.catalog_overview(ROOT)
         rs_ov = json.loads(self._cli("overview", "--repo", str(ROOT), "--json").stdout)

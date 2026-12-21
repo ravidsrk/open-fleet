@@ -394,11 +394,11 @@ fn read_worktree(repo: &Path, raw_path: &[u8]) -> String {
 
 fn py_suffix(low: &str) -> String {
     let name = low.rsplit('/').next().unwrap_or(low);
-    // Python Path.suffix: leading dot on a dotfile like ".env" is NOT a suffix,
-    // while ".hidden.ts" has suffix ".ts".
-    let trimmed = name.trim_start_matches('.');
-    match trimmed.rfind('.') {
-        Some(idx) if idx > 0 => trimmed[idx..].to_string(),
+    // Python Path.suffix: from the last dot, unless that dot opens the name (".env" has none,
+    // ".hidden.ts" has ".ts") or ends it ("x." has none). "..py" has ".py" (#811 AR-78: the
+    // leading dots were trimmed first here, so "..py" had none and lost its BACKEND flag).
+    match name.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < name.len() => name[idx..].to_string(),
         _ => String::new(),
     }
 }

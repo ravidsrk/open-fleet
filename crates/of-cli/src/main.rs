@@ -1043,7 +1043,7 @@ fn run() -> i32 {
             } else {
                 println!(
                     "no mission met the evidence floor ({:.2}) for {:?}",
-                    res.min_evidence, res.query
+                    res.floor, res.query
                 );
                 for m in &res.matches {
                     println!(

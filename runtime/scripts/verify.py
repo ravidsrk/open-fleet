@@ -4914,7 +4914,7 @@ def _root_arg(flag, value):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Independent evidence-manifest verifier.")
+    ap = argparse.ArgumentParser(description="Independent evidence-manifest verifier.", allow_abbrev=False)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--contract-source", default=None,
                     help="AUTHORITATIVE frozen contract (path@ref), from the dispatch record — not the manifest")
