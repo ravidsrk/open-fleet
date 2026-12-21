@@ -1062,6 +1062,66 @@ struct PortableReceiptInput<'a> {
     consent: String,
 }
 
+/// The non-Unix writer's lock: a sidecar `.<ledger name>.lock` created with `create_new`
+/// (atomic on every platform), held from the read through the rename, removed on drop. Without
+/// it two writers built replacement files from the same tail and the second rename silently
+/// dropped the first receipt (AR-51, #811). A writer that is killed leaves the file behind;
+/// later writers then refuse after a bounded wait instead of guessing (fail closed).
+#[cfg(any(not(unix), test))]
+struct PortableLedgerLock {
+    path: PathBuf,
+}
+
+#[cfg(any(not(unix), test))]
+impl Drop for PortableLedgerLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn lock_portable_ledger(path: &Path, parent: &Path) -> Result<PortableLedgerLock, String> {
+    use std::time::{Duration, Instant};
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "egress.jsonl".to_string());
+    let lock = parent.join(format!(".{name}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => return Ok(PortableLedgerLock { path: lock }),
+            // Windows reports a name whose delete is still pending as access denied.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "receipt could not be written to {}: another writer holds {} (remove it only if no writer is running)",
+                        path.display(),
+                        lock.display()
+                    ));
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "receipt could not be written to {}: {e}",
+                    path.display()
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(any(not(unix), test))]
 fn write_receipt_portable(input: &PortableReceiptInput<'_>) -> Result<EgressRecord, String> {
     use std::io::Write;
@@ -1079,6 +1139,7 @@ fn write_receipt_portable(input: &PortableReceiptInput<'_>) -> Result<EgressReco
             )
         })?;
     }
+    let _lock = lock_portable_ledger(path, parent)?;
 
     let data = match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1837,6 +1898,51 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(fs::read_to_string(&ledger).expect("read"), bad);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_concurrent_writers_keep_every_receipt_in_one_chain() {
+        // AR-51 (#811): the non-Unix writer read the ledger, built a whole replacement and
+        // renamed it over the old one with no lock, so of two concurrent writers the second
+        // rename won and the first receipt was lost while both reported success.
+        let dir = test_dir("portable-concurrent");
+        let ledger = dir.join("egress.jsonl");
+        let writers = 8;
+        let rounds = 4;
+        let handles: Vec<_> = (0..writers)
+            .map(|w| {
+                let ledger = ledger.clone();
+                std::thread::spawn(move || {
+                    for r in 0..rounds {
+                        write_receipt_portable(&PortableReceiptInput {
+                            path: &ledger,
+                            ts_str: "2026-09-01T00:00:00Z".to_string(),
+                            sink: format!("sink-{w}-{r}"),
+                            host: "api.github.com".to_string(),
+                            payload_class: "pr-body".to_string(),
+                            nbytes: 1,
+                            payload_sha256: None,
+                            consent: "human:lia".to_string(),
+                        })
+                        .expect("each receipt is written or the writer fails loudly");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let data = fs::read(&ledger).expect("read ledger");
+        let scanned = scan(&data);
+        assert!(scanned.broken_line.is_none(), "{:?}", scanned.reason);
+        assert_eq!(scanned.receipts.len(), writers * rounds);
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["egress.jsonl".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
 
