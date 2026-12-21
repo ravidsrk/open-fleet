@@ -25,6 +25,11 @@ def load_py_catalog():
     return importlib.import_module("open_fleet.catalog")
 
 
+_EDGE_SPEC = importlib.util.spec_from_file_location("mcp_stdio_edge_cases",
+                                                    ROOT / "tests" / "fixtures" / "mcp_stdio_edge_cases.py")
+MCP_EDGE = importlib.util.module_from_spec(_EDGE_SPEC)
+_EDGE_SPEC.loader.exec_module(MCP_EDGE)
+
 BINARY = ROOT / "target" / "release" / ("open-fleet.exe" if os.name == "nt" else "open-fleet")
 PY_CATALOG = load_py_catalog()
 
@@ -185,6 +190,15 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
         _, body = proc.stdout.split(b"\r\n\r\n", 1)
         resp = json.loads(body.decode("utf-8"))
         self.assertEqual(resp, {"jsonrpc": "2.0", "id": 99, "result": {}})
+
+    def test_native_mcp_stdio_malformed_input_notifications_and_batches(self):
+        # AR-54 (#811): the same cases and answers as the Python server's test.
+        proc = subprocess.run(
+            [str(BINARY), "mcp", "--root", str(ROOT), "--repo", str(ROOT)],
+            input="\n".join(MCP_EDGE.MCP_STDIO_EDGE_LINES) + "\n", capture_output=True, text=True,
+            timeout=60,
+        )
+        MCP_EDGE.check_mcp_stdio_edge_answers(self, proc)
 
     def test_native_session_lifecycle_and_5k_benchmark(self):
         bench = json.loads(self._cli("session", "benchmark", "--repo", str(ROOT), "--json").stdout)
