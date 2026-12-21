@@ -3963,17 +3963,33 @@ if {repr(self.backend)} == "cmux":
                     container = json.loads(r["launch_effective"] or "{}").get("container") or ""
                 except json.JSONDecodeError:
                     container = ""
+                # No published pid (its coordinator died first): the gate-recorded one (#597).
+                pid = int(r["pid"] or 0) or int(_col(r, "monitor_pid") or 0)
+                lane = Path(r["lane_dir"]) if r["lane_dir"] else None
+                # A recorded pid is signalled only while it is provably still this lane's monitor:
+                # a monitor that died unreported leaves a pid the kernel may have handed to an
+                # unrelated process group (#811 AR-60). Anything else is reached, if at all, only
+                # through a group member working in this dispatch's worktree or lane.
+                ours = (
+                    pid > 0 and lane is not None and (lane / "run_worker.py").is_file()
+                    and _pid_runs_monitor(pid, lane)
+                )
                 out["termination"] = self._terminate_backend(
                     r["backend"] or self.backend,
                     handle,
-                    # No published pid (its coordinator died first): the gate-recorded one (#597).
-                    int(r["pid"] or 0) or int(_col(r, "monitor_pid") or 0),
+                    pid if ours else 0,
                     backend_ref=r["backend_ref"],
                     container=container,
                     # A gate closed before any claim: no monitor ran or can, so no sync is coming (#597).
-                    lane_dir=None if never_ran else r["lane_dir"],
+                    # Nor is one awaited from a pid not proven to be this lane's monitor (AR-60).
+                    lane_dir=None if never_ran or (pid > 0 and not ours) else r["lane_dir"],
                     roots=(r["worktree"], r["lane_dir"]),
                 )
+                if pid > 0 and not ours:
+                    out["termination"]["pidGroup"] = "not-ours"
+                    orphans = self._stop_orphaned_group(r)
+                    if orphans:
+                        out["termination"]["orphans"] = orphans
                 if never_ran:
                     out["termination"]["gate"] = "closed"
             if verb != "retain" and self.runner is None:
