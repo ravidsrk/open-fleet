@@ -1006,9 +1006,11 @@ fi
 # unchecked. A watcher sends TERM to this shell when the budget is spent; the trap runs as soon
 # as the current (short) command returns and refuses with exit 2, the reason on stderr.
 # OPEN_FLEET_HOOK_DEADLINE_MS may only LOWER the 10 s default. The watcher holds none of the
-# host's pipes (it would keep the host waiting) and is stopped when the hook exits. The trap
-# waits for a running child, so the one long child, the payload reader, carries the same
-# budget as signal.alarm: killed, it exits non-zero and the payload is refused below.
+# host's pipes (it would keep the host waiting) and is stopped AND waited for when the hook
+# exits, as it waits for its own sleep (AR-127): an uncollected child stays a zombie wherever
+# pid 1 does not reap, and two per call exhaust a pids limit. The trap waits for a running
+# child, so the one long child, the payload reader, carries the same budget as signal.alarm:
+# killed, it exits non-zero and the payload is refused below.
 _DH_BUDGET_MS=10000
 case "${OPEN_FLEET_HOOK_DEADLINE_MS:-}" in
   ''|*[!0-9]*) ;;
@@ -1018,12 +1020,20 @@ case "${OPEN_FLEET_HOOK_DEADLINE_MS:-}" in
      fi ;;
 esac
 _DH_BUDGET_S=$(( (_DH_BUDGET_MS + 999) / 1000 ))
-trap 'printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2; exit 2' TERM
-( trap 'kill "$_dh_sleep" 2>/dev/null || :; exit 0' TERM
-  sleep "$_DH_BUDGET_S" & _dh_sleep=$!
-  wait "$_dh_sleep" && kill -s TERM "$$" ) </dev/null >/dev/null 2>&1 &
-_DH_WATCHER=$!
-trap '_dh_rc=$?; kill "$_DH_WATCHER" 2>/dev/null || :; exit "$_dh_rc"' EXIT
+# TERM ignored when this shell started cannot be trapped (POSIX): the watcher could neither end
+# this shell nor be ended by it, so none is started and the reader's alarm is the deadline.
+_dh_term=0
+trap '_dh_term=1' TERM
+kill -s TERM "$$" 2>/dev/null || :
+if [ "$_dh_term" = 1 ]; then
+  trap 'printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2; exit 2' TERM
+  ( _dh_sleep=
+    trap 'kill "$_dh_sleep" 2>/dev/null || :; wait "$_dh_sleep" 2>/dev/null || :; exit 0' TERM
+    sleep "$_DH_BUDGET_S" & _dh_sleep=$!
+    wait "$_dh_sleep" && kill -s TERM "$$" ) </dev/null >/dev/null 2>&1 &
+  _DH_WATCHER=$!
+  trap '_dh_rc=$?; kill "$_DH_WATCHER" 2>/dev/null || :; wait "$_DH_WATCHER" 2>/dev/null || :; exit "$_dh_rc"' EXIT
+fi
 
 UNIT_WORKTREE=${OPEN_FLEET_UNIT_WORKTREE:-${ORCA_UNIT_WORKTREE:-}}
 if [ -n "${OPEN_FLEET_EGRESS_LEDGER:-}" ] && [ -z "${ORCA_EGRESS_LEDGER:-}" ]; then

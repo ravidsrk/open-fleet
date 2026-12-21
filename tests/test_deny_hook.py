@@ -3914,3 +3914,116 @@ class TestHookDeadline(ReviewHookBase):
             self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
         else:
             self.assertEqual(r.returncode, 2, r.stderr[:200])
+
+
+# The probe is the hook's reaper and never reaps it early: on Linux it makes itself the child
+# subreaper, runs ONE evaluation as the leader of a new session, and once the hook has exited lists
+# what is left in that process group, zombies included, from /proc. Where the subreaper call or a
+# /proc that shows this process is missing, it reports so and lists the group's LIVE members with
+# `ps`. It then kills and reaps whatever it listed, so the probe leaves nothing behind either.
+_WATCHER_PROBE = r'''
+import contextlib, ctypes, json, os, signal, subprocess, sys, time
+hook, ignore_term = sys.argv[1], sys.argv[2] == "1"
+payload = sys.stdin.buffer.read()
+subreaper = False
+if sys.platform.startswith("linux"):
+    try:
+        subreaper = ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        subreaper = False
+try:
+    proc = os.readlink("/proc/self") == str(os.getpid())
+except OSError:
+    proc = False
+if ignore_term:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+started = time.monotonic()
+p = subprocess.Popen(["sh", hook], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, start_new_session=True)
+out, err = p.communicate(payload, timeout=60)
+elapsed = time.monotonic() - started
+left = []
+if subreaper and proc:
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        fields = raw.rsplit(")", 1)[-1].split()
+        if int(fields[2]) == p.pid:
+            left.append([raw[raw.index("(") + 1:raw.rindex(")")], fields[0]])
+else:
+    rows = subprocess.run(["ps", "-A", "-o", "pgid=,stat=,comm="], capture_output=True,
+                          text=True, check=True).stdout
+    for row in rows.splitlines():
+        parts = row.split(None, 2)
+        if len(parts) == 3 and parts[0] == str(p.pid) and not parts[1].startswith("Z"):
+            left.append([parts[2], parts[1]])
+with contextlib.suppress(OSError):
+    os.killpg(p.pid, signal.SIGKILL)
+until = time.monotonic() + 5
+while time.monotonic() < until:
+    try:
+        if os.waitpid(-1, os.WNOHANG) == (0, 0):
+            time.sleep(0.02)
+    except ChildProcessError:
+        break
+print(json.dumps({"subreaper": subreaper, "proc": proc, "rc": p.returncode, "elapsed": elapsed,
+                  "stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace"),
+                  "left": sorted(left)}))
+'''
+
+
+class TestTheDeadlineWatcherIsCollected(ReviewHookBase):
+    """AR-127 (#811): the AR-02 watcher was stopped but never waited for, and the watcher never
+    waited for its `sleep`, so every evaluation left two processes for the adoptive parent; where
+    pid 1 never reaps, 50 evaluations left 100 zombies and a pids limit then refused every call.
+    The hook now collects both before it exits, and starts no watcher when SIGTERM was ignored at
+    its start (a shell cannot trap that signal, so the watcher could not end the hook and the hook
+    could not end it). On a host with the subreaper call and /proc the strict contract is checked
+    (nothing left, not even a zombie); on a host without them, that the host lacks them and that no
+    LIVE member of the hook's process group outlives it."""
+
+    def probe(self, command, env_extra=None, ignore_term=False):
+        env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB}
+        env.update(env_extra or {})
+        r = subprocess.run([sys.executable, "-I", "-c", _WATCHER_PROBE, str(REVIEW_HOOK),
+                            "1" if ignore_term else "0"],
+                           input=event("Bash", command=command).encode(), capture_output=True,
+                           env=env, cwd=str(self.repo), timeout=90)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        return json.loads(r.stdout)
+
+    def assert_nothing_left(self, got):
+        if got["subreaper"] and got["proc"]:
+            self.assertEqual(got["left"], [], "the hook exited and left processes it never collected")
+        else:
+            self.assertFalse(sys.platform.startswith("linux") and os.path.isdir("/proc/self"),
+                             "a Linux host with /proc must run the strict (zombie-counting) check")
+            self.assertEqual(got["left"], [], "a member of the hook's process group outlived it")
+
+    def test_an_allowed_and_a_denied_evaluation_leave_no_process_behind(self):
+        allowed = self.probe("ls")
+        self.assertEqual((allowed["rc"], allowed["stdout"].strip()), (0, ""), allowed["stderr"])
+        self.assert_nothing_left(allowed)
+        denied = self.probe("rm -rf ~")
+        self.assertEqual(denied["rc"], 0, denied["stderr"])
+        self.assertEqual(json.loads(denied["stdout"])["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assert_nothing_left(denied)
+
+    def test_a_deadline_refusal_leaves_no_process_behind(self):
+        got = self.probe("env " * 12000 + "git push --force origin main",
+                         {"OPEN_FLEET_HOOK_DEADLINE_MS": "1000"})
+        self.assertEqual(got["rc"], 2, got["stdout"][:200])
+        self.assertIn("did not finish", got["stderr"])
+        self.assertLess(got["elapsed"], 1.0 + 4.0, "the deadline did not end the evaluation")
+        self.assert_nothing_left(got)
+
+    def test_a_hook_started_with_sigterm_ignored_neither_stalls_nor_leaves_a_watcher(self):
+        got = self.probe("ls", ignore_term=True)
+        self.assertEqual((got["rc"], got["stdout"].strip()), (0, ""), got["stderr"])
+        self.assertLess(got["elapsed"], 5.0, "a watcher the hook cannot stop was waited out")
+        self.assert_nothing_left(got)
