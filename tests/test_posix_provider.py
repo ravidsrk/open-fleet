@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -192,6 +193,8 @@ class TestSetsidWorkerLifecycle(PosixRealProcessBase):
         self.assertTrue(_wait_for(marker.is_file))
         out = self.prov.worker_fence("stop", disp)
         self.assertEqual(out["state"], "stopped")
+        # `terminated` means no member of the group is left running: nothing can write after it.
+        self.assertEqual(out["termination"]["pidGroup"], "terminated", out)
         stamp = marker.stat().st_mtime
         time.sleep(0.6)
         self.assertEqual(marker.stat().st_mtime, stamp, "agent kept running after stop (SIGKILL escalation missing)")
@@ -543,6 +546,139 @@ class TestSetsidWorkerLifecycle(PosixRealProcessBase):
         self.assertTrue(_wait_for(lambda: self.prov.terminal_show(handle)["terminal"]["state"] == "exited"))
         self.assertIn("hello-term", "\n".join(self.prov.terminal_read(handle)["terminal"]["tail"]))
         self.assertEqual(self.prov.check_messages(terminal="coordinator")["count"], 0)
+
+
+class _Stub:
+    """A module stand-in: the named attributes replaced, every other one the real module's."""
+
+    def __init__(self, real, **over):
+        self._real = real
+        self.__dict__.update(over)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
+    """SIGKILL queues a death; it does not wait for it. A member of the killed group first finishes
+    the system call it is in (a write, a rename, a truncate, for as long as its I/O takes), so a
+    stop that returned right after the signal said `stopped` while the agent could still change
+    the worktree (PR #812, CI `floor (3.11, 2)`: the marker of
+    test_fence_stops_process_group_and_suppresses_worker_died moved 0.18 s after the stop). The
+    stop now waits until no member is left running, and says so when it could not confirm it.
+
+    The group here is a fake one driven by a fake clock: no real process, no wall-clock luck.
+    """
+
+    def setUp(self):
+        self.posix = _posix()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = {**os.environ, "OPEN_FLEET_STATE_DB": str(Path(self.tmp.name) / "state" / "runtime.db"),
+               "OPEN_FLEET_POSIX_BACKEND": "setsid"}
+        self.prov = _providers().get_provider("posix", env=env)
+
+    def stop_fake_group(self, *, alive_polls_after_kill, live_pids=None, grace_s=0.2):
+        """Run `_terminate_backend` against a group that ignores SIGTERM and answers `killpg(.., 0)`
+        for `alive_polls_after_kill` more polls after SIGKILL. `live_pids`: what /proc would list
+        (None: no /proc, so `killpg` alone answers)."""
+        clock = [1000.0]
+        sent: list[int] = []
+        seen = {"killed": False, "left": alive_polls_after_kill, "gone": False}
+
+        def killpg(pgid, sig):
+            sent.append(sig)
+            if sig == signal.SIGKILL:
+                seen["killed"] = True
+            elif sig == 0 and seen["killed"]:
+                if seen["left"] <= 0:
+                    seen["gone"] = True
+                    raise ProcessLookupError(3, "No such process")
+                seen["left"] -= 1
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        fake_time = _Stub(time, time=lambda: clock[0], sleep=sleep)
+        with mock.patch.object(self.posix, "os", _Stub(os, killpg=killpg)), \
+                mock.patch.object(self.posix, "time", fake_time), \
+                mock.patch.object(self.posix, "_group_live_pids", lambda pgid: live_pids, create=True):
+            report = self.prov._terminate_backend("setsid", None, 4242, grace_s=grace_s)
+        return report, sent, seen, clock[0] - 1000.0
+
+    def test_a_group_still_dying_after_sigkill_is_waited_for(self):
+        report, sent, seen, _ = self.stop_fake_group(alive_polls_after_kill=5)
+        self.assertIn(signal.SIGKILL, sent)
+        self.assertTrue(seen["gone"], f"the stop returned while the killed group still answered: {sent}")
+        self.assertEqual(report["pidGroup"], "terminated")
+
+    def test_a_group_that_outlives_the_kill_is_never_reported_terminated(self):
+        report, sent, seen, waited = self.stop_fake_group(alive_polls_after_kill=10**9)
+        self.assertIn(signal.SIGKILL, sent)
+        self.assertEqual(report["pidGroup"], "kill_unconfirmed", report)
+        self.assertGreaterEqual(waited, self.posix.KILL_CONFIRM_S, "it gave up before the confirmation bound")
+
+    def test_a_group_of_zombies_is_gone_without_a_sigkill(self):
+        # An exited member nobody reaps is a zombie: `killpg(pgid, 0)` answers for it for ever.
+        # /proc lists no live member, so the group is gone: no grace is waited out, no SIGKILL.
+        report, sent, _, waited = self.stop_fake_group(alive_polls_after_kill=10**9, live_pids=[], grace_s=3.0)
+        self.assertEqual(sent, [signal.SIGTERM, 0], "a group holding only zombies needs no escalation")
+        self.assertEqual(report["pidGroup"], "terminated")
+        self.assertLess(waited, 3.0)
+
+    def test_without_proc_the_group_check_falls_back_to_killpg(self):
+        # macOS has no /proc: the live-member scan answers "unknown" and the stop judges the group
+        # by `killpg(pgid, 0)` alone, as before, so it waits while that answers and never longer.
+        def no_proc(path):
+            raise FileNotFoundError(2, "No such file or directory", path)
+
+        answering = {"on": True}
+
+        def killpg(pgid, sig):
+            if sig == 0 and not answering["on"]:
+                raise ProcessLookupError(3, "No such process")
+
+        with mock.patch.object(self.posix, "os", _Stub(os, listdir=no_proc, killpg=killpg)):
+            self.assertIsNone(self.posix._group_live_pids(4242))
+            self.assertFalse(self.posix._group_gone(4242), "a group killpg still answers for is not gone")
+            answering["on"] = False
+            self.assertTrue(self.posix._group_gone(4242))
+        report, sent, seen, _ = self.stop_fake_group(alive_polls_after_kill=3, live_pids=None)
+        self.assertEqual(sent.count(signal.SIGKILL), 1)
+        self.assertTrue(seen["gone"])
+        self.assertEqual(report["pidGroup"], "terminated")
+
+    def test_an_unconfirmed_kill_is_never_presented_as_a_clean_stop(self):
+        # A caller reads the fence's top level: an unconfirmed kill says so there, with the pids.
+        posix = self.posix
+        with mock.patch.object(posix, "_kill_group", lambda pgid, grace_s: "kill_unconfirmed"), \
+                mock.patch.object(posix, "_group_live_pids", lambda pgid: [4243]):
+            report = self.prov._terminate_backend("setsid", None, 4242, grace_s=0.1)
+        self.assertEqual(report["pidGroup"], "kill_unconfirmed")
+        self.assertEqual(report["survivors"], [4243])
+        self.assertFalse(posix._stop_confirmed({"termination": report}))
+        self.assertTrue(posix._stop_confirmed({"termination": {"pidGroup": "terminated"}}))
+        self.assertTrue(posix._stop_confirmed({"termination": {"skipped": "dispatch already finished"}}))
+        self.assertFalse(posix._stop_confirmed(
+            {"termination": {"skipped": "dispatch already finished",
+                             "orphans": {"pgid": 7, "action": "kill_unconfirmed"}}}))
+
+    def test_a_real_unreaped_group_is_gone_as_soon_as_it_exits(self):
+        if not os.path.exists("/proc/self/stat"):
+            # No /proc (macOS): a zombie cannot be told from a live member, so the scan answers
+            # "unknown" and the stop keeps the killpg-only judgement (covered with a fake above).
+            self.assertIsNone(self.posix._group_live_pids(os.getpgid(0)))
+            return
+        # The child is this process's own: it stays a zombie until `wait()` below, whatever pid 1 does.
+        child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait()))
+        started = time.monotonic()
+        report = self.prov._terminate_backend("setsid", None, child.pid, grace_s=30.0)
+        took = time.monotonic() - started
+        self.assertEqual(report["pidGroup"], "terminated")
+        self.assertEqual(child.wait(), -signal.SIGTERM, "SIGTERM ended it; no SIGKILL was needed")
+        self.assertLess(took, 15.0, "the stop waited out its grace on a group that held only a zombie")
+        self.assertEqual(self.posix._group_live_pids(os.getpgid(0)).count(os.getpid()), 1, "a live member is listed")
 
 
 class TestTmuxWorkerLifecycle(PosixRealProcessBase):

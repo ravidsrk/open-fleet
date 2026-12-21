@@ -670,6 +670,83 @@ def _pid_runs_monitor(pid: int, lane: Path) -> bool:
     return proc.returncode == 0 and marker in cmd
 
 
+# How long a stop waits, after SIGKILL, for the killed group to be gone before it says so.
+KILL_CONFIRM_S = 10.0
+
+
+def _group_live_pids(pgid: int) -> list[int] | None:
+    """Pids in process group `pgid` that have not exited. None: no /proc here, so unknown.
+
+    An exited process stays a zombie until its parent reaps it (for good where pid 1 does not
+    reap): it runs nothing and holds no file, yet `killpg(pgid, 0)` keeps answering for it. A
+    leader whose other threads still run reads `Z` too, so the thread count decides.
+    """
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return None
+    out: list[int] = []
+    for name in names:
+        try:
+            fields = Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[-1].split()
+            if int(fields[2]) != pgid or (fields[0] in ("Z", "X") and int(fields[17]) <= 1):
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+        out.append(int(name))
+    return out
+
+
+def _group_gone(pgid: int) -> bool:
+    """Whether no process of group `pgid` still runs: the group is absent, or holds only zombies."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return True
+    live = _group_live_pids(pgid)
+    return live is not None and not live
+
+
+def _wait_group_gone(pgid: int, timeout_s: float) -> bool:
+    """Poll until `_group_gone(pgid)` or `timeout_s` passed; the answer at the end."""
+    deadline = time.time() + timeout_s
+    step = 0.002
+    while not _group_gone(pgid):
+        if time.time() >= deadline:
+            return False
+        time.sleep(step)
+        step = min(step * 2, 0.05)
+    return True
+
+
+def _kill_group(pgid: int, grace_s: float) -> str:
+    """SIGTERM the group, SIGKILL it after `grace_s`, and wait until it is gone.
+
+    `terminated`: no member is left running. SIGKILL only queues the death: a member finishes the
+    system call it is in first (a write, a rename, a truncate; as long as its I/O takes), so a stop
+    that returned right after the signal reported a worker stopped that could still change the
+    worktree. `kill_unconfirmed`: a member was still alive `KILL_CONFIRM_S` after SIGKILL.
+    `absent`: there was no such group to signal.
+    """
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return "absent"
+    if _wait_group_gone(pgid, grace_s):
+        return "terminated"
+    # A SIGKILL that finds no group means it went in the meantime; the wait below says so.
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    return "terminated" if _wait_group_gone(pgid, KILL_CONFIRM_S) else "kill_unconfirmed"
+
+
+def _stop_confirmed(out: dict[str, Any]) -> bool:
+    """Whether a fence's teardown confirmed every signalled group gone (AR-109). An unconfirmed
+    kill keeps the fence's `stopped` state, but the caller is told at the top level."""
+    term = out.get("termination") or {}
+    return term.get("pidGroup") != "kill_unconfirmed" and (term.get("orphans") or {}).get("action") != "kill_unconfirmed"
+
+
 def _cwd_under(cwd: str, wanted: list[str]) -> bool:
     return any(cwd == r or cwd.startswith(r.rstrip("/") + "/") for r in wanted)
 
@@ -3236,31 +3313,17 @@ if {repr(self.backend)} == "cmux":
                     sync_grace = 120.0
                 deadline = time.time() + sync_grace
                 while time.time() < deadline and not exit_file.is_file():
-                    if pid and pid > 0:
-                        try:
-                            os.killpg(int(pid), 0)
-                        except OSError:
-                            break
+                    if pid and pid > 0 and _group_gone(int(pid)):
+                        break
                     time.sleep(0.1)
                 try:
                     report["sandboxSync"] = json.loads(exit_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     report["sandboxSync"] = {"error": "monitor did not report a finished sync"}
         if pid and pid > 0:
-            try:
-                os.killpg(int(pid), signal.SIGTERM)
-                deadline = time.time() + grace_s
-                while time.time() < deadline:
-                    try:
-                        os.killpg(int(pid), 0)
-                    except OSError:
-                        break
-                    time.sleep(0.05)
-                else:
-                    os.killpg(int(pid), signal.SIGKILL)
-                report["pidGroup"] = "terminated"
-            except OSError:
-                report["pidGroup"] = "absent"
+            report["pidGroup"] = _kill_group(int(pid), grace_s)
+            if report["pidGroup"] == "kill_unconfirmed":
+                report["survivors"] = _group_live_pids(int(pid)) or []
         if backend == "tmux" and handle:
             try:
                 proc = subprocess.run(
@@ -3355,21 +3418,9 @@ if {repr(self.backend)} == "cmux":
         members = _group_members_under(pgid, tuple(Path(p) for p in (r["worktree"], r["lane_dir"]) if p))
         if not members:
             return None
-        out: dict[str, Any] = {"pgid": pgid, "members": members}
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-            deadline = time.time() + grace_s
-            while time.time() < deadline:
-                try:
-                    os.killpg(pgid, 0)
-                except OSError:
-                    break
-                time.sleep(0.05)
-            else:
-                os.killpg(pgid, signal.SIGKILL)
-            out["action"] = "terminated"
-        except OSError:
-            out["action"] = "absent"
+        out: dict[str, Any] = {"pgid": pgid, "members": members, "action": _kill_group(pgid, grace_s)}
+        if out["action"] == "kill_unconfirmed":
+            out["survivors"] = _group_live_pids(pgid) or []
         if r["lane_dir"]:
             with contextlib.suppress(OSError), open(Path(r["lane_dir"]) / "events.jsonl", "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"type": "orphaned_worker_stopped", "dispatchId": r["dispatch_id"], **out}) + "\n")
@@ -3670,6 +3721,16 @@ if {repr(self.backend)} == "cmux":
                 )
                 if never_ran:
                     out["termination"]["gate"] = "closed"
+            if verb != "retain" and not _stop_confirmed(out):
+                # AR-109: the state stays `stopped` (the fence is recorded and the gate closed),
+                # but a member of the killed group was still alive at the confirmation bound, so
+                # nothing may read this as a clean stop or reuse the worktree on it.
+                out["killConfirmed"] = False
+                out["warning"] = (
+                    f"a member of the stopped worker's process group was still alive {KILL_CONFIRM_S:g} s "
+                    "after SIGKILL (termination.survivors): the worker may still change its worktree; "
+                    "do not salvage, remove or respawn into it until those pids are gone"
+                )
             self.state.save_request(retry_request, method, "completed", out, payload_sha)
             return out
         except BaseException:
