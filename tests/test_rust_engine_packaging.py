@@ -292,6 +292,33 @@ class TheVerifyOracleReachesTheEngineAR65(unittest.TestCase):
                 self.assertIn(f"def {meth}(self", sources)
                 self.assertGreater(len(why.split()), 5)
 
+    def test_the_one_sided_checks_run_and_are_named_apart_from_the_tests_left_out(self):
+        """#811 AR-65 follow-up: two one-way checks (a note must be ABSENT) start the engine
+        once each, and fail when it prints that note, yet they were left out as if they never
+        reached it. They run again, named in `ONE_SIDED`; only tests that never start the
+        engine stay in `BINARY_INDEPENDENT`."""
+        helper = self._load(ROOT / "scripts" / "_rust_oracle.py")
+        oracle = self._load(ROOT / "scripts" / "rust_verify_oracle.py")
+        self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+        self.addCleanup(setattr, subprocess, "run", subprocess.run)
+        suite = unittest.TestSuite()
+        with contextlib.redirect_stdout(io.StringIO()):
+            oracle._build_suite(Path("open-fleet"), suite, argparse.Namespace(pattern=None))
+        built = {".".join(t.id().split(".")[-2:]) for t in suite}
+        for qual in ("SuffixedAndLowerCaseCriterionIds.test_a_lower_case_slug_in_prose_is_not_a_criterion",
+                     "SuffixedAndLowerCaseCriterionIds.test_a_sentence_ending_after_an_id_is_not_a_suffix"):
+            with self.subTest(test=qual):
+                self.assertIn(qual, built)
+                self.assertIn(qual, oracle.ONE_SIDED)
+        self.assertLessEqual(set(oracle.ONE_SIDED), built)
+        self.assertEqual(set(oracle.BINARY_INDEPENDENT) & built, set())
+        self.assertEqual(set(oracle.BINARY_INDEPENDENT) & set(oracle.ONE_SIDED), set())
+        self.assertEqual(helper.declared_one_sided(suite), oracle.ONE_SIDED)
+        for qual, why in oracle.ONE_SIDED.items():
+            with self.subTest(test=qual):
+                self.assertGreater(len(why.split()), 5)
+        self.assertLessEqual(helper.MIN_SELECTED["rust_verify_oracle"], len(built))
+
 
 class TheActionManifestStaysValidYamlAR55(unittest.TestCase):
     """#811 AR-55 follow-up: a description gained `yet: build`, a colon and a space inside a
