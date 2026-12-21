@@ -469,6 +469,17 @@ writer's own branch workflow can request a `contents: write` run token and push 
 directly; closing that needs `dist` published with a credential only a tag-restricted
 environment holds.
 
+`.github/workflows/release-engine.yml` (the native engine binaries, the Homebrew formula and the
+npm packages, on an `engine-v*` tag push) carries the same guards in a first `guard` job that
+every other job needs (#811): the maintainer step above, the tag is `engine-vMAJOR.MINOR.PATCH`
+before the checkout, the run is on that tag and builds its commit, the tag is annotated, its
+commit is on `main`, and the tag equals `engine-v` + `ENGINE_VERSION`. A dispatch from a branch
+fails the guard. `cargo test --workspace` and every `scripts/rust_*_oracle.py` run at the tagged
+commit before anything publishes, a published asset is never replaced (no `--clobber`: a bad
+engine release is fixed by a new version), and a missing `NPM_TOKEN` is a warning on the run,
+not a silent skip. The same limit holds: the ruleset above covers `refs/tags/v*` only, so these
+steps bind a reviewed copy of the file, not the `engine-v*` tag itself.
+
 ## Incident (2 a.m.)
 
 1. A red `validate`, `negative-control-demo` or `rust-engine` run on `main` files (or updates) an
@@ -565,7 +576,7 @@ environment holds.
    `publish-dist.yml` (the `dist` branch) run on a `v*` tag push or a
    manual run naming an existing tag, while `release-engine.yml` (the
    native Rust engine binaries and `.sha256` checksums) publishes on an
-   `engine-v*` tag push; a tag exists only for an exact
+   `engine-v*` tag push behind the same guards; a tag exists only for an exact
    cut the maintainer authorized (Tag and record provenance, above). So an
    untagged bad merge is undone by the revert alone; a published bad
    release is never re-tagged or deleted — revert on `main`, then publish
