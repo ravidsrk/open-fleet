@@ -263,6 +263,41 @@ mod tests {
         );
     }
 
+    /// AR-70: the default branch is looked up once per evaluation, not once per `git push`
+    /// segment (each lookup runs up to three git processes), and not once per process either:
+    /// a second evaluation looks again, so a repository changed in between is not read stale.
+    #[test]
+    fn the_default_branch_is_looked_up_once_per_evaluation() {
+        let tmp = TempDir::new("ar70");
+        let cfg = strict_cfg(tmp.path());
+        let cmd = (0..50)
+            .map(|i| format!("git push origin feat{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let lookups = || policy::DEFAULT_BRANCH_LOOKUPS.with(std::cell::Cell::get);
+        let before = lookups();
+        evaluate_payload(&bash_payload(&cmd), &cfg);
+        assert_eq!(
+            lookups() - before,
+            1,
+            "fifty push segments in one command must share one default-branch lookup"
+        );
+        evaluate_payload(&bash_payload("git push origin feat"), &cfg);
+        assert_eq!(
+            lookups() - before,
+            2,
+            "a later evaluation must look the default branch up again, never reuse a stale answer"
+        );
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload("git push --force origin feat0; git push origin x"),
+                &cfg
+            ),
+            2,
+            "an unleased force push among several segments is still refused"
+        );
+    }
+
     /// AR-27: a hard link whose source is a guard file is refused (`ln`, `cp -l`, `link`), and a
     /// hard link to some other file is still allowed.
     #[test]
