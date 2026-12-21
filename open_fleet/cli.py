@@ -594,9 +594,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_PASSTHROUGH_VERBS = frozenset({"floor", "verify", "preflight"})
+
+
+def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str] | None]:
+    """Split ``argv`` at a pass-through verb: the CLI parses up to it, the script gets the rest.
+
+    argparse's REMAINDER does not take a flag that directly follows the verb, so
+    ``floor --base origin/main`` failed with "unrecognized arguments". Only the CLI's own
+    ``--root`` may come before the verb; anything else there is left to argparse to refuse.
+    """
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--root":
+            i += 2
+            continue
+        if tok.startswith("--root="):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return argv, None
+        if tok in _PASSTHROUGH_VERBS:
+            rest = argv[i + 1:]
+            if rest[:1] == ["--"]:
+                rest = rest[1:]
+            return argv[: i + 1], rest
+        return argv, None
+    return argv, None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    head, passthrough = _split_passthrough(list(sys.argv[1:] if argv is None else argv))
+    args = parser.parse_args(head)
+    if passthrough is not None:
+        args.extra = passthrough
     try:
         root = Path(args.root).expanduser().resolve() if args.root else find_catalog_root()
     except FileNotFoundError as exc:
@@ -716,9 +749,17 @@ _NATIVE_DIRECT_VERBS = frozenset({
 })
 
 
+# Flags only this Python engine has: an invocation using one stays here, since the native
+# engine would refuse it (the README documents `open-fleet demo --include-first-run`).
+_PYTHON_ONLY_FLAGS = {"demo": ("--include-first-run", "--profile")}
+
+
 def _maybe_exec_native(argv: list[str]) -> int | None:
     """Delegate matching CLI invocations directly to the native Rust engine binary."""
     if not argv or argv[0] not in _NATIVE_DIRECT_VERBS:
+        return None
+    python_only = _PYTHON_ONLY_FLAGS.get(argv[0], ())
+    if any(a == f or a.startswith(f + "=") for a in argv[1:] for f in python_only):
         return None
     pkg_root = Path(__file__).resolve().parent.parent
     native = _resolve_native_engine(pkg_root)
@@ -737,6 +778,14 @@ def _maybe_exec_native(argv: list[str]) -> int | None:
     return proc.returncode
 
 
+def console_main() -> int:
+    """The installed ``open-fleet`` script: hand a native verb to the engine, else run Python.
+
+    ``OPEN_FLEET_ENGINE=python`` keeps every verb in this Python engine.
+    """
+    native_rc = _maybe_exec_native(sys.argv[1:])
+    return native_rc if native_rc is not None else main()
+
+
 if __name__ == "__main__":
-    _native_rc = _maybe_exec_native(sys.argv[1:])
-    sys.exit(_native_rc if _native_rc is not None else main())
+    sys.exit(console_main())
