@@ -597,7 +597,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    root = Path(args.root).expanduser().resolve() if args.root else find_catalog_root()
+    try:
+        root = Path(args.root).expanduser().resolve() if args.root else find_catalog_root()
+    except FileNotFoundError as exc:
+        # Never fall back to the cwd: a repository under check must not supply its own verifier.
+        if args.version:
+            print(f"open-fleet {catalog_version(Path(__file__).resolve().parent.parent)}")
+            return 0
+        if not args.command:
+            parser.print_help()
+            return 0
+        print(f"open-fleet: {exc}", file=sys.stderr)
+        return 2
 
     if args.version:
         print(f"open-fleet {catalog_version(root)}")

@@ -21,7 +21,7 @@ python3 -m pip wheel --no-build-isolation --no-deps . -w /tmp/of-dist
 python3 -m open_fleet --help
 ```
 
-When invoking the installed `open-fleet` / `open-fleet-mcp` binaries from outside the repository clone, set `OPEN_FLEET_ROOT=/path/to/open-fleet` (or pass `--root`).
+When invoking the installed `open-fleet` / `open-fleet-mcp` binaries from outside the repository clone, set `OPEN_FLEET_ROOT=/path/to/open-fleet` (or pass `--root`). The Python CLI never takes its catalog (and so the verifier scripts it runs) from the current directory: with neither set and no catalog beside the installed package, every command but `--version` and `--help` exits `2` with `no open-fleet catalog found`.
 
 ---
 
