@@ -1368,6 +1368,13 @@ def build_parser():
     s.add_argument("--ts", default=None,
                    help="the exact ts the appended line will carry (default: now, UTC; "
                         "printed on stderr) — payload v3/v2 binds it")
+    # #811 AR-79: the three ledger options are also read after the subcommand, as the native
+    # engine reads them (`decisions.py append --file X ...`). Absent there, the value given
+    # before the subcommand (or its default) stands; given there, it wins.
+    for sp in sub.choices.values():
+        for flag in ("--file", "--doors", "--pin-ref"):
+            sp.add_argument(flag, default=argparse.SUPPRESS,
+                            help=f"as {flag} before the subcommand")
     return p
 
 
