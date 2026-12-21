@@ -143,6 +143,13 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    /// Wall-clock budget for the DoS timing asserts: 500 ms in an optimised build, where the
+    /// bound is meaningful; ten times that in a debug build, which a loaded CI runner can push
+    /// past 500 ms on unchanged code (#811 AR-67). The fail-closed exit code is asserted apart.
+    fn dos_budget() -> std::time::Duration {
+        std::time::Duration::from_millis(if cfg!(debug_assertions) { 5000 } else { 500 })
+    }
+
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
@@ -2684,7 +2691,7 @@ mod tests {
             "expected pathological 256-atom 512-byte pattern replacement to fail closed cleanly on DP budget"
         );
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(500),
+            t0.elapsed() < dos_budget(),
             "pathological pattern replacement took too long: {:?}",
             t0.elapsed()
         );
@@ -2697,7 +2704,7 @@ mod tests {
             "expected benign 487-byte pattern replacement to allow"
         );
         assert!(
-            t1.elapsed() < std::time::Duration::from_millis(500),
+            t1.elapsed() < dos_budget(),
             "benign pattern replacement took too long: {:?}",
             t1.elapsed()
         );
@@ -2713,7 +2720,7 @@ mod tests {
             "expected 200-arg DP DoS input to fail closed on shared step budget"
         );
         assert!(
-            t2.elapsed() < std::time::Duration::from_millis(500),
+            t2.elapsed() < dos_budget(),
             "200-arg DP DoS took too long: {:?}",
             t2.elapsed()
         );
@@ -2728,7 +2735,7 @@ mod tests {
             "expected cumulative printf output DoS piped to bash to fail closed"
         );
         assert!(
-            t3.elapsed() < std::time::Duration::from_millis(500),
+            t3.elapsed() < dos_budget(),
             "cumulative printf output DoS took too long: {:?}",
             t3.elapsed()
         );
