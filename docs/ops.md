@@ -11,7 +11,7 @@ missions already have those.
 
 | Surface | Account / handle | Lives in | Notes |
 |---|---|---|---|
-| GitHub | `ravidsrk` | [ravidsrk/open-fleet](https://github.com/ravidsrk/open-fleet) | source of truth, Actions (`validate` gates + `negative-control-demo` pinned-demo gate; `alert-on-failure` files a `ci-failure` issue when either fails on `main`), private vulnerability reporting |
+| GitHub | `ravidsrk` | [ravidsrk/open-fleet](https://github.com/ravidsrk/open-fleet) | source of truth, Actions (`validate` gates + `negative-control-demo` pinned-demo gate + `rust-engine` aggregate `rust-gates`; `alert-on-failure` files a `ci-failure` issue when any of the three fails on `main`), private vulnerability reporting |
 | GitHub peer review | `agentsalpha` (designated second maintainer) | [Repository invitations](https://github.com/ravidsrk/open-fleet/invitations) | write invitation `335422854` sent 2026-09-30, never accepted; OpenAI Codex is the second reviewer instead (#595, below); role boundaries below |
 | Claude plugin marketplace | GitHub self-host + buildwithclaude auto-index | [`.claude-plugin/`](../.claude-plugin/plugin.json) | `/plugin marketplace add ravidsrk/open-fleet`; external listing history and submission status are in [distribution](distribution.md) |
 | greptile | removed 2026-10-27 | [greptile.com](https://greptile.com/) | no longer a GitHub check on PRs, a required context on `main`, or part of the review loop; Codex is the second reviewer (#595, below) |
@@ -82,6 +82,11 @@ GitHub Actions (app 15368), and `verdict-gate` from the dedicated app `open-flee
 must be resolved. `pinned-demo` became required on 2026-10-23 so the demo gate the table above
 names actually blocks. `verdict` is no longer required (#594); it still runs as fast feedback.
 `Greptile Review` (app 867647) was required until 2026-10-27, when Greptile was removed.
+`rust-gates` (rust-engine.yml, #811) is the one aggregate context for the Rust engine: it
+always runs, needs every other job of that workflow, and fails unless each succeeded. It is
+not in the required list above; it becomes a required status check only once the owner adds
+it to `main`'s branch protection, after a first green `rust-gates` run on `main`. Until then a
+red `rust-engine` does not block a merge, and `alert-on-failure` files an issue for it on `main`.
 No approving review is required: the owner is the only collaborator, and GitHub does not let an
 author approve their own PR, so requiring one would block every merge.
 
@@ -466,7 +471,8 @@ environment holds.
 
 ## Incident (2 a.m.)
 
-1. A red `validate` or `negative-control-demo` run on `main` files (or updates) an issue labeled
+1. A red `validate`, `negative-control-demo` or `rust-engine` run on `main` files (or updates) an
+   issue labeled
    [`ci-failure`](https://github.com/ravidsrk/open-fleet/issues?q=label%3Aci-failure)
    — that issue is the alert; it arrives through normal issue
    notifications, not the opt-in Actions setting. Open the run it links —
