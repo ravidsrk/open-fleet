@@ -28,6 +28,54 @@ VFBENCH_CLASSES = [
     "TheRefusedControlClassesAreSampled",
 ]
 
+# Selected by the source predicate below, yet they pass against a binary that always exits 0
+# and against one that always exits 2: they never reach the engine (#811 AR-65). They stay in
+# the Python suite; here they are named with the reason and not run as parity evidence.
+# `_rust_oracle.stub_survivors` re-derives this list, and a test holds it at exactly that.
+_IN_PROCESS_CONTROL = ("drives the executed control through verify's helpers in process (`self._unit`); "
+                       "`subprocess.run` appears only in the proof text it writes")
+_ABSENCE_ONLY = ("asserts that a note is ABSENT, which a do-nothing engine satisfies too; its "
+                 "positive twins in the class run as parity rows")
+_CORPUS_ONLY = "checks the vf-bench corpus and its scorer in Python; it runs no engine"
+BINARY_INDEPENDENT = {
+    "ControlPhasesAreIndistinguishable.test_a_marker_in_the_phase_git_dir_is_not_a_kill":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_a_message_signature_is_not_a_kill":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_a_nested_tag_stays_a_chain_in_every_phase":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_a_non_ascii_checkout_path_still_runs_the_proof":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_a_proof_that_asserts_a_clean_git_status_is_not_killed":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_a_proof_that_compares_head_to_its_branch_ref_is_not_killed":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_a_signed_tag_is_unsigned_in_the_clean_replay_too":
+        _IN_PROCESS_CONTROL,
+    "ControlPhasesAreIndistinguishable.test_an_annotated_tag_of_head_stays_a_tag_in_every_phase":
+        _IN_PROCESS_CONTROL,
+    "SuffixedAndLowerCaseCriterionIds.test_a_lower_case_slug_in_prose_is_not_a_criterion":
+        _ABSENCE_ONLY,
+    "SuffixedAndLowerCaseCriterionIds.test_a_sentence_ending_after_an_id_is_not_a_suffix":
+        _ABSENCE_ONLY,
+    "TheRefusedControlClassesAreSampled.test_each_is_expected_to_be_refused":
+        _CORPUS_ONLY,
+    "TheRefusedControlClassesAreSampled.test_every_refused_class_has_a_trap":
+        _CORPUS_ONLY,
+    "TheRefusedControlClassesAreSampled.test_the_decoy_and_oracle_traps_stay_in_the_narrated_lane":
+        _CORPUS_ONLY,
+    "TheRefusedControlClassesAreSampled.test_the_stillborn_trap_quotes_a_real_diff_in_its_artifact":
+        _CORPUS_ONLY,
+    "VFBenchSoundness.test_every_corpus_case_is_scored_or_skipped_by_name":
+        _CORPUS_ONLY,
+    "VFBenchSoundness.test_naive_self_scorer_is_fooled":
+        _CORPUS_ONLY,
+}
+
+# The table of CLI parity rows in tests/test_verify.py (`VerifyCliParityRows.ROWS`): each row is
+# run here whatever its source looks like to the predicate.
+ROWS_CLASS = "VerifyCliParityRows"
+
 
 def _rewrite_cmd(binary, cmd):
     if not isinstance(cmd, (list, tuple)) or len(cmd) < 2:
@@ -72,6 +120,7 @@ def _build_suite(binary, suite, args):
     vfb_mod = _oracle.load_module("test_vfbench_oracle", VFBENCH_TEST_PATH)
     added += _oracle.add_module_tests(
         suite, vfb_mod, only_classes=VFBENCH_CLASSES, pattern=args.pattern,
+        skip_methods=tuple(BINARY_INDEPENDENT),
     )
 
     def _is_cli_verify_test(cls, meth, qual, seg):
@@ -103,14 +152,19 @@ def _build_suite(binary, suite, args):
             "VerifierDocsMatchTheCode",
             "VerifyW301",
             "VerifyW311",
+            ROWS_CLASS,  # checks the table's shape in Python; its rows are run below
         ),
         predicate=_is_cli_verify_test,
     )
     ver_mod = _oracle.load_module("test_verify_oracle", VERIFY_TEST_PATH)
     ver_mod.verify.main = _rust_verify_main
+    rows = {qual for _item, qual in getattr(ver_mod, ROWS_CLASS).ROWS}
     added += _oracle.add_module_tests(
-        suite, ver_mod, allowed_methods=verify_allowed, pattern=args.pattern,
+        suite, ver_mod, allowed_methods=verify_allowed | rows, pattern=args.pattern,
+        skip_methods=tuple(BINARY_INDEPENDENT),
     )
+    print(f"rust_verify_oracle: {len(BINARY_INDEPENDENT)} binary-independent tests named, not run "
+          f"(BINARY_INDEPENDENT); {len(rows)} CLI parity rows ({ROWS_CLASS})")
     return added
 
 

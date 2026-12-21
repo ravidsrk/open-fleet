@@ -2,10 +2,13 @@
 """Shared runner helpers for scripts/rust_*_oracle.py adversarial parity oracles."""
 import argparse
 import ast
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -79,6 +82,42 @@ def add_module_tests(
             suite.addTest(obj(method_name))
             added += 1
     return added
+
+
+class _PassRecorder(unittest.TestResult):
+    """A result that keeps the `Class.method` of every test that passed."""
+
+    def __init__(self):
+        super().__init__()
+        self.passed = set()
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed.add(".".join(test.id().split(".")[-2:]))
+
+
+def stub_survivors(build_suite, args):
+    """The selected tests that pass against a binary that always exits 0 AND against one that
+    always exits 2 (#811 AR-65). Such a test never reached the engine: it is no parity evidence.
+
+    Each stub run builds the oracle's suite afresh and gives the process its `subprocess` back."""
+    passed = []
+    with tempfile.TemporaryDirectory(prefix="of-oracle-stub-") as tmp:
+        for code in (0, 2):
+            stub = Path(tmp) / f"open-fleet-exit-{code}"
+            stub.write_text(f"#!/bin/sh\nexit {code}\n", encoding="utf-8")
+            stub.chmod(0o755)
+            saved_run, saved_popen = subprocess.run, subprocess.Popen
+            try:
+                result = _PassRecorder()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    suite = unittest.TestSuite()
+                    build_suite(stub, suite, args)
+                    suite.run(result)
+            finally:
+                subprocess.run, subprocess.Popen = saved_run, saved_popen
+            passed.append(result.passed)
+    return sorted(passed[0] & passed[1])
 
 
 def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):

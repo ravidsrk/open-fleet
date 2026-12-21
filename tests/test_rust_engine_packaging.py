@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Contract tests for the Wave 1 Rust engine workspace, launcher, and npm packaging."""
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -254,6 +255,42 @@ class RustOracleHarnesses(unittest.TestCase):
 
 
 
+class TheVerifyOracleReachesTheEngineAR65(unittest.TestCase):
+    """#811 AR-65: of the tests the verify parity oracle selected, 16 passed against a binary
+    that always exits 0 AND against one that always exits 2, so they were no parity evidence.
+    They are named in `BINARY_INDEPENDENT` with a reason and not run there; every test the
+    oracle does run must fail against at least one of those stubs."""
+
+    @staticmethod
+    def _load(path):
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_no_test_the_verify_oracle_runs_passes_against_a_binary_that_does_nothing(self):
+        helper = self._load(ROOT / "scripts" / "_rust_oracle.py")
+        oracle = self._load(ROOT / "scripts" / "rust_verify_oracle.py")
+        self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+        self.addCleanup(setattr, subprocess, "run", subprocess.run)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        survivors = helper.stub_survivors(oracle._build_suite, argparse.Namespace(pattern=None))
+        self.assertEqual(survivors, [], "tag each with its reason in BINARY_INDEPENDENT, or make it reach the engine")
+
+    def test_every_binary_independent_test_is_named_with_a_reason_and_still_exists(self):
+        oracle = self._load(ROOT / "scripts" / "rust_verify_oracle.py")
+        sources = (ROOT / "tests" / "test_verify.py").read_text(encoding="utf-8") + \
+            (ROOT / "tests" / "test_vfbench.py").read_text(encoding="utf-8")
+        self.assertTrue(oracle.BINARY_INDEPENDENT)
+        for qual, why in oracle.BINARY_INDEPENDENT.items():
+            with self.subTest(test=qual):
+                cls, meth = qual.split(".")
+                self.assertIn(f"class {cls}(", sources)
+                self.assertIn(f"def {meth}(self", sources)
+                self.assertGreater(len(why.split()), 5)
+
+
 class TheActionManifestStaysValidYamlAR55(unittest.TestCase):
     """#811 AR-55 follow-up: a description gained `yet: build`, a colon and a space inside a
     plain (unquoted) YAML scalar, and the runner refused to load the Action at all. CI has no
@@ -425,3 +462,4 @@ class TheChecksumClaimIsHonestAR59(unittest.TestCase):
         code = [ln for ln in wf.splitlines() if not ln.lstrip().startswith("#")]
         self.assertEqual([ln for ln in code if "--clobber" in ln], [])
         self.assertIn('gh release upload "$TAG_NAME" dist/*', wf)
+
