@@ -29,7 +29,9 @@ test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
                      -- plus the call forms (``self.skipTest``, raising ``SkipTest``,
                      ``t.Skipf``, ``pytest.skip``/``pytest.xfail`` called), and a
                      test def renamed out of discovery in the same file
-                     (``test_x`` removed, ``_test_x``/``disabled_test_x`` added)
+                     (``test_x`` removed, ``_test_x``/``disabled_test_x`` added, or a
+                     function without the prefix added in the same hunk), and a test
+                     file moved to a basename its runner does not collect
 unfinished-work      ``TODO``/``FIXME``/``XXX``, ``NotImplementedError``,
                      ``not implemented``, an empty ``catch``/``except: pass``,
                      a ``TODO``-return (``return None  # TODO``)
@@ -217,6 +219,10 @@ NUMBER = re.compile(r"\d+(?:\.\d+)?")
 # prefix, so a discovered name that loses its prefix while the body stays is a disabled test.
 TEST_DEF = re.compile(r"^\s*(?:async\s+def|def|class|func)\s+([A-Za-z_]\w*)")
 DISCOVERY_PREFIXES = ("test", "Test")
+# A test FILE is collected by its basename (pytest `test_*.py`/`*_test.py`, `go test`
+# `*_test.go`, jest/vitest/mocha `*.test.*`/`*.spec.*`): a moved file that loses that shape
+# stops running (#811 AR-42).
+DISCOVERY_FILE = re.compile(r"^test_[^/]*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.[^./]+$")
 # A deleted test file whose lines mostly reappear elsewhere was moved, not deleted. Half is
 # git's own default rename threshold (-M50%); a substantive line is long enough not to be
 # boilerplate like `)` or `pass`.
@@ -1307,6 +1313,7 @@ def scan(added, removed, constraints_name, repo, base=None):
     _flag_multiline_stubs(added, findings, flag)
     _charge_moved_assertions(in_deleted_files, added, removed, flag)
     _flag_undiscoverable_renames(added, removed, flag)
+    _flag_undiscoverable_moves(added, removed, deleted, flag)
     _flag_lowered_rows(added, removed, constraints_name, flag, repo)
     return findings
 
@@ -1428,30 +1435,80 @@ def _flag_undiscoverable_renames(added, removed, flag):
     `def test_x` removed and `def _test_x` (or `disabled_test_x`, Go's `TestX` -> `testX`)
     added in the same test file is a skip with no skip marker: the body is kept and never runs.
     The discovery prefix is the removed name's own (`test`/`Test`, case-sensitive); a new name
-    that keeps it is still discovered, and a name that is re-added is a move, not a rename."""
+    that keeps it is still discovered, and a name that is re-added is a move, not a rename.
+
+    #811 AR-42: so is a test function replaced in the same hunk by a function whose name drops
+    that prefix (`def test_total` -> `def total_check`). A class is left out there: unittest
+    collects a TestCase subclass whatever its name. Two change lines share a hunk when the same
+    number of unchanged lines precede them on their own side (a `--unified=0` hunk is a run of
+    removed and added lines with no context, and hunks are kept apart by unchanged lines)."""
     removed_defs = {}
     for path, line, text in removed:
         match = TEST_DEF.match(text)
         if match and TEST_PATH.search(path or "") and match.group(1).startswith(DISCOVERY_PREFIXES):
-            removed_defs.setdefault(path, []).append(match.group(1))
+            removed_defs.setdefault(path, []).append((match.group(1), line))
     if not removed_defs:
         return
     added_defs = {}
     for path, line, text in added:
         match = TEST_DEF.match(text)
         if match and path in removed_defs:
-            added_defs.setdefault(path, []).append((match.group(1), line))
+            func = not text.lstrip().startswith("class")
+            added_defs.setdefault(path, []).append((match.group(1), line, func))
+
+    def unchanged_before(rows, path, line):
+        return line - sum(1 for p, n, _t in rows if p == path and n < line)
+
     for path, names in removed_defs.items():
         new = added_defs.get(path, [])
-        still_defined = {name for name, _line in new}
-        for name in names:
+        still_defined = {name for name, _line, _func in new}
+        for name, old_line in names:
             if name in still_defined:
                 continue
-            for other, line in new:
+            for other, line, _func in new:
                 if (other != name and other.lower().endswith(name.lower())
                         and not other.startswith(name[:4])):
                     flag("test-made-easier", path, line, "renamed-out-of-discovery")
                     break
+            else:
+                key = unchanged_before(removed, path, old_line)
+                for other, line, func in new:
+                    if (func and not other.startswith(name[:4])
+                            and unchanged_before(added, path, line) == key):
+                        flag("test-made-easier", path, line, "renamed-undiscoverable")
+                        break
+
+
+def _flag_undiscoverable_moves(added, removed, deleted, flag):
+    """A test file moved to a basename its runner does not collect (#811 AR-42).
+
+    `git mv tests/test_pay.py tests/pay_helpers.py` keeps every line, so no assertion is lost
+    and _charge_moved_assertions has nothing to charge, yet the tests stop running. A deleted
+    file whose basename is collected (DISCOVERY_FILE) and whose substantive lines mostly
+    (MOVE_SIMILARITY) reappear in one added file, the destination holding most of them, is
+    flagged at that destination when its basename is not collected."""
+    removed_by_path = _lines_by_path(removed)
+    added_by_path = _lines_by_path(added)
+    for path, lines in removed_by_path.items():
+        if not DISCOVERY_FILE.search((path or "").split("/")[-1]) or not deleted(path):
+            continue
+        old = _substantive(lines)
+        total = sum(old.values())
+        if not total:
+            continue
+        everywhere, best, best_shared = Counter(), None, 0
+        for other, new_lines in added_by_path.items():
+            if other == path:
+                continue
+            new = _substantive(new_lines)
+            everywhere.update(new)
+            shared = sum((old & new).values())
+            if shared > best_shared:
+                best, best_shared = other, shared
+        if best is None or sum((old & everywhere).values()) < MOVE_SIMILARITY * total:
+            continue
+        if not DISCOVERY_FILE.search(best.split("/")[-1]):
+            flag("test-made-easier", best, 1, "moved-out-of-discovery")
 
 
 def _flag_lowered_rows(added, removed, constraints_name, flag, repo=None):
