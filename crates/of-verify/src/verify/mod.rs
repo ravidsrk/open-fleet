@@ -245,7 +245,7 @@ pub fn artifact_inventory(m: &Value) -> HashMap<String, String> {
                     obj.get("path").and_then(|v| v.as_str()),
                     obj.get("sha256").and_then(|v| v.as_str()),
                 ) {
-                    let norm = d.trim().to_ascii_lowercase();
+                    let norm = py_strip(d).to_ascii_lowercase();
                     let stripped = norm.strip_prefix("sha256:").unwrap_or(&norm).to_string();
                     out.insert(p.to_string(), stripped);
                 }
@@ -2252,7 +2252,7 @@ fn check_provenance(m: &Value) -> Vec<String> {
     let std_s = prov
         .get("standard")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim())
+        .map(py_strip)
         .unwrap_or("");
     if std_s.is_empty() || std_s.eq_ignore_ascii_case("none") {
         return Vec::new();
@@ -2263,7 +2263,7 @@ fn check_provenance(m: &Value) -> Vec<String> {
             !prov
                 .get(*k)
                 .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
+                .map(|s| !py_strip(s).is_empty())
                 .unwrap_or(false)
         })
         .collect();
@@ -4192,6 +4192,38 @@ mod tests {
                      Read ac-2. Then sha256, utf-8, RFC-7519.\n";
         let counted = extract_criterion_ids(prose).expect("ids");
         assert!(hidden_criterion_ids(prose, &counted).is_empty());
+    }
+
+    #[test]
+    fn ar120_provenance_and_digests_strip_information_separators() {
+        // Python's str.strip() removes U+001C..U+001F at the provenance fields and the artifact
+        // digest too; `trim()` did not, so the engines gave different verdicts (AR-120).
+        let full = json!({"standard": "eu-ai-act", "spec_version": "1", "model": "m",
+                          "reviewer": "r", "retention": "90d"});
+        assert!(check_provenance(&json!({ "provenance": full })).is_empty());
+        for (field, blank) in [
+            ("model", "\u{1f}"),
+            ("reviewer", "\u{1c}\u{1d}"),
+            ("retention", " \u{1e} "),
+        ] {
+            let mut prov = full.clone();
+            prov[field] = json!(blank);
+            let errs = check_provenance(&json!({ "provenance": prov }));
+            assert_eq!(errs.len(), 1, "{field}: {errs:?}");
+            assert!(errs[0].contains(&format!("'{field}'")), "{errs:?}");
+        }
+        for standard in ["\u{1c}", "none\u{1d}"] {
+            let m = json!({"provenance": {"standard": standard}});
+            assert!(
+                check_provenance(&m).is_empty(),
+                "{standard:?} claims a standard"
+            );
+        }
+        let m = json!({"artifacts": [{"path": "r.md", "sha256": "sha256:ABC\u{1f}"}]});
+        assert_eq!(
+            artifact_inventory(&m).get("r.md").map(String::as_str),
+            Some("abc")
+        );
     }
 
     #[test]

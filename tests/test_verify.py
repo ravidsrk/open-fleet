@@ -3379,6 +3379,73 @@ class OracleScopeCodeWearingATxtSuffix(RepoCase):
         self.assertNotIn("changes production code", out)
 
 
+class ProvenanceFieldsStripAsPythonDoes(RepoCase):
+    """AR-120 (#811): Python's str.strip() removes U+001C..U+001F, and the Rust engine trimmed only
+    whitespace at the provenance fields and the artifact digest, so the same manifest drew different
+    verdicts. Driven through main() so both engines run it."""
+
+    FULL = {"standard": "eu-ai-act", "spec_version": "1", "model": "m", "reviewer": "r", "retention": "90d"}
+
+    def _argv(self, provenance=None, digest_suffix=""):
+        """argv for a report-only unit (a prose report over base..head) carrying `provenance`, with
+        its report pinned in artifacts[] by a digest that ends in `digest_suffix`. Each call starts
+        from an empty tree on a fresh orphan branch, so subtests share nothing."""
+        self.git("checkout", "-q", "--orphan", f"unit-{next(_SRC_SEQ)}")
+        self.git("rm", "-rfq", "--ignore-unmatch", ".")
+        self.git("clean", "-fdxq")
+        self.write("app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        self.write("docs/report.md", "# what I found\n")
+        head = self.commit("the report")
+        contract = self.src(["AC-1"])
+        digest = self.digest(contract)
+        pin = self.pin(self.artifact("findings\n", "docs/reports/u/findings.md"))
+        pin["sha256"] += digest_suffix
+        m = {"unit": "u", "base_sha": base, "head_sha": head, "criteria": _crit("AC-1"),
+             "contract": {"source": contract, "digest": digest, "criterion_ids": ["AC-1"]},
+             "artifacts": [pin]}
+        if provenance is not None:
+            m["provenance"] = provenance
+        path = self.write("m.json", json.dumps(m))
+        return ["--manifest", path, "--contract-source", contract, "--contract-digest", digest,
+                "--unit-class", "report-only"]
+
+    def test_an_audit_field_of_information_separators_is_missing(self):
+        for field, blank in (("model", "\u001f"), ("reviewer", "\u001c\u001d"), ("retention", " \u001e "),
+                             ("spec_version", None)):
+            with self.subTest(field=field):
+                argv = self._argv({**self.FULL, field: blank} if blank else self.FULL)
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(argv)
+                out = buf.getvalue() + errbuf.getvalue()
+                if blank:
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn("missing audit fields", out)
+                    self.assertIn(repr(field), out)
+                else:  # the control: every field present
+                    self.assertEqual(rc, 0, out)
+
+    def test_a_standard_of_information_separators_claims_nothing(self):
+        for standard in ("\u001c", "none\u001d"):
+            with self.subTest(standard=standard):
+                argv = self._argv({"standard": standard})
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(argv)
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("missing audit fields", out)
+
+    def test_a_pinned_digest_ending_in_a_separator_still_pins(self):
+        argv = self._argv(digest_suffix="\u001f")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(argv)
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 0, out)
+
+
 class EveryBaseSpellingIsTheSameBase(RepoCase):
     """AR-07 (#811): the Action and the MCP tool pass `--base origin/main`. Python prefixed it again
     (`refs/remotes/origin/origin/main`), found no ref and printed `verify: OK` with the ancestry
