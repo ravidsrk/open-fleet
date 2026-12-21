@@ -22,6 +22,14 @@ from open_fleet import find_catalog_root
 
 RISK_LENS_FLAGS = ("SECURITY", "AUTH", "MIGRATIONS", "PERF", "A11Y")
 
+# How long the verify child may run (AR-123, #811). Without the executed negative control it is a
+# few git and gh calls. With it, verify.py runs the bound command three times under its own 600 s
+# timeout each (NC_TIMEOUT_S), so the bound sits above 3 x 600 s: the verifier then times its own
+# run out first, says which, and removes its scratch checkouts. 2100 s is what verify-gate.sh
+# allows the same verifier. solo_review.py uses the same pair.
+VERIFY_TIMEOUT_S = 180
+VERIFY_EXECUTE_NC_TIMEOUT_S = 2100
+
 
 def _run_script(argv: list[str], *, cwd: Path, root: Path, timeout: int = 180) -> dict[str, Any]:
     env = dict(os.environ)
@@ -174,7 +182,8 @@ def run_ci_verify(
             v_cmd.extend(["--provenance", provenance.strip()])
         if github_repo.strip():
             v_cmd.extend(["--repo", github_repo.strip()])
-        vr = _run_script(v_cmd, cwd=target_repo, root=base_root, timeout=180)
+        vr = _run_script(v_cmd, cwd=target_repo, root=base_root,
+                         timeout=VERIFY_EXECUTE_NC_TIMEOUT_S if execute_nc else VERIFY_TIMEOUT_S)
         verify_result = {
             "skipped": False,
             "ok": vr["ok"],
@@ -247,7 +256,7 @@ def render_workflow_snippet(*, base_branch: str = "main", include_manifest: bool
         "jobs:\n"
         "  open-fleet-verify:\n"
         "    runs-on: ubuntu-latest\n"
-        "    timeout-minutes: 15\n"
+        "    timeout-minutes: 40\n"
         "    steps:\n"
         "      - uses: actions/checkout@v4\n"
         "        with:\n"

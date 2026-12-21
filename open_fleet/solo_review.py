@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from open_fleet import find_catalog_root
+from open_fleet.ci_action import VERIFY_EXECUTE_NC_TIMEOUT_S, VERIFY_TIMEOUT_S
 from open_fleet.setup import DETECTED_HARNESS_BINS
 
 SCHEMA_VERSION = "open-fleet-solo-review/v1"
@@ -326,7 +327,12 @@ def run_solo_review(
             cmd.extend(["--transcript-out", transcript_out])
         if transcript_key:
             cmd.extend(["--transcript-key", transcript_key])
-        verify_result = _run_proc(cmd, cwd=target_repo, env=env, timeout=180)
+        verify_result = _run_proc(
+            cmd,
+            cwd=target_repo,
+            env=env,
+            timeout=VERIFY_EXECUTE_NC_TIMEOUT_S if "--execute-nc" in cmd else VERIFY_TIMEOUT_S,
+        )
     elif effective_lighting == "dark-eligible":
         review_mode = "solo-dark-eligible-ready"
 

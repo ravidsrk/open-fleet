@@ -557,6 +557,68 @@ class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
             self.assertIn("native engine only", described.lower(), name)
 
 
+class TestTheVerifyChildOutlastsTheExecutedControlAR123(unittest.TestCase):
+    """AR-123 (#811): with `--execute-nc` the verifier runs the bound command three times under its
+    own NC_TIMEOUT_S each, so the bound on its child must sit above that (2100 s, as verify-gate.sh
+    allows); without it the short 180 s bound stays."""
+
+    NC_TIMEOUT_S = int(next(ln.split("=", 1)[1] for ln in
+                            (ROOT / "runtime" / "scripts" / "verify.py").read_text(encoding="utf-8").splitlines()
+                            if ln.startswith("NC_TIMEOUT_S = ")))
+
+    def _ci_bound(self, **kw):
+        seen = []
+
+        def fake(argv, *, cwd, root, timeout=180):
+            if any(str(a).endswith("verify.py") for a in argv):
+                seen.append(timeout)
+            return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(OF["ci_action"], "_run_script", fake):
+            OF["ci_action"].run_ci_verify(base="HEAD", root=ROOT, repo=ROOT, run_floor_guard=False,
+                                          run_diff_scope=False, manifest="unit.json", **kw)
+        self.assertEqual(len(seen), 1, "the verify leg ran once")
+        return seen[0]
+
+    def _solo_bound(self, **kw):
+        seen = []
+        real = OF["solo_review"]._run_proc
+
+        def spy(argv, *, cwd, env=None, timeout=120):
+            if any(str(a).endswith("verify.py") for a in argv):
+                seen.append(timeout)
+                return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+            return real(argv, cwd=cwd, env=env, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "fix add")
+            with mock.patch.object(OF["solo_review"], "_run_proc", spy):
+                OF["solo_review"].run_solo_review(base=base_sha, root=ROOT, repo=repo, lighting="lit",
+                                                  manifest=str(Path(tmp) / "unit.json"), **kw)
+        self.assertEqual(len(seen), 1, "the verify child ran once")
+        return seen[0]
+
+    def test_ci_check_with_the_executed_control_covers_three_control_runs(self):
+        self.assertGreater(self._ci_bound(execute_nc=True), 3 * self.NC_TIMEOUT_S)
+
+    def test_ci_check_without_the_executed_control_stays_short(self):
+        self.assertEqual(self._ci_bound(), 180)
+
+    def test_solo_review_with_the_executed_control_covers_three_control_runs(self):
+        self.assertGreater(self._solo_bound(nc_command="python3 -m unittest test_calc.py"),
+                           3 * self.NC_TIMEOUT_S)
+
+    def test_solo_review_without_the_executed_control_stays_short(self):
+        self.assertEqual(self._solo_bound(), 180)
+
+    def test_the_generated_job_outlasts_the_verify_child(self):
+        snippet = OF["ci_action"].render_workflow_snippet(base_branch="main", include_manifest=True)
+        minutes = int(snippet.split("timeout-minutes:", 1)[1].split("\n", 1)[0])
+        self.assertGreater(minutes * 60, 3 * self.NC_TIMEOUT_S + 300)
+
+
 class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
     def test_readiness_honest_counts_and_live_cert_check(self):
         rep = OF["readiness"].readiness_report(ROOT, run_cert_check=True)
