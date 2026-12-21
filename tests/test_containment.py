@@ -6,10 +6,13 @@ it (macOS's `ps -E`), the strong probe must refuse. Run on macOS and in a Linux 
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import importlib.util
 import inspect
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -131,6 +134,84 @@ class AProcessWhoseMainThreadExitedStillRuns(unittest.TestCase):
                             "its environment was not read from the thread that still runs")
         else:  # macOS: the main thread's exit leaves no zombie row, so the plain listing applies
             self.assertIsNone(proc.poll())
+
+
+# What the kernel answers for /proc/<pid>/task when that process has gone since /proc was listed:
+# ENOENT once it is reaped (here: between pathlib's is_dir and its scandir), ESRCH when it goes
+# while the path itself is walked (any call; the first is the stat behind is_dir).
+GONE_SINCE_LISTED = {"reaped before its threads were listed": (errno.ENOENT, ("scandir", "listdir")),
+                     "reaped while its path was walked": (errno.ESRCH, ("stat", "scandir", "listdir"))}
+
+
+@contextlib.contextmanager
+def thread_directories_vanish(number, calls):
+    """Every /proc/<pid>/task answers errno `number` to the named `os` calls (ENOENT or ESRCH: a
+    process that has gone since the listing). Every other path is read for real."""
+    def answering(real):
+        def call(path=".", *args, **kwargs):
+            name = os.fspath(path) if isinstance(path, os.PathLike) else path
+            if isinstance(name, str) and re.fullmatch(r"/proc/\d+/task", name):
+                raise OSError(number, os.strerror(number), name)
+            return real(path, *args, **kwargs)
+        return call
+    with contextlib.ExitStack() as stack:
+        for name in calls:
+            stack.enter_context(mock.patch.object(os, name, answering(getattr(os, name))))
+        yield
+
+
+class AProcessThatGoesMidScanNeverFailsTheTable(Detached):
+    """A process can be reaped between the listing of /proc and the reading of its threads. That
+    is one process gone, never a table that cannot be read: a sweep with nothing left to end said
+    "not vouched" for it, in one shot, and a WIP-curve run stopped orphan-alive (CI job
+    `floor (3.11, 6)` at 7ca9fd62). pathlib's glob lets the ENOENT out on Python 3.11 and the ESRCH
+    out on 3.11 and 3.12. Off Linux the table comes from `ps` and no thread directory is ever
+    listed, so the same assertions hold there."""
+
+    def test_the_table_is_read_and_a_sweep_with_nothing_to_end_vouches(self):
+        for how, (number, calls) in GONE_SINCE_LISTED.items():
+            with self.subTest(how), thread_directories_vanish(number, calls):
+                table = containment.process_table()
+                # assertTrue, not assertIn: a failure must not print every process's environment.
+                self.assertTrue(os.getpid() in table, "this process is missing from the table")
+                self.assertTrue(containment.sweep(tag=secrets.token_hex(16)),
+                                "nothing carries the marker, yet the sweep did not vouch")
+
+    def test_a_live_marked_process_is_still_found_and_swept(self):
+        for how, (number, calls) in GONE_SINCE_LISTED.items():
+            tag, pid = self.detached([sys.executable, "-c", "import time; time.sleep(60)"])
+            with self.subTest(how), thread_directories_vanish(number, calls):
+                self.assertIn(pid, containment.call_processes(containment.process_table(), tag=tag),
+                              "a live process carrying the marker read as gone")
+                self.assertTrue(containment.sweep(tag=tag))
+                self.assertTrue(gone(pid), "the swept process lives")
+
+
+class AThreadDirectoryThatCannotBeReadStillFailsTheScan(unittest.TestCase):
+    """Gone is one thing, unreadable another. A process whose main thread exited shows its marker
+    only through a thread, so a thread directory that cannot be listed for a reason that is not
+    "it has gone" (here: no descriptor left) hides a live process: the sweep must not vouch."""
+
+    def test_a_live_process_whose_threads_cannot_be_listed_is_never_vouched_for(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        marker = Path(tmp.name) / "tick"
+        tag = secrets.token_hex(16)
+        proc = subprocess.Popen([sys.executable, str(MAIN_THREAD_EXITS), str(marker)],
+                                env=dict(os.environ, **{containment.CALL_MARKER: tag}), start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (os.killpg(proc.pid, 9), proc.wait()))
+        deadline = time.monotonic() + 10
+        while not (main_thread_has_exited(proc.pid) and marker.exists()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(main_thread_has_exited(proc.pid), "the main thread never exited")
+        with thread_directories_vanish(errno.EMFILE, ("scandir", "listdir")):
+            vouched = containment.sweep(tag=tag)
+        if os.path.exists("/proc/self/stat"):  # Linux: the marker is behind the unreadable directory
+            self.assertFalse(vouched, "a sweep that could not list a live process's threads vouched")
+        else:  # macOS: `ps` lists the process itself, so the sweep finds it and ends it
+            self.assertTrue(vouched)
+            self.assertTrue(gone(proc.pid), "the swept process lives")
 
 
 class TheProbeAndTheSweepFailClosed(unittest.TestCase):

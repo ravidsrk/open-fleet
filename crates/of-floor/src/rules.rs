@@ -97,15 +97,9 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
     LIST.get_or_init(|| {
         vec![
             (
+                // `mark.` alone too: `from pytest import mark` (#811 AR-43).
                 "pytest-skip",
-                Regex::new(concat!(
-                    r"@?pyt",
-                    r"est\.mark\.(sk",
-                    "ip|sk",
-                    "ipif|xf",
-                    "ail)"
-                ))
-                .expect("regex"),
+                Regex::new(concat!(r"\bmark\.(sk", "ip|sk", "ipif|xf", "ail)")).expect("regex"),
             ),
             (
                 "unittest-skip",
@@ -125,11 +119,15 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "decorator-skip",
+                // The bare imported unittest decorators too (#811 AR-43).
                 Regex::new(concat!(
                     r"^\s*@(sk",
                     "ip|Sk",
                     "ip|Ig",
-                    "nore|Disabled)",
+                    "nore|Disabled|sk",
+                    "ipIf|sk",
+                    "ipUnless|expected",
+                    "Failure)",
                     r"\b"
                 ))
                 .expect("regex"),
@@ -155,7 +153,32 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
                 "junit-ignore",
                 Regex::new(concat!(r"@(Ig", r"nore|Disabled)\b")).expect("regex"),
             ),
+            // A module skipped at import, and conftest's collection deny-lists (#811 AR-43).
+            (
+                "importorskip",
+                Regex::new(concat!(r"\bimportor", r"skip\s*\(")).expect("regex"),
+            ),
+            (
+                "collect-ignore",
+                Regex::new(concat!(r"\bcollect_", r"ignore(?:_glob)?\b")).expect("regex"),
+            ),
         ]
+    })
+}
+
+/// Pytest config files, where a deselect or ignore option drops tests (#811 AR-43).
+pub const PYTEST_CONFIG_FILES: &[&str] = &[
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+];
+
+pub fn pytest_deselect_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(r"--de", r"select\b|--ig", r"nore(?:-glob)?=")).expect("regex")
     })
 }
 
@@ -240,10 +263,33 @@ pub fn assertions_re() -> &'static Regex {
             r"ect\s*\(|\bsho",
             r"uld\b|self\.ass",
             r"ert|\bt\.Err",
-            "or)"
+            // #811 AR-40: JUnit/xUnit `assertEquals(`, Go `t.Fatalf(`/`require.Equal(`, the
+            // pytest helpers and mock `.assert_called...(`.
+            r"or|\bass",
+            r"ert[A-Z]\w*\s*\(|\b[tb]\.(?:Error|Fatal|Fail)\w*\s*\(|\b(?:require|ass",
+            r"ert)\.\w+\s*\(|\bpytest\.(?:raises|warns|approx)\b|\.ass",
+            r"ert_\w+\s*\()"
         ))
         .expect("regex")
     })
+}
+
+/// An assertion macro, the form a Rust unit test asserts with (#811 AR-40).
+pub fn rust_assert_macro_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"\b(?:debug_)?ass",
+            r"ert(?:_eq|_ne|_matches)?\s*!"
+        ))
+        .expect("regex")
+    })
+}
+
+/// The line that opens a Rust unit-test module in a source file (#811 AR-40).
+pub fn cfg_test_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\b").expect("regex"))
 }
 
 pub fn test_path_re() -> &'static Regex {
@@ -268,6 +314,29 @@ pub fn test_def_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^\s*(?:async\s+def|def|class|func)\s+([A-Za-z_]\w*)").expect("regex")
+    })
+}
+
+/// A bare `return` (or `return None`), alone or after `if ...:` on the same line (#811 AR-44).
+pub fn early_return_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:if\b[^#]*:\s*)?return(?:\s+None)?\s*(?:#.*)?$").expect("regex")
+    })
+}
+
+/// A Python function definition and its name (#811 AR-44).
+pub fn func_def_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*(?:async\s+def|def)\s+([A-Za-z_]\w*)").expect("regex"))
+}
+
+/// A test file's basename as its runner collects it (#811 AR-42): pytest `test_*.py` and
+/// `*_test.py`, `go test` `*_test.go`, jest/vitest/mocha `*.test.*` and `*.spec.*`.
+pub fn discovery_file_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^test_[^/]*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.[^./]+$").expect("regex")
     })
 }
 

@@ -2216,5 +2216,25 @@ class TheWorkerWrappersDocumentEveryParameter(unittest.TestCase):
                     self.assertIn("help", [kw.arg for kw in call.keywords])
 
 
+
+class NoSingleUseFloorWaiverOutlivesItsChange(unittest.TestCase):
+    """#811 AR-47: a floor waiver granted for one change ("for #729 only") is retired once that
+    change lands; left standing, it waives the same rule on that path for every later change.
+    A waiver may stand on main before the change that uses it, so only the single-use ones are
+    held to this: their own `why` says the grant is for one change."""
+
+    def test_no_single_use_floor_waiver_still_grants(self):
+        spec = importlib.util.spec_from_file_location(
+            "decisions_ar47", ROOT / "runtime" / "scripts" / "decisions.py")
+        decisions = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(decisions)
+        records = decisions.read_lines(ROOT / "docs" / "DECISIONS.md")
+        live = decisions.active(decisions.standing(records))
+        single_use = [r["id"] for r in live
+                      if r["id"].startswith("floor-waiver:") and r.get("class") == "one-way"
+                      and r["answer"].strip().lower() == "allow"
+                      and re.search(r"\bonly\b", r.get("why", ""), re.IGNORECASE)]
+        self.assertEqual(single_use, [], "retire each with decisions.py append --answer superseded")
+
 if __name__ == "__main__":
     unittest.main()

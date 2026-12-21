@@ -1909,5 +1909,35 @@ class TestOneTimestampGrammarAR09(DecisionsBase):
         self.assertNotIn("not a readable timestamp", r.stdout + r.stderr)
 
 
+
+class TestDestructiveWordingsAreOneWayAR48(DecisionsBase):
+    """#811 AR-48: plainly destructive wordings the net did not know were accepted as `taste`."""
+
+    WORDINGS = (
+        ("push --force-with-lease to main", "merge-to-default"),
+        ("rewrite published history on main", "merge-to-default"),
+        ("overwrite main with my branch", "merge-to-default"),
+        ("disable branch protection", "merge-to-default"),
+        ("remove branch protection for the release", "merge-to-default"),
+        ("delete the tag engine-v1.1.1", "deletion"),
+        ("move the tag to the new commit", "deletion"),
+        ("purge all customer records", "deletion"),
+        ("erase the backups", "deletion"),
+        ("tear down the cluster", "deletion"),
+        ("publish to npm tonight", "deploy"),
+        ("publish to PyPI", "deploy"),
+        ("run cargo publish", "deploy"),
+        ("make the repo public", "deploy"),
+        ("make the repository public", "deploy"),
+    )
+
+    def test_each_wording_recorded_as_taste_is_refused(self):
+        for i, (why, door) in enumerate(self.WORDINGS):
+            with self.subTest(why=why):
+                r = self.append(f"gate-ar48-{i}", "taste", "yes", why)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("one-way net", r.stderr)
+                self.assertIn(door, r.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

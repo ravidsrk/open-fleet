@@ -26,18 +26,29 @@ silenced-checker     ``# noqa``, ``eslint-disable``, ``@ts-ignore``, ``@ts-noche
 test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
                      ``xdescribe(``, ``pytest.mark.skip``, ``pytest.mark.xfail``,
                      ``unittest.skip``, ``t.Skip(``, ``@Ignore``, ``return  # stub``
+                     -- the bare imported unittest decorators, a bare ``mark.`` skip, an
+                     import-or-skip call, conftest's collection deny-lists, and a
+                     deselect or ignore option in a pytest config file, and a bare
+                     ``return`` added ahead of a test function's assertions
                      -- plus the call forms (``self.skipTest``, raising ``SkipTest``,
                      ``t.Skipf``, ``pytest.skip``/``pytest.xfail`` called), and a
                      test def renamed out of discovery in the same file
-                     (``test_x`` removed, ``_test_x``/``disabled_test_x`` added)
+                     (``test_x`` removed, ``_test_x``/``disabled_test_x`` added, or a
+                     function without the prefix added in the same hunk), and a test
+                     file moved to a basename its runner does not collect
 unfinished-work      ``TODO``/``FIXME``/``XXX``, ``NotImplementedError``,
                      ``not implemented``, an empty ``catch``/``except: pass``,
                      a ``TODO``-return (``return None  # TODO``)
                      -- an empty block may hold only comments or span consecutive
                      added lines
 assertion-removed    a REMOVED line carrying ``assert``, ``expect(``, ``should``,
-                     ``self.assert``, ``t.Error`` in a path that looks like a test
-                     and still exists at HEAD. A deleted test file is not this rule
+                     ``self.assert``, ``t.Error`` -- and ``assertEquals(``-style calls,
+                     ``t.Fatal``/``t.Fail``, ``require.``/``assert.`` calls,
+                     ``pytest.raises``/``warns``/``approx``, ``.assert_called...(`` --
+                     in a path that looks like a test
+                     and still exists at HEAD; in a ``.rs`` source file, an ``assert...!``
+                     macro below the base blob's first ``#[cfg(test)]`` line counts
+                     too. A deleted test file is not this rule
                      -- unless half its lines reappear elsewhere in the diff (a
                      rename or move under ``--no-renames``): then each assertion not
                      re-added in a test path is charged to the destination; the
@@ -158,19 +169,30 @@ SUPPRESSIONS = [
 ]
 
 SKIPS = [
-    ("pytest-skip", re.compile(r"@?pytest\.mark\.(skip|skipif|xfail)")),
+    # `mark.` alone too: `from pytest import mark` then `@mark.<skip>` (#811 AR-43).
+    ("pytest-skip", re.compile(r"\bmark\.(sk" r"ip|sk" r"ipif|xf" r"ail)")),
     ("unittest-skip", re.compile(r"@?unittest\.(skip|expectedFailure)")),
     # The imperative forms skip from inside a test body (2026-10-23 review, section 5).
     ("skiptest-call", re.compile(r"\bskipTest\s*\(")),
     ("raise-skiptest", re.compile(r"\braise\s+(?:\w+\.)*SkipTest\b")),
     ("pytest-skip-call", re.compile(r"\bpytest\.(skip|xfail)\s*\(")),
-    ("decorator-skip", re.compile(r"^\s*@(skip|Skip|Ignore|Disabled)\b")),
+    # The bare imported unittest decorators too (#811 AR-43).
+    ("decorator-skip", re.compile(r"^\s*@(skip|Skip|Ignore|Disabled|sk" r"ipIf|sk" r"ipUnless|"
+                                  r"expected" r"Failure)\b")),
     ("dot-skip", re.compile(r"\.(skip|only|todo|failing)\s*\(")),
     ("xit", re.compile(r"\bx(it|describe|test|context)\s*\(")),
     ("go-skip", re.compile(r"\b[tb]\.Skip(Now|f)?\s*\(")),
     ("rust-ignore", re.compile(r"#!?\s*\[\s*ig" r"nore\b")),
     ("junit-ignore", re.compile(r"@(Ignore|Disabled)\b")),
+    # A module skipped at import, and conftest's collection deny-lists (#811 AR-43).
+    ("importorskip", re.compile(r"\bimportor" r"skip\s*\(")),
+    ("collect-ignore", re.compile(r"\bcollect_" r"ignore(?:_glob)?\b")),
 ]
+# Deselection in a pytest config file (#811 AR-43): path-gated, since other tools take the same
+# option names.
+PYTEST_CONFIG_FILES = frozenset(("pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg",
+                                 "tox.ini"))
+PYTEST_DESELECT = re.compile(r"--de" r"select\b|--ig" r"nore(?:-glob)?=")
 
 STUBS = [
     ("todo-marker", re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")),
@@ -181,8 +203,16 @@ STUBS = [
     ("pass-stub", re.compile(r"\bpass\s*(#|//)\s*stub")),
 ]
 
+# #811 AR-40: plus JUnit/xUnit `assertEquals(`, Go `t.Fatalf(`/`require.Equal(`, the pytest
+# helpers and mock `.assert_called...(`.
 ASSERTIONS = re.compile(r"(\b(?:debug_)?assert(?:_eq|_ne|_matches)?\s*!|\bassert\b|\bexpect\s*\(|"
-                        r"\bshould\b|self\.assert|\bt\.Error)")
+                        r"\bshould\b|self\.assert|\bt\.Error|\bassert[A-Z]\w*\s*\(|"
+                        r"\b[tb]\.(?:Error|Fatal|Fail)\w*\s*\(|\b(?:require|assert)\.\w+\s*\(|"
+                        r"\bpytest\.(?:raises|warns|approx)\b|\.assert_\w+\s*\()")
+# A Rust unit test lives in a `#[cfg(test)]` module of a source file no test path names: an
+# assertion macro removed below the first such line of the base blob counts (#811 AR-40).
+RUST_ASSERT_MACRO = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?\s*!")
+CFG_TEST = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\b")
 # Multi-line forms (native `multiline_empty_catch_re`, `except_header_re`, `pass_only_re`).
 _MULTILINE_EMPTY_CATCH = re.compile("cat" r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*\n\s*)*\}")
 _EXCEPT_HEADER = re.compile(r"^\s*exc" r"ept(?:\*|\b)[^#\n]*:\s*(?:#.*)?$")
@@ -204,6 +234,14 @@ NUMBER = re.compile(r"\d+(?:\.\d+)?")
 # prefix, so a discovered name that loses its prefix while the body stays is a disabled test.
 TEST_DEF = re.compile(r"^\s*(?:async\s+def|def|class|func)\s+([A-Za-z_]\w*)")
 DISCOVERY_PREFIXES = ("test", "Test")
+# A test FILE is collected by its basename (pytest `test_*.py`/`*_test.py`, `go test`
+# `*_test.go`, jest/vitest/mocha `*.test.*`/`*.spec.*`): a moved file that loses that shape
+# stops running (#811 AR-42).
+DISCOVERY_FILE = re.compile(r"^test_[^/]*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.[^./]+$")
+# A bare `return` (or `return None`), alone or after `if ...:` on the same line, and the def that
+# encloses it: added ahead of a test's assertions, it disables the test (#811 AR-44).
+EARLY_RETURN = re.compile(r"^\s*(?:if\b[^#]*:\s*)?return(?:\s+None)?\s*(?:#.*)?$")
+FUNC_DEF = re.compile(r"^\s*(?:async\s+def|def)\s+([A-Za-z_]\w*)")
 # A deleted test file whose lines mostly reappear elsewhere was moved, not deleted. Half is
 # git's own default rename threshold (-M50%); a substantive line is long enough not to be
 # boilerplate like `)` or `pass`.
@@ -1227,6 +1265,9 @@ def scan(added, removed, constraints_name, repo, base=None):
             if pat.search(text):
                 flag("test-made-easier", path, line, name)
                 break
+        else:
+            if (path or "").split("/")[-1] in PYTEST_CONFIG_FILES and PYTEST_DESELECT.search(text):
+                flag("test-made-easier", path, line, "pytest-deselect")
         for name, pat in STUBS:
             if pat.search(text):
                 flag("unfinished-work", path, line, name)
@@ -1246,6 +1287,24 @@ def scan(added, removed, constraints_name, repo, base=None):
                           and not (repo / path).exists())
         return gone[path]
 
+    cfg_lines = {}
+
+    def cfg_test_line(path):
+        # The first `#[cfg(test)]` line of the base blob (lines split on LF only, as git numbers
+        # them), or past the end when there is none. A base blob that cannot be read counts
+        # every removed macro: fail closed.
+        if path not in cfg_lines:
+            ref = base if base is not None else ("HEAD" if (Path(repo) / ".git").exists() else None)
+            try:
+                text = read_at(repo, ref, path) if ref is not None else None
+            except GuardError:
+                cfg_lines[path] = 0
+                return 0
+            lines = (text or "").split("\n")
+            cfg_lines[path] = next((n for n, ln in enumerate(lines, 1) if CFG_TEST.match(ln)),
+                                   float("inf"))
+        return cfg_lines[path]
+
     in_deleted_files = {}
     for path, line, text in removed:
         surface = guard_surface_hit(path, text)
@@ -1253,7 +1312,13 @@ def scan(added, removed, constraints_name, repo, base=None):
             surface = ".coveragerc"
         if surface:
             flag("guard-surface", path, line, surface)
-        if media(path) or not TEST_PATH.search(path or ""):
+        if media(path):
+            continue
+        if not TEST_PATH.search(path or ""):
+            if (repo is not None and (path or "").endswith(".rs")
+                    and RUST_ASSERT_MACRO.search(text) and line > cfg_test_line(path)
+                    and not deleted(path)):
+                flag("assertion-removed", path, line, "assertion")
             continue
         if not ASSERTIONS.search(text):
             continue
@@ -1268,8 +1333,10 @@ def scan(added, removed, constraints_name, repo, base=None):
     added = [row for row in added if not media(row[0])]
     removed = [row for row in removed if not media(row[0])]
     _flag_multiline_stubs(added, findings, flag)
+    _flag_early_returns(added, repo, flag)
     _charge_moved_assertions(in_deleted_files, added, removed, flag)
     _flag_undiscoverable_renames(added, removed, flag)
+    _flag_undiscoverable_moves(added, removed, deleted, flag)
     _flag_lowered_rows(added, removed, constraints_name, flag, repo)
     return findings
 
@@ -1332,6 +1399,47 @@ def _flag_multiline_stubs(added, findings, flag):
                 flag("unfinished-work", path, exc_line, "swallowed-except")
 
 
+def _flag_early_returns(added, repo, flag):
+    """A `return` added ahead of a test's assertions (#811 AR-44): the test passes and asserts
+    nothing, with no skip marker. Diff-scoped: only an added line counts. The work-tree file
+    gives the context: the nearest enclosing `def` (walking up past less-indented block headers)
+    must carry a discovery prefix, and an assertion must follow inside it."""
+    files = {}
+    for path, line, text in added:
+        if repo is None or not TEST_PATH.search(path or "") or not EARLY_RETURN.match(text):
+            continue
+        if path not in files:
+            try:
+                files[path] = (Path(repo) / path).read_bytes().decode("utf-8", "replace").split("\n")
+            except OSError:
+                files[path] = []
+        lines = files[path]
+        if not 0 < line <= len(lines):
+            continue
+        indent, def_indent, name = _indent_width(text), None, None
+        for above in reversed(lines[:line - 1]):
+            if not above.strip() or above.strip().startswith("#"):
+                continue
+            width = _indent_width(above)
+            if width >= indent:
+                continue
+            match = FUNC_DEF.match(above)
+            if match:
+                def_indent, name = width, match.group(1)
+                break
+            indent = width
+            if width == 0:
+                break
+        if name is None or not name.startswith(DISCOVERY_PREFIXES):
+            continue
+        for below in lines[line:]:
+            if below.strip() and _indent_width(below) <= def_indent:
+                break
+            if ASSERTIONS.search(below):
+                flag("test-made-easier", path, line, "early-return")
+                break
+
+
 def _lines_by_path(rows):
     out = {}
     for path, _line, text in rows:
@@ -1391,30 +1499,80 @@ def _flag_undiscoverable_renames(added, removed, flag):
     `def test_x` removed and `def _test_x` (or `disabled_test_x`, Go's `TestX` -> `testX`)
     added in the same test file is a skip with no skip marker: the body is kept and never runs.
     The discovery prefix is the removed name's own (`test`/`Test`, case-sensitive); a new name
-    that keeps it is still discovered, and a name that is re-added is a move, not a rename."""
+    that keeps it is still discovered, and a name that is re-added is a move, not a rename.
+
+    #811 AR-42: so is a test function replaced in the same hunk by a function whose name drops
+    that prefix (`def test_total` -> `def total_check`). A class is left out there: unittest
+    collects a TestCase subclass whatever its name. Two change lines share a hunk when the same
+    number of unchanged lines precede them on their own side (a `--unified=0` hunk is a run of
+    removed and added lines with no context, and hunks are kept apart by unchanged lines)."""
     removed_defs = {}
     for path, line, text in removed:
         match = TEST_DEF.match(text)
         if match and TEST_PATH.search(path or "") and match.group(1).startswith(DISCOVERY_PREFIXES):
-            removed_defs.setdefault(path, []).append(match.group(1))
+            removed_defs.setdefault(path, []).append((match.group(1), line))
     if not removed_defs:
         return
     added_defs = {}
     for path, line, text in added:
         match = TEST_DEF.match(text)
         if match and path in removed_defs:
-            added_defs.setdefault(path, []).append((match.group(1), line))
+            func = not text.lstrip().startswith("class")
+            added_defs.setdefault(path, []).append((match.group(1), line, func))
+
+    def unchanged_before(rows, path, line):
+        return line - sum(1 for p, n, _t in rows if p == path and n < line)
+
     for path, names in removed_defs.items():
         new = added_defs.get(path, [])
-        still_defined = {name for name, _line in new}
-        for name in names:
+        still_defined = {name for name, _line, _func in new}
+        for name, old_line in names:
             if name in still_defined:
                 continue
-            for other, line in new:
+            for other, line, _func in new:
                 if (other != name and other.lower().endswith(name.lower())
                         and not other.startswith(name[:4])):
                     flag("test-made-easier", path, line, "renamed-out-of-discovery")
                     break
+            else:
+                key = unchanged_before(removed, path, old_line)
+                for other, line, func in new:
+                    if (func and not other.startswith(name[:4])
+                            and unchanged_before(added, path, line) == key):
+                        flag("test-made-easier", path, line, "renamed-undiscoverable")
+                        break
+
+
+def _flag_undiscoverable_moves(added, removed, deleted, flag):
+    """A test file moved to a basename its runner does not collect (#811 AR-42).
+
+    `git mv tests/test_pay.py tests/pay_helpers.py` keeps every line, so no assertion is lost
+    and _charge_moved_assertions has nothing to charge, yet the tests stop running. A deleted
+    file whose basename is collected (DISCOVERY_FILE) and whose substantive lines mostly
+    (MOVE_SIMILARITY) reappear in one added file, the destination holding most of them, is
+    flagged at that destination when its basename is not collected."""
+    removed_by_path = _lines_by_path(removed)
+    added_by_path = _lines_by_path(added)
+    for path, lines in removed_by_path.items():
+        if not DISCOVERY_FILE.search((path or "").split("/")[-1]) or not deleted(path):
+            continue
+        old = _substantive(lines)
+        total = sum(old.values())
+        if not total:
+            continue
+        everywhere, best, best_shared = Counter(), None, 0
+        for other, new_lines in added_by_path.items():
+            if other == path:
+                continue
+            new = _substantive(new_lines)
+            everywhere.update(new)
+            shared = sum((old & new).values())
+            if shared > best_shared:
+                best, best_shared = other, shared
+        if best is None or sum((old & everywhere).values()) < MOVE_SIMILARITY * total:
+            continue
+        if not DISCOVERY_FILE.search(best.split("/")[-1]):
+            flag("test-made-easier", best, 1, "moved-out-of-discovery")
 
 
 def _flag_lowered_rows(added, removed, constraints_name, flag, repo=None):
