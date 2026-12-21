@@ -475,6 +475,73 @@ class TestLoosenedTolerancesAR10(FloorGuardBase):
         r = self._move("line >= 0%", "line >= 80%")
         self.assertEqual(r.returncode, 0, r.stderr)
 
+
+class TestNativeFormsInTheReferenceGuardAR11(FloorGuardBase):
+    """#811 AR-11: ten bar-lowering forms the native floor flagged were clean in the reference
+    floor, the one CI runs. Trigger tokens are split so this file never trips them."""
+
+    NQ = "no" + "qa"
+    AL = "al" + "low"
+    IG = "ig" + "nore"
+    RS_IT = "use x::add;\n#[test]\nfn it_adds() {\n    assert_eq!(add(1, 2), 3);\n}\n"
+
+    def _change(self, path, base, after):
+        write(self.repo, path, base)
+        self.commit("base")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, path, after)
+        self.commit("change")
+        return run_guard(self.repo, "--base", "main")
+
+    def _assert_flags(self, r, rule, detail):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, rf"\[{rule}\] \S+:\d+ \({detail}\)")
+
+    def test_an_upper_case_noqa_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "x = 1\nimport os  # " + self.NQ.upper() + "\n")
+        self._assert_flags(r, "silenced-checker", "noqa")
+
+    def test_a_file_level_ruff_noqa_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "# ruff: " + self.NQ + "\nx = 1\n")
+        self._assert_flags(r, "silenced-checker", "noqa")
+
+    def test_a_file_level_flake8_noqa_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "# flake8: " + self.NQ + "\nx = 1\n")
+        self._assert_flags(r, "silenced-checker", "noqa")
+
+    def test_an_inner_rust_allow_attribute_is_flagged(self):
+        r = self._change("src/lib.rs", "pub fn f() {}\n", "#![" + self.AL + "(warnings)]\npub fn f() {}\n")
+        self._assert_flags(r, "silenced-checker", "rust-allow")
+
+    def test_a_spaced_rust_allow_attribute_is_flagged(self):
+        r = self._change("src/lib.rs", "pub fn f() {}\n", "#[ " + self.AL + "(unused) ]\npub fn f() {}\n")
+        self._assert_flags(r, "silenced-checker", "rust-allow")
+
+    def test_a_two_line_swallowed_except_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n",
+                         "x = 1\ndef f():\n    try:\n        g()\n    except Exception:\n        pa"
+                         + "ss\n")
+        self._assert_flags(r, "unfinished-work", "swallowed-except")
+
+    def test_a_comment_only_catch_is_flagged(self):
+        r = self._change("web/a.js", "try { risky() } catch (e) { handle(e) }\n",
+                         "try { risky() } cat" + "ch (e) { /* " + self.IG + " */ }\n")
+        self._assert_flags(r, "unfinished-work", "empty-catch")
+
+    def test_a_spaced_rust_ignore_attribute_is_flagged(self):
+        r = self._change("crates/x/tests/it.rs", self.RS_IT,
+                         self.RS_IT.replace("#[test]\n", "#[test]\n#[ " + self.IG + " ]\n"))
+        self._assert_flags(r, "test-made-easier", "rust-ignore")
+
+    def test_a_lower_case_stub_return_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "x = 1\ndef h():\n    return None  # to" + "do\n")
+        self._assert_flags(r, "unfinished-work", "stub-return")
+
+    def test_a_deleted_rust_assert_macro_is_flagged(self):
+        r = self._change("crates/x/tests/it.rs", self.RS_IT,
+                         self.RS_IT.replace("    assert_eq!(add(1, 2), 3);\n", "    add(1, 2);\n"))
+        self._assert_flags(r, "assertion-removed", "assertion")
+
 class TestUntrackedAndWaivers(FloorGuardBase):
     def test_untracked_file_is_in_scope(self):
         write(self.repo, "src/new.py", "value = 1  # noqa\n")
