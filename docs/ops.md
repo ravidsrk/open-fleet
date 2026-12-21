@@ -11,7 +11,7 @@ missions already have those.
 
 | Surface | Account / handle | Lives in | Notes |
 |---|---|---|---|
-| GitHub | `ravidsrk` | [ravidsrk/open-fleet](https://github.com/ravidsrk/open-fleet) | source of truth, Actions (`validate` gates + `negative-control-demo` pinned-demo gate; `alert-on-failure` files a `ci-failure` issue when either fails on `main`), private vulnerability reporting |
+| GitHub | `ravidsrk` | [ravidsrk/open-fleet](https://github.com/ravidsrk/open-fleet) | source of truth, Actions (`validate` gates + `negative-control-demo` pinned-demo gate + `rust-engine` aggregate `rust-gates`; `alert-on-failure` files a `ci-failure` issue when any of the three fails on `main`), private vulnerability reporting |
 | GitHub peer review | `agentsalpha` (designated second maintainer) | [Repository invitations](https://github.com/ravidsrk/open-fleet/invitations) | write invitation `335422854` sent 2026-09-30, never accepted; OpenAI Codex is the second reviewer instead (#595, below); role boundaries below |
 | Claude plugin marketplace | GitHub self-host + buildwithclaude auto-index | [`.claude-plugin/`](../.claude-plugin/plugin.json) | `/plugin marketplace add ravidsrk/open-fleet`; external listing history and submission status are in [distribution](distribution.md) |
 | greptile | removed 2026-10-27 | [greptile.com](https://greptile.com/) | no longer a GitHub check on PRs, a required context on `main`, or part of the review loop; Codex is the second reviewer (#595, below) |
@@ -82,6 +82,11 @@ GitHub Actions (app 15368), and `verdict-gate` from the dedicated app `open-flee
 must be resolved. `pinned-demo` became required on 2026-10-23 so the demo gate the table above
 names actually blocks. `verdict` is no longer required (#594); it still runs as fast feedback.
 `Greptile Review` (app 867647) was required until 2026-10-27, when Greptile was removed.
+`rust-gates` (rust-engine.yml, #811) is the one aggregate context for the Rust engine: it
+always runs, needs every other job of that workflow, and fails unless each succeeded. It is
+not in the required list above; it becomes a required status check only once the owner adds
+it to `main`'s branch protection, after a first green `rust-gates` run on `main`. Until then a
+red `rust-engine` does not block a merge, and `alert-on-failure` files an issue for it on `main`.
 No approving review is required: the owner is the only collaborator, and GitHub does not let an
 author approve their own PR, so requiring one would block every merge.
 
@@ -464,9 +469,21 @@ writer's own branch workflow can request a `contents: write` run token and push 
 directly; closing that needs `dist` published with a credential only a tag-restricted
 environment holds.
 
+`.github/workflows/release-engine.yml` (the native engine binaries, the Homebrew formula and the
+npm packages, on an `engine-v*` tag push) carries the same guards in a first `guard` job that
+every other job needs (#811): the maintainer step above, the tag is `engine-vMAJOR.MINOR.PATCH`
+before the checkout, the run is on that tag and builds its commit, the tag is annotated, its
+commit is on `main`, and the tag equals `engine-v` + `ENGINE_VERSION`. A dispatch from a branch
+fails the guard. `cargo test --workspace` and every `scripts/rust_*_oracle.py` run at the tagged
+commit before anything publishes, a published asset is never replaced (no `--clobber`: a bad
+engine release is fixed by a new version), and a missing `NPM_TOKEN` is a warning on the run,
+not a silent skip. The same limit holds: the ruleset above covers `refs/tags/v*` only, so these
+steps bind a reviewed copy of the file, not the `engine-v*` tag itself.
+
 ## Incident (2 a.m.)
 
-1. A red `validate` or `negative-control-demo` run on `main` files (or updates) an issue labeled
+1. A red `validate`, `negative-control-demo` or `rust-engine` run on `main` files (or updates) an
+   issue labeled
    [`ci-failure`](https://github.com/ravidsrk/open-fleet/issues?q=label%3Aci-failure)
    — that issue is the alert; it arrives through normal issue
    notifications, not the opt-in Actions setting. Open the run it links —
@@ -559,7 +576,7 @@ environment holds.
    `publish-dist.yml` (the `dist` branch) run on a `v*` tag push or a
    manual run naming an existing tag, while `release-engine.yml` (the
    native Rust engine binaries and `.sha256` checksums) publishes on an
-   `engine-v*` tag push; a tag exists only for an exact
+   `engine-v*` tag push behind the same guards; a tag exists only for an exact
    cut the maintainer authorized (Tag and record provenance, above). So an
    untagged bad merge is undone by the revert alone; a published bad
    release is never re-tagged or deleted — revert on `main`, then publish

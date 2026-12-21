@@ -1201,6 +1201,17 @@ def check_quarantine():
     except _quarantine.QuarantineError as err:
         return [f"quarantine cannot clear the catalog: {err}"], []
     failures = _quarantine.violations(entries, {**view, "missions": set()})
+    # #811 AR-32: this gate sees the whole catalog, so an entry naming no mission, playbook or
+    # pinned pack is a typo that blocks nothing — fail it here. Target repos and bundles hold a
+    # partial catalog, so quarantine_check.py and preflight do not hard-fail an unknown name.
+    for e in entries:
+        known = {"mission": lambda n: n in view["missions"],
+                 "playbook": lambda n: (ROOT / "playbooks" / f"{n}.md").is_file(),
+                 "pack": lambda n: bool(view.get("pins_error")) or n in view.get("pins", {})}
+        if not known[e["kind"]](e["name"]):
+            failures.append(f"{e['kind']}:{e['name']} names no component in this catalog — "
+                            "the entry would block nothing; spell it as skills/, playbooks/ "
+                            "or runtime/pins.json does")
     warnings = [
         f"mission {e['name']} is quarantined ({e['reason']}) but still in the "
         "catalog — dispatch is refused at preflight; files preserved as evidence"

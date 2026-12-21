@@ -12,8 +12,10 @@
 #   {"hookSpecificOutput":{"hookEventName":"PreToolUse",
 #     "permissionDecision":"deny|ask","permissionDecisionReason":"…"}}
 #
-# The nesting is load-bearing: a top-level permissionDecision is ignored, which
-# is how a deny silently becomes an allow. Every field is JSON-encoded by
+# The nesting is load-bearing: a top-level permissionDecision is ignored, and a
+# top-level "decision" other than approve|block fails the host's schema check so
+# the whole reply is dropped -- either way a deny silently becomes an allow, so
+# this path prints the nested block alone (AR-01). Every field is JSON-encoded by
 # python3 — never printf-interpolated, since a path carrying a quote produces
 # malformed JSON and a malformed decision is no decision at all.
 #
@@ -142,9 +144,10 @@
 # both names are unset or empty the boundary is not enforced — an unset boundary is a
 # configuration choice, and this hook says so rather than guessing one.
 #
-# Exit codes. For Claude Code the DECISION is the output and the exit is 0 — a
-# non-zero exit from a hook is a hook error there. Two exceptions, both exit 2
-# with the reason on stderr (every audited host reads exit 2 as "block"):
+# Exit codes. For Claude Code the DECISION is the output and the exit is 0 (an ask
+# has no exit-code form; exit 2 also blocks there, any other non-zero exit is a
+# non-blocking error that lets the call run). Exceptions, all exit 2 with the
+# reason on stderr (every audited host reads exit 2 as "block"):
 #   * an empty or unparseable payload, ALWAYS — OpenHands and jcode fail OPEN on
 #     exit 1 and on an exit-0 reply they cannot read (#577);
 #   * STRICT mode, where an "ask" also becomes a deny (Codex rejects "ask" and
@@ -154,8 +157,9 @@
 #     or a payload naming a non-Claude tool (exec_command, apply_patch, terminal,
 #     shell, write_file, file_editor, any lowercase tool name). Claude Code's own
 #     tool names are PascalCase, so its contract above is unchanged.
-# Outside strict mode, CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT (set
-# to anything but empty or 0) still turn an "ask" into a deny, at exit 0.
+#   * headless-strict: CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT (set
+#     to anything but empty or 0) turn an "ask" into a deny, and a deny exits 2.
+# Minimum Claude Code host: 2.1.295 (the first with `onFailure`).
 #
 # Self-guard. A worker that can rewrite its own hook config is not guarded, so a
 # write, edit, redirect, tee, rm/mv/cp/ln/install/rsync, sed -i/perl -i,
@@ -241,11 +245,12 @@ Environment:
   OPEN_FLEET_HOOK_STRICT_EXIT=1, OPEN_FLEET_HOOK_EXIT2=1 or the legacy
   ORCA_HOOK_STRICT_EXIT=1  strict mode (any one): ask becomes deny, deny exits 2.
   CODEX_CI, CODEX_SANDBOX or OPEN_FLEET_HEADLESS_STRICT  set to anything but
-                      empty or 0: ask becomes deny, the exit stays 0.
+                      empty or 0: ask becomes deny, deny exits 2.
 
 Exit: 0 with the decision on stdout (Claude Code); 2 with the reason on stderr
-in strict mode, for unparseable input, and when grep, sed or tr is missing or
-errors. Fail-closed: unparseable input, or a matcher that cannot run, denies.
+on a strict or headless-strict deny, for unparseable input, and when grep, sed
+or tr is missing or errors, and when an evaluation runs past its 10 s deadline
+(OPEN_FLEET_HOOK_DEADLINE_MS can only lower it). Fail-closed: unparseable input, or a matcher that cannot run, denies.
 USAGE
 }
 
@@ -296,7 +301,8 @@ print(json.dumps({
     "env": env,
     "hooks": {"PreToolUse": [{
         "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
-        "hooks": [{"type": "command", "command": shlex.quote(sys.argv[2])}],
+        "hooks": [{"type": "command", "command": shlex.quote(sys.argv[2]),
+                   "timeout": 30, "onFailure": "block"}],
     }]},
 }, indent=2))' "$_wt" "$_self" "$_settings_ro" || {
     echo "deny-hook.sh --settings: python3 is required to emit valid JSON" >&2
@@ -914,6 +920,12 @@ def probe(command, tool_name, tool_input):
             dec = (doc.get("hookSpecificOutput") or {}).get("permissionDecision") or doc.get("decision")
         except (ValueError, AttributeError):
             return f"unparsable:{out[:60]!r}", r.returncode
+        # AR-01: Claude Code drops an exit-0 reply whose top-level decision is not approve|block
+        # and runs the call, so such a reply is not a deny the host would honour.
+        if (harness in ("claude", "generic") and r.returncode == 0 and "decision" in doc
+                and doc["decision"] not in ("approve", "block")):
+            return (f"host-invalid:top-level decision {json.dumps(doc['decision'])} (Claude Code "
+                    "accepts only approve|block and drops the reply)"), r.returncode
         dec = "deny" if dec == "block" else dec
     if harness in BRIDGES and (dec == "ask" or r.returncode != 0):
         dec = "deny"  # the bridges block on ask and on any non-zero exit
@@ -990,6 +1002,29 @@ if [ $# -gt 0 ]; then
   exit 2
 fi
 
+# DEADLINE (AR-02). A timed-out hook renders no decision on the host, so the call would run
+# unchecked. A watcher sends TERM to this shell when the budget is spent; the trap runs as soon
+# as the current (short) command returns and refuses with exit 2, the reason on stderr.
+# OPEN_FLEET_HOOK_DEADLINE_MS may only LOWER the 10 s default. The watcher holds none of the
+# host's pipes (it would keep the host waiting) and is stopped when the hook exits. The trap
+# waits for a running child, so the one long child, the payload reader, carries the same
+# budget as signal.alarm: killed, it exits non-zero and the payload is refused below.
+_DH_BUDGET_MS=10000
+case "${OPEN_FLEET_HOOK_DEADLINE_MS:-}" in
+  ''|*[!0-9]*) ;;
+  *) if [ "$OPEN_FLEET_HOOK_DEADLINE_MS" -gt 0 ] 2>/dev/null \
+       && [ "$OPEN_FLEET_HOOK_DEADLINE_MS" -lt "$_DH_BUDGET_MS" ] 2>/dev/null; then
+       _DH_BUDGET_MS=$OPEN_FLEET_HOOK_DEADLINE_MS
+     fi ;;
+esac
+_DH_BUDGET_S=$(( (_DH_BUDGET_MS + 999) / 1000 ))
+trap 'printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2; exit 2' TERM
+( trap 'kill "$_dh_sleep" 2>/dev/null || :; exit 0' TERM
+  sleep "$_DH_BUDGET_S" & _dh_sleep=$!
+  wait "$_dh_sleep" && kill -s TERM "$$" ) </dev/null >/dev/null 2>&1 &
+_DH_WATCHER=$!
+trap '_dh_rc=$?; kill "$_DH_WATCHER" 2>/dev/null || :; exit "$_dh_rc"' EXIT
+
 UNIT_WORKTREE=${OPEN_FLEET_UNIT_WORKTREE:-${ORCA_UNIT_WORKTREE:-}}
 if [ -n "${OPEN_FLEET_EGRESS_LEDGER:-}" ] && [ -z "${ORCA_EGRESS_LEDGER:-}" ]; then
   export ORCA_EGRESS_LEDGER="$OPEN_FLEET_EGRESS_LEDGER"
@@ -1040,9 +1075,27 @@ decide() {
   if [ "$_dec" = "deny" ] && truthy "${GOOSE_MODE:-}"; then
     _top_dec="block"
   fi
-  python3 -I -c 'import json,sys; print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || \
-    printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec"
-  if [ "$_dec" = "deny" ] && [ "$HOOK_STRICT" = "1" ]; then
+  # Claude Code's own path (not strict, not headless-strict, not goose) prints ONLY the nested
+  # block: the host validates the whole reply and a top-level decision other than
+  # approve|block makes it drop the reply and run the call (AR-01). Headless-strict blocks
+  # with exit 2. The strict and goose bytes keep their top-level decision.
+  _headless=0
+  if truthy "${CODEX_CI:-}" || truthy "${CODEX_SANDBOX:-}" \
+    || truthy "${OPEN_FLEET_HEADLESS_STRICT:-}"; then
+    _headless=1
+  fi
+  _nested=0
+  if [ "$HOOK_STRICT" != "1" ] && [ "$_headless" != "1" ] && ! truthy "${GOOSE_MODE:-}"; then
+    _nested=1
+  fi
+  if [ "$_nested" = "1" ]; then
+    python3 -I -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" 2>/dev/null || \
+      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_dec"
+  else
+    python3 -I -c 'import json,sys; print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || \
+      printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec"
+  fi
+  if [ "$_dec" = "deny" ] && { [ "$HOOK_STRICT" = "1" ] || [ "$_headless" = "1" ]; }; then
     printf '%s\n' "$_reason" >&2
     exit 2
   fi
@@ -1059,7 +1112,8 @@ PAYLOAD=$(cat 2>/dev/null || true)
 # python3 on a pipe as its program (python3 -), with the payload on fd 3. No argv
 # or env string carries either, and nothing is written to disk: a heredoc this
 # size is a temp file under bash, which a read-only sandbox would refuse.
-_READER='import fnmatch,json,os,re,shlex,shutil,sys
+_READER='import fnmatch,json,os,re,shlex,shutil,signal,sys
+signal.alarm(int(sys.argv[1]) if sys.argv[1:] else 10)   # the hook deadline (AR-02)
 d = json.loads(open(3, encoding=sys.stdin.encoding, errors=sys.stdin.errors, closefd=False).read())
 if not isinstance(d, dict):
     raise SystemExit(1)
@@ -4671,8 +4725,44 @@ def _guarded_exact(p, deleting, base=None):
     for me in _GSELF:
         if real == me or (deleting and me.startswith(real.rstrip("/") + "/")):
             return True
+    if _hard_link_to_guard(real):
+        return True
     # Deleting the unit worktree, or a directory holding it, deletes the guard with it.
     return bool(deleting and _GW and (_GROOT == real or _GROOT.startswith(real.rstrip("/") + "/")))
+
+
+def _hard_link_to_guard(real):
+    """True when real is an existing file with more than one link that shares (st_dev, st_ino)
+    with a guard file: it IS that guard file under another name (#811 AR-27)."""
+    import stat
+    try:
+        st = os.stat(real)
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink < 2 or os.name != "posix":
+        return False
+    roots = {_GROOT, os.path.normpath(_GW)} if _GW else {_GROOT}
+    cands = set(_GSELF)
+    dirs = []
+    for root in roots:
+        cands.update(os.path.join(root, g) for g in GUARD_SAMPLES)
+        # .orca/ holds only two guard files (the pubkeys, both samples), not a guard dir.
+        dirs += [os.path.join(root, d) for d in _GUARD_DIRS_REL if d != ".orca"]
+    dirs += [os.path.join(os.path.expanduser("~"), ".open-fleet", d) for d in ("hooks", "bridges", "bin")]
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        cands.update(os.path.join(d, n) for n in names)
+    for c in cands:
+        try:
+            cs = os.stat(c)
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISREG(cs.st_mode) and (cs.st_dev, cs.st_ino) == (st.st_dev, st.st_ino):
+            return True
+    return False
 
 
 def _operands(rest, opt_arg=()):
@@ -4999,6 +5089,22 @@ def _tar_info(rest):
     return letters, longs, file_t, dest
 
 
+def _makes_hard_link(head, rest):
+    """True when `ln` (no -s) or `cp -l`/`--link` makes a hard link (#811 AR-27). A hard link IS
+    its source under another name, so a later write to that name changes the source."""
+    symbolic = cp_link = False
+    for w in rest:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            symbolic = symbolic or _long_is(w, ("symbolic", "symbolic-link"))
+            cp_link = cp_link or _long_is(w, ("link",))
+        elif re.fullmatch(r"-[A-Za-z]+", w):
+            symbolic = symbolic or "s" in w
+            cp_link = cp_link or "l" in w
+    return (head == "ln" and not symbolic) or (head == "cp" and cp_link)
+
+
 def guard_targets(words, depth=0):
     """(path, deleting) pairs a shell command writes or removes, as far as text shows.
 
@@ -5089,6 +5195,11 @@ def guard_targets(words, depth=0):
                 for d_ in dests for s_ in srcs]
         if head == "mv":
             out += [(s_, True) for s_ in srcs]
+        elif _makes_hard_link(head, rest):
+            out += [(s_, False) for s_ in srcs]
+    elif head == "link":
+        # AR-27: `link SRC DST` hard-links SRC as DST; both names reach the same file.
+        out += [(w, False) for w in _operands(rest)]
     elif head in ("sed", "perl"):
         if any(w == "--in-place" or w.startswith("--in-place=")
                or re.fullmatch(r"-[A-Za-z]*i\S*", w) for w in rest):
@@ -5670,7 +5781,7 @@ if any(_has_write(_part) for _part in _parts):
 elif _FED_BLIND:
     record("Z", "blind")
 '
-FIELDS=$(printf '%s' "$PAYLOAD" | { printf '%s' "$_READER" | python3 -I - 3<&4 4<&- 2>/dev/null; } 4<&0) || {
+FIELDS=$(printf '%s' "$PAYLOAD" | { printf '%s' "$_READER" | python3 -I - "$_DH_BUDGET_S" 3<&4 4<&- 2>/dev/null; } 4<&0) || {
   # Exit 2 UNCONDITIONALLY: OpenHands and jcode fail OPEN on exit 1 and on an
   # exit-0 reply they cannot attribute, and Claude Code reads exit 2 as block.
   HOOK_STRICT=1

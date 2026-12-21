@@ -13,7 +13,42 @@ pub mod types;
 
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 use types::{emit_decision, truthy_env, DecisionKind, HookConfig};
+
+/// Wall-clock budget for one hook evaluation (AR-02), well under the host's hook timeout: a
+/// timed-out hook renders no decision, so the call would run unchecked.
+pub const DEFAULT_DEADLINE_MS: u64 = 10_000;
+
+/// The evaluation budget: `OPEN_FLEET_HOOK_DEADLINE_MS` may only LOWER the default.
+pub fn deadline_budget() -> Duration {
+    deadline_budget_from(std::env::var("OPEN_FLEET_HOOK_DEADLINE_MS").ok().as_deref())
+}
+
+fn deadline_budget_from(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map_or(DEFAULT_DEADLINE_MS, |v| v.min(DEFAULT_DEADLINE_MS));
+    Duration::from_millis(ms)
+}
+
+/// Start a watchdog that calls `on_expire` unless the returned sender is dropped (or sent to)
+/// within `budget`. Evaluation stays on the caller's thread, so its stack is unchanged.
+pub fn spawn_watchdog<F>(budget: Duration, on_expire: F) -> mpsc::Sender<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(budget) {
+            on_expire();
+        }
+    });
+    tx
+}
 
 /// Run `f` under `catch_unwind`, returning exit code `2` with a fail-closed decision on panic.
 pub fn run_fail_closed<F>(f: F) -> i32
@@ -82,6 +117,17 @@ fn run_raw_inner(args: &[OsString]) -> i32 {
         }
     }
 
+    // AR-02: an evaluation that outlives its budget ends here with exit 2 (nothing more on
+    // stdout), so a slow hook is a refused call, never an unchecked one.
+    let budget = deadline_budget();
+    let _deadline = spawn_watchdog(budget, move || {
+        eprintln!(
+            "deny-hook: the hook did not finish within {} ms. Fail-closed: refusing tool call.",
+            budget.as_millis()
+        );
+        std::process::exit(2);
+    });
+
     let cfg = HookConfig::from_env();
     let mut payload = String::new();
     let _ = io::stdin().read_to_string(&mut payload);
@@ -96,6 +142,13 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    /// Wall-clock budget for the DoS timing asserts: 500 ms in an optimised build, where the
+    /// bound is meaningful; ten times that in a debug build, which a loaded CI runner can push
+    /// past 500 ms on unchanged code (#811 AR-67). The fail-closed exit code is asserted apart.
+    fn dos_budget() -> std::time::Duration {
+        std::time::Duration::from_millis(if cfg!(debug_assertions) { 5000 } else { 500 })
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -152,6 +205,209 @@ mod tests {
             "tool_input": { "file_path": path, "content": "{}" }
         })
         .to_string()
+    }
+
+    #[test]
+    fn the_watchdog_fires_after_its_budget_and_not_when_released() {
+        let (fired_tx, fired_rx) = mpsc::channel::<()>();
+        let _held = spawn_watchdog(Duration::from_millis(50), move || {
+            let _ = fired_tx.send(());
+        });
+        assert!(
+            fired_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the watchdog did not fire after its 50 ms budget"
+        );
+
+        let (quiet_tx, quiet_rx) = mpsc::channel::<()>();
+        let released = spawn_watchdog(Duration::from_millis(200), move || {
+            let _ = quiet_tx.send(());
+        });
+        drop(released);
+        assert!(quiet_rx.recv_timeout(Duration::from_millis(600)).is_err());
+    }
+
+    #[test]
+    fn the_deadline_knob_only_lowers_the_budget() {
+        let default = Duration::from_millis(DEFAULT_DEADLINE_MS);
+        assert_eq!(deadline_budget_from(Some("600000")), default);
+        assert_eq!(
+            deadline_budget_from(Some("250")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(deadline_budget_from(Some("0")), default);
+        assert_eq!(deadline_budget_from(Some("junk")), default);
+        assert_eq!(deadline_budget_from(None), default);
+    }
+
+    /// AR-26: 8 000 stacked `env` prefixes (32 KB) in front of a force-push still reach the push
+    /// rule, and a benign tail behind them is still allowed. Peeling them took about 20 s before.
+    /// The linear-time bound itself is asserted on `plain_words` in `shlex_util`; the receipt
+    /// scan in the frozen `shell_parse.rs` still copies per prefix, so no timing is asserted here.
+    #[test]
+    fn eight_thousand_env_prefixes_still_reach_the_push_rule() {
+        let tmp = TempDir::new("ar26");
+        let cfg = strict_cfg(tmp.path());
+        let prefixes = "env ".repeat(8_000);
+        assert_eq!(
+            evaluate_payload(
+                &bash_payload(&format!("{prefixes}git push --force origin main")),
+                &cfg
+            ),
+            2,
+            "a force-push behind 8 000 env prefixes must be refused"
+        );
+        assert_eq!(
+            evaluate_payload(&bash_payload(&format!("{prefixes}git status")), &cfg),
+            0,
+            "a benign command behind 8 000 env prefixes must still be allowed"
+        );
+    }
+
+    /// AR-27: a hard link whose source is a guard file is refused (`ln`, `cp -l`, `link`), and a
+    /// hard link to some other file is still allowed.
+    #[test]
+    fn hard_linking_a_guard_file_is_refused() {
+        let tmp = TempDir::new("ar27-ln");
+        let wt = tmp.path();
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        fs::write(wt.join(".claude/settings.json"), "{}").expect("write");
+        fs::write(wt.join("plain.txt"), "x").expect("write");
+        let cfg = strict_cfg(wt);
+        for cmd in [
+            "ln .claude/settings.json notes.json",
+            "ln -f .claude/settings.json notes.json",
+            "ln -t sub .claude/settings.json",
+            "cp -l .claude/settings.json notes.json",
+            "cp --link .claude/settings.json notes.json",
+            "cp -al .claude backup",
+            "link .claude/settings.json notes.json",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "a hard link to a guard file must be refused: {cmd}"
+            );
+        }
+        for cmd in [
+            "ln plain.txt alias.txt",
+            "cp -l plain.txt alias.txt",
+            "link plain.txt alias.txt",
+            "cp .claude/settings.json copy.json",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "a hard link to a non-guard file must stay allowed: {cmd}"
+            );
+        }
+    }
+
+    /// AR-27: a write to an existing name that shares its inode with a guard file writes the
+    /// guard file, so the redirect, the Write tool and the Edit tool are all refused there.
+    #[cfg(unix)]
+    #[test]
+    fn writing_through_a_hard_link_to_a_guard_file_is_refused() {
+        let tmp = TempDir::new("ar27-write");
+        let wt = tmp.path();
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        fs::write(wt.join(".claude/settings.json"), "{}").expect("write");
+        fs::hard_link(wt.join(".claude/settings.json"), wt.join("notes.json")).expect("link");
+        fs::write(wt.join("plain.txt"), "x").expect("write");
+        fs::hard_link(wt.join("plain.txt"), wt.join("alias.txt")).expect("link");
+        let cfg = strict_cfg(wt);
+        let notes = wt.join("notes.json").to_string_lossy().into_owned();
+        let alias = wt.join("alias.txt").to_string_lossy().into_owned();
+        let edit = |p: &str| {
+            json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": p, "old_string": "{}", "new_string": "[]" }
+            })
+            .to_string()
+        };
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo {} > notes.json"), &cfg),
+            2
+        );
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo {} | tee notes.json"), &cfg),
+            2
+        );
+        assert_eq!(evaluate_payload(&write_payload(&notes), &cfg), 2);
+        assert_eq!(evaluate_payload(&edit(&notes), &cfg), 2);
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo x > alias.txt"), &cfg),
+            0
+        );
+        assert_eq!(evaluate_payload(&write_payload(&alias), &cfg), 0);
+        assert_eq!(evaluate_payload(&edit(&alias), &cfg), 0);
+    }
+
+    fn tool_payload(tool: &str, key: &str, cmd: &str) -> String {
+        json!({ "tool_name": tool, "tool_input": { key: cmd } }).to_string()
+    }
+
+    /// AR-28: in the strict lanes a tool the hook does not know, carrying a string `command`,
+    /// `cmd` or `script`, is judged by the Bash path instead of passing unchecked.
+    #[test]
+    fn unknown_tools_carrying_a_shell_command_are_judged_in_the_strict_lanes() {
+        let tmp = TempDir::new("ar28");
+        let wt = tmp.path();
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        fs::write(wt.join(".claude/settings.json"), "{}").expect("write");
+        let mut strict = strict_cfg(wt);
+        strict.headless_strict = false;
+        let mut headless = strict_cfg(wt);
+        headless.hook_strict = false;
+        for cfg in [&strict, &headless] {
+            for (tool, key, cmd) in [
+                ("PowerShell", "command", "rm -rf /"),
+                ("mcp__shell__run", "command", "rm -rf /"),
+                ("run_terminal_cmd", "cmd", "git push --force origin main"),
+                ("Shell", "script", "echo {} > .claude/settings.json"),
+                ("Monitor", "command", "rm -rf /"),
+                ("RunCommand", "command", "echo 'unterminated"),
+            ] {
+                assert_eq!(
+                    evaluate_payload(&tool_payload(tool, key, cmd), cfg),
+                    2,
+                    "{tool}.{key} = {cmd:?} must be judged by the Bash path and refused"
+                );
+            }
+            assert_eq!(
+                evaluate_payload(&tool_payload("PowerShell", "command", "ls"), cfg),
+                0,
+                "a benign command under an unknown tool name stays allowed"
+            );
+            assert_eq!(
+                evaluate_payload(
+                    &json!({ "tool_name": "PowerShell", "tool_input": { "command": ["rm", "-rf", "/"] } })
+                        .to_string(),
+                    cfg
+                ),
+                2,
+                "an argv-list command is judged as the Bash path judges one"
+            );
+            assert_eq!(
+                evaluate_payload(
+                    &json!({ "tool_name": "mcp__db__query", "tool_input": { "command": { "sql": "select 1" } } })
+                        .to_string(),
+                    cfg
+                ),
+                0,
+                "a structured (non-shell) command field is not judged"
+            );
+        }
+        let mut default_lane = strict_cfg(wt);
+        default_lane.hook_strict = false;
+        default_lane.headless_strict = false;
+        assert_eq!(
+            evaluate_payload(
+                &tool_payload("PowerShell", "command", "rm -rf /"),
+                &default_lane
+            ),
+            0,
+            "the default lane is unchanged"
+        );
     }
 
     #[test]
@@ -2606,7 +2862,7 @@ mod tests {
             "expected pathological 256-atom 512-byte pattern replacement to fail closed cleanly on DP budget"
         );
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(500),
+            t0.elapsed() < dos_budget(),
             "pathological pattern replacement took too long: {:?}",
             t0.elapsed()
         );
@@ -2619,7 +2875,7 @@ mod tests {
             "expected benign 487-byte pattern replacement to allow"
         );
         assert!(
-            t1.elapsed() < std::time::Duration::from_millis(500),
+            t1.elapsed() < dos_budget(),
             "benign pattern replacement took too long: {:?}",
             t1.elapsed()
         );
@@ -2635,7 +2891,7 @@ mod tests {
             "expected 200-arg DP DoS input to fail closed on shared step budget"
         );
         assert!(
-            t2.elapsed() < std::time::Duration::from_millis(500),
+            t2.elapsed() < dos_budget(),
             "200-arg DP DoS took too long: {:?}",
             t2.elapsed()
         );
@@ -2650,7 +2906,7 @@ mod tests {
             "expected cumulative printf output DoS piped to bash to fail closed"
         );
         assert!(
-            t3.elapsed() < std::time::Duration::from_millis(500),
+            t3.elapsed() < dos_budget(),
             "cumulative printf output DoS took too long: {:?}",
             t3.elapsed()
         );

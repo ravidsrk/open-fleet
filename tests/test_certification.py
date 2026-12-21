@@ -1648,6 +1648,64 @@ class TestLiveRecordTakesTheFirstRun(unittest.TestCase):
         errors, _cells = self.check(self.record(line, witnessed={"upstream_version": "f" * 40}))
         self.assertTrue(any("provider posix" in e and "a commit of this repository" in e for e in errors), errors)
 
+    def _witness_errors(self, witness: str) -> list[str]:
+        """Bind a receipt whose catalog commit is `witness`; the witness-rule errors for posix."""
+        errors, _cells = self.check(self.record(self.bind(catalog=witness), witnessed={"upstream_version": witness}))
+        return [e for e in errors if "provider posix" in e and "a commit of this repository" in e]
+
+    def _off_head_commit(self, tree: str, *parents: str) -> str:
+        args = ["commit-tree", tree, "-m", "off HEAD"]
+        for parent in parents:
+            args += ["-p", parent]
+        return _git_out(self.repo, *args)
+
+    def test_an_ancestor_witness_is_still_accepted(self):
+        # AR-22 (#811): the ancestor lane is unchanged.
+        older = self.catalog
+        (self.repo / "NOTES.md").write_text("later\n", encoding="utf-8")
+        _git_out(self.repo, "add", "-A")
+        _git_out(self.repo, "commit", "-qm", "later")
+        self.assertEqual(self._witness_errors(older), [])
+        self.assertEqual(_git_out(self.repo, "merge-base", "--is-ancestor", older, "HEAD"), "")
+
+    def test_a_rewritten_witness_with_the_catalog_tree_is_accepted(self):
+        # AR-22 (#811): an id-only history rewrite moved the retained receipt's catalog commit off
+        # HEAD; its twin carries the same tree under another id and parent.
+        twin = self._off_head_commit(_git_out(self.repo, "rev-parse", f"{self.catalog}^{{tree}}"))
+        self.assertNotEqual(twin, self.catalog)
+        self.assertNotEqual(subprocess.run(["git", "merge-base", "--is-ancestor", twin, "HEAD"],
+                                           cwd=str(self.repo)).returncode, 0)
+        self.assertEqual(self._witness_errors(twin), [])
+        errors, cells = self.check(self.record(self.bind(catalog=twin), witnessed={"upstream_version": twin}))
+        self.assertEqual(errors, [])
+        self.assertIn(("provider", "posix", "ro"),
+                      {(c["kind"], c["name"], c["profile"]) for c in cells if c["effective"] == "live-witnessed"})
+
+    def test_an_off_head_witness_with_a_different_tree_is_refused(self):
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.repo), input="patched\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        tree = subprocess.run(["git", "mktree"], cwd=str(self.repo), input=f"100644 blob {blob}\tREADME.md\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        side = self._off_head_commit(tree, self.catalog)
+        errors = self._witness_errors(side)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("an ancestor of HEAD or whose non-empty tree is the tree of a commit on HEAD's history", errors[0])
+
+    def test_an_empty_tree_or_a_non_commit_witness_is_refused(self):
+        empty = _git_out(self.repo, "hash-object", "-t", "tree", "/dev/null")
+        # Put the empty tree on HEAD's history, so only the empty-tree rule can refuse its twin.
+        hole = self._off_head_commit(empty, "HEAD")
+        _git_out(self.repo, "update-ref", "HEAD", self._off_head_commit(_git_out(self.repo, "rev-parse", "HEAD^{tree}"), hole))
+        self.assertIn(empty, _git_out(self.repo, "log", "--format=%T", "HEAD").split())
+        twin = self._off_head_commit(empty)
+        self.assertEqual(len(self._witness_errors(twin)), 1)
+        _git_out(self.repo, "tag", "-a", "-m", "catalog", "catalog-tag", self.catalog)
+        tag = _git_out(self.repo, "rev-parse", "catalog-tag")
+        tree = _git_out(self.repo, "rev-parse", f"{self.catalog}^{{tree}}")
+        for name, oid in (("tag object peeling to an ancestor", tag), ("tree id", tree)):
+            with self.subTest(name):
+                self.assertEqual(len(self._witness_errors(oid)), 1)
+
     def test_a_fixture_receipt_certifies_nothing_live(self):
         errors, _cells = self.check(self.record(self.bind(worker="inert")))
         self.assertTrue(any("fixture" in e and "provider posix" in e for e in errors), errors)

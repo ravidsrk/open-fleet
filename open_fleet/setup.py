@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -133,6 +134,14 @@ def _resolve_runtime(requested: str | None, env: dict[str, str] | None = None) -
     }
 
 
+def _gate_script_exists(cmd: str) -> bool:
+    """True when the verify-gate.sh a hook command names is a file (AR-61): a hook whose script is
+    gone cannot start, so it guards nothing and is not wired."""
+    head = cmd[: cmd.index("verify-gate.sh") + len("verify-gate.sh")].strip()
+    candidates = [head.strip("'\""), head.split()[-1].strip("'\"") if head.split() else ""]
+    return any(c and Path(c).is_file() for c in candidates)
+
+
 def _check_claude_hooks(settings_path: Path, root: Path) -> dict[str, Any]:
     gate_path = str((root / "runtime" / "scripts" / "verify-gate.sh").resolve())
     if not settings_path.is_file():
@@ -155,7 +164,7 @@ def _check_claude_hooks(settings_path: Path, root: Path) -> dict[str, Any]:
                     continue
                 for hook in inner:
                     cmd = str(hook.get("command") or "") if isinstance(hook, dict) else ""
-                    if "verify-gate.sh" in cmd:
+                    if "verify-gate.sh" in cmd and _gate_script_exists(cmd):
                         if target_flag == "stop":
                             stop_wired = True
                         else:
@@ -237,7 +246,7 @@ def doctor(
                 capture_output=True,
                 text=True,
                 timeout=10,
-                env={**src, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+                env={**src, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
             )
             shallow = proc.returncode == 0 and proc.stdout.strip() == "true"
         except (OSError, subprocess.SubprocessError):
@@ -386,6 +395,12 @@ def build_mcp_config(
     }
 
 
+# Host limit for the Stop/TaskCompleted verify-gate hooks: above the gate's own verifier deadline
+# (verify-gate.sh GATE_TIMEOUT, 2100 s), as in hooks/hooks.json and hooks/settings-snippet.json. A
+# host that cancels the gate first renders no decision and the stop goes through (AR-05).
+GATE_HOOK_TIMEOUT_S = 2400
+
+
 def merge_claude_hooks(
     existing: dict[str, Any],
     root: Path,
@@ -393,7 +408,7 @@ def merge_claude_hooks(
     remove: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Non-destructively add or remove open-fleet's Stop/TaskCompleted verify-gate hooks."""
-    gate = str((root / "runtime" / "scripts" / "verify-gate.sh").resolve())
+    gate = shlex.quote(str((root / "runtime" / "scripts" / "verify-gate.sh").resolve()))
     result = json.loads(json.dumps(existing)) if isinstance(existing, dict) else {}
     hooks = result.get("hooks")
     if not isinstance(hooks, dict):
@@ -401,10 +416,10 @@ def merge_claude_hooks(
 
     desired = {
         "Stop": {
-            "hooks": [{"type": "command", "command": f"{gate} --event stop", "timeout": 120}]
+            "hooks": [{"type": "command", "command": f"{gate} --event stop", "timeout": GATE_HOOK_TIMEOUT_S}]
         },
         "TaskCompleted": {
-            "hooks": [{"type": "command", "command": f"{gate} --event task", "timeout": 120}]
+            "hooks": [{"type": "command", "command": f"{gate} --event task", "timeout": GATE_HOOK_TIMEOUT_S}]
         },
     }
 

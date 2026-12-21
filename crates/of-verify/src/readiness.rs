@@ -625,9 +625,15 @@ pub fn run_certification_check(root: &Path) -> Value {
             }
         })
         .collect();
+    // AR-18 (#811): this native check validates the record's structure, coverage, evidence paths
+    // and pin freshness. It does not re-verify the witness bindings the reference
+    // `certification.py check` proves (run-report binding, receipt route quotes, in-repo witness
+    // ancestry), so its OK says so and never borrows the reference verdict's wording.
     let summary = if ok {
         format!(
-            "certification: OK — {total_cells} cells, fresh against their pins ({})",
+            "certification: structure OK — {total_cells} cells ({}); witness bindings and in-repo \
+             ancestry not re-verified by the native engine: run \
+             `python3 runtime/scripts/certification.py check`",
             breakdown.join(", ")
         )
     } else {
@@ -650,6 +656,7 @@ pub fn run_certification_check(root: &Path) -> Value {
         "stdout": stdout,
         "stderr": stderr,
         "fresh": ok && all_pins_fresh,
+        "bindings_verified": false,
         "failure_count": failures.len(),
         "failures": failures,
         "summary": summary,
@@ -1059,6 +1066,35 @@ mod tests {
         assert!(
             !sentinel.exists(),
             "readiness MUST NEVER execute Python scripts from the target root"
+        );
+    }
+
+    #[test]
+    fn ar18_native_certification_says_bindings_were_not_re_verified() {
+        // AR-18 (#811): the native check validates the record's structure and pin freshness only;
+        // it does not re-verify run-report binding, receipt quotes or in-repo witness ancestry, so
+        // it must not print the reference check's "fresh against their pins" verdict.
+        let tmp = TempDir::new().expect("tmp");
+        let embedded_root =
+            of_install::embedded::materialize_catalog(Some(tmp.path()), env!("CARGO_PKG_VERSION"))
+                .expect("materialize embedded catalog");
+        let cert = run_certification_check(&embedded_root);
+        assert_eq!(cert["ok"].as_bool(), Some(true), "cert failed: {cert}");
+        assert_eq!(cert["bindings_verified"].as_bool(), Some(false));
+        let summary = cert["summary"].as_str().expect("summary");
+        assert!(!summary.contains("fresh against their pins"), "{summary}");
+        assert!(
+            summary.starts_with("certification: structure OK"),
+            "{summary}"
+        );
+        assert!(summary.contains("not re-verified"), "{summary}");
+        assert!(
+            summary.contains("python3 runtime/scripts/certification.py check"),
+            "{summary}"
+        );
+        assert_eq!(
+            cert["stdout"].as_str(),
+            Some(format!("{summary}\n").as_str())
         );
     }
 

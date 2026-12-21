@@ -1001,6 +1001,15 @@ class MetaChecks(unittest.TestCase):
             verify.check_intent({"intent": {"goal": "g", "ruled_out": "r", "why": "w"}}, True), [])
         self.assertEqual(verify.check_intent({}, False), [])  # report-only skips
 
+    def test_a_whitespace_only_intent_field_is_empty(self):
+        # #811 AR-34: `.strip()` decides emptiness, so blank, tab/newline and the information
+        # separators U+001C..U+001F (whitespace to str.isspace) count as empty; the Rust engine
+        # strips the same set.
+        for blank in ("   ", "\t\n", "\u001c", "\u001f"):
+            with self.subTest(blank=repr(blank)):
+                errs = verify.check_intent({"intent": {"goal": blank, "ruled_out": "r", "why": "w"}}, True)
+                self.assertTrue(errs and "'goal'" in errs[0], errs)
+
     def test_lighting_legal_for_mutation(self):
         self.assertTrue(verify.check_lighting({"lighting": "bright"}, True))
         self.assertTrue(verify.check_lighting({"lighting": "bogus"}, True))
@@ -1261,6 +1270,11 @@ class ShasBinding(unittest.TestCase):
         errs = verify.check_real_commits({"base_sha": "HEAD", "head_sha": "HEAD"}, is_mutation=True)
         self.assertTrue(any("40-hex" in e and not e.startswith("NOTE:") for e in errs), errs)
 
+    def test_an_option_shaped_sha_is_refused_before_git_sees_it(self):
+        # #811 AR-34 (#382): on any lane, a SHA starting with `-` never reaches git as an option.
+        errs = verify.check_real_commits({"base_sha": "HEAD", "head_sha": "--output=x"}, is_mutation=False)
+        self.assertIn("head_sha '--output=x' is option-shaped — refusing before git sees it", errs)
+
     def test_symbolic_sha_advisory_for_report_only(self):
         errs = verify.check_real_commits({"base_sha": "HEAD", "head_sha": "HEAD"}, is_mutation=False)
         self.assertTrue(errs and all(e.startswith("NOTE:") for e in errs), errs)
@@ -1454,6 +1468,59 @@ class HiddenCriteria(unittest.TestCase):
         self.assertEqual(counted, {"AC-1", "AC-2"})
         self.assertEqual(verify.hidden_criterion_ids(text, counted), {},
                          "an explicit criterion_ids array is unambiguous; nothing is hidden")
+
+
+class SuffixedAndLowerCaseCriterionIds(RepoCase):
+    """#811 AR-31: `AC-1a`, `AC-2.1` and `ac-3` are criteria a human reads, but the extractor
+    counted none of them and the hidden-id scan missed them too (a letter or decimal suffix ends no
+    word, and the scan was upper case only), so a six-criterion contract graded as two and
+    `verify: OK` followed. They are flagged, never silently counted. Driven through the CLI, so
+    the native engine is held to the same answer by the verify oracle."""
+
+    def _run_main(self, body):
+        rel = "contract.md"
+        self.write(rel, body)
+        m = {"unit": "slice-1", "base_sha": "HEAD", "head_sha": "HEAD",
+             "contract": {"source": rel, "digest": self.digest(rel),
+                          "criterion_ids": ["AC-1", "AC-2"]},
+             "criteria": _crit("AC-1", "AC-2")}
+        mp = Path("manifest.json")
+        mp.write_text(json.dumps(m), encoding="utf-8")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(["--manifest", str(mp), "--contract-source", rel,
+                              "--contract-digest", self.digest(rel),
+                              "--unit-class", "report-only"])
+        return rc, buf.getvalue() + errbuf.getvalue()
+
+    def test_suffixed_and_lower_case_ids_are_flagged_not_dropped(self):
+        rc, out = self._run_main("frozen\n- AC-1: sum\n- AC-1a: sum of two\n- AC-1b: sum of three\n"
+                            "- AC-2.1: rejects None\n- AC-2.2: rejects NaN\n- ac-3: total\n")
+        self.assertNotEqual(rc, 0, f"a contract hiding four criteria passed: {out}")
+        self.assertIn("in a form the extractor does not count", out)
+        for token in ("AC-1a", "AC-1b", "AC-2.1", "AC-2.2", "ac-3"):
+            self.assertIn(token, out, f"{token} was neither counted nor flagged: {out}")
+
+    def test_each_shape_alone_is_flagged(self):
+        for line in ("- AC-1a: sum of two\n", "- AC-2.1: rejects None\n", "- ac-3: total\n",
+                     "| Ac-4 | total |\n"):
+            with self.subTest(line=line):
+                rc, out = self._run_main("frozen\n- AC-1: sum\n- AC-2: rejects None\n" + line)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("in a form the extractor does not count", out)
+
+    def test_a_sentence_ending_after_an_id_is_not_a_suffix(self):
+        # A `.` ends an id when no digit follows it: `see AC-2.` is AC-2, already counted.
+        rc, out = self._run_main("frozen\n- AC-1: sum\n- AC-2: rejects None, unlike AC-1.\n"
+                            "Read AC-2. Then sha256 and utf-8 per RFC-7519.\n")
+        self.assertNotIn("in a form the extractor does not count", out)
+
+    def test_a_lower_case_slug_in_prose_is_not_a_criterion(self):
+        # In prose a lower-case token is a slug or run id (`# First-run contract fr-747853`, a
+        # branch `ac-12-fix`): only a declaring position (first on its line) reads as a criterion.
+        rc, out = self._run_main("# Contract ac-747853\n\nfrozen on branch ac-12-fix\n"
+                                 "- AC-1: sum\n- AC-2: rejects None (see .runs/ac-9/log)\n")
+        self.assertNotIn("in a form the extractor does not count", out)
 
 
 class MalformedManifest(unittest.TestCase):
@@ -3151,6 +3218,158 @@ class DispatchProvenance(RepoCase):
                                                "command": "pytest -k AC_1"}}
         res = verify.check_dispatch_provenance(m, "sha256:a", "mutation", None, rec, pk)
         self.assertTrue(res and all(e.startswith("NOTE:") for e in res), res)
+
+
+class AnIntentOfInformationSeparatorsIsEmpty(RepoCase):
+    """AR-34 (#811): Python's `.strip()` removes U+001C..U+001F, Rust's `trim()` did not, so a
+    mutation unit whose intent goal was only such a character was refused by one engine and passed
+    by the other. Driven through main() so both engines run it."""
+
+    def test_a_separator_only_goal_is_an_incomplete_intent(self):
+        contract = self.src(["AC-1"])
+        digest = self.digest(contract)
+        self.write("app.py", "x = 1\n")
+        base = self.commit("base")
+        self.write("app.py", "x = 2\n")
+        head = self.commit("change")
+        for blank in ("\u001c", "\u001f", "   "):
+            with self.subTest(blank=repr(blank)):
+                path = self.write("m.json", json.dumps({
+                    "unit": "u", "base_sha": base, "head_sha": head, "criteria": _crit("AC-1"),
+                    "contract": {"source": contract, "digest": digest, "criterion_ids": ["AC-1"]},
+                    "intent": {"goal": blank, "ruled_out": "r", "why": "w"}, "lighting": "lit"}))
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(["--manifest", path, "--contract-source", contract,
+                                      "--contract-digest", digest, "--unit-class", "mutation"])
+                err = errbuf.getvalue()
+                self.assertEqual(rc, 2, buf.getvalue())
+                self.assertIn("intent packet incomplete — non-empty ['goal'] required", err)
+
+
+class ReportOnlyCodeWearingATxtSuffix(RepoCase):
+    """AR-06 (#811): `.txt` is the one prose suffix code also wears. A report-only unit that
+    changed a dependency or build manifest, a test oracle, or renamed code to a prose name, was
+    graded `verify: OK` with no negative control. Driven through main() so both engines run it."""
+
+    def setUp(self):
+        super().setUp()
+        self.contract = self.src(["AC-1"])
+
+    def _unit(self, base, head):
+        """argv for a report-only unit over base..head that addresses its frozen contract."""
+        digest = self.digest(self.contract)
+        path = self.write("m.json", json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head, "criteria": _crit("AC-1"),
+            "contract": {"source": self.contract, "digest": digest, "criterion_ids": ["AC-1"]}}))
+        return ["--manifest", path, "--contract-source", self.contract, "--contract-digest", digest,
+                "--unit-class", "report-only"]
+
+    def test_a_txt_manifest_or_oracle_is_code(self):
+        for rel in ("requirements.txt", "requirements-dev.txt", "constraints.txt", "CMakeLists.txt",
+                    "src/CMakeLists.txt", "docs/requirements.txt", "tests/golden.txt", "notes.txt"):
+            with self.subTest(path=rel):
+                self.write("app.py", f"x = {rel!r}\n")
+                base = self.commit("base")
+                self.write(rel, "pinned==1.0\n")
+                head = self.commit(f"change {rel}")
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._unit(base, head))
+                err = errbuf.getvalue()
+                self.assertEqual(rc, 2, buf.getvalue())
+                self.assertTrue(any("report-only unit changed code" in ln and rel in ln
+                                    for ln in err.splitlines()), err)
+
+    def test_code_renamed_to_a_prose_name_is_code(self):
+        self.write("app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        (self.repo / "docs").mkdir()
+        self.git("mv", "app.py", "docs/app.txt")
+        head = self.commit("rename")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._unit(base, head))
+        err = errbuf.getvalue()
+        self.assertEqual(rc, 2, buf.getvalue())
+        self.assertTrue(any("report-only unit changed code" in ln and "app.py" in ln
+                            for ln in err.splitlines()), err)
+
+    def test_prose_under_a_docs_directory_is_still_prose(self):
+        self.write("app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        self.write("docs/reports/u/findings.txt", "what I found\n")
+        self.write("docs/report.md", "# what I found\n")
+        self.write("src/notes.md", "# notes\n")
+        head = self.commit("the report")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._unit(base, head))
+        out, err = buf.getvalue(), errbuf.getvalue()
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("unit changed code", out + err)
+        self.assertIn("report-only (unsupervised)", out + err)
+
+
+class EveryBaseSpellingIsTheSameBase(RepoCase):
+    """AR-07 (#811): the Action and the MCP tool pass `--base origin/main`. Python prefixed it again
+    (`refs/remotes/origin/origin/main`), found no ref and printed `verify: OK` with the ancestry
+    check skipped, where the Rust engine refused. Driven through main() so both engines run it."""
+
+    SPELLINGS = ("main", "origin/main", "refs/remotes/origin/main")
+
+    def setUp(self):
+        super().setUp()
+        self.contract = self.src(["AC-1"])
+        self.write("app.py", "MARKER = 1\n")
+        self.base_sha = self.commit("base")
+        self.write("docs/report.md", "# what I found\n")
+        self.head_sha = self.commit("the report")
+
+    def _argv(self, base, *extra):
+        digest = self.digest(self.contract)
+        path = self.write("m.json", json.dumps({
+            "unit": "u", "base_sha": self.base_sha, "head_sha": self.head_sha, "criteria": _crit("AC-1"),
+            "contract": {"source": self.contract, "digest": digest, "criterion_ids": ["AC-1"]}}))
+        return ["--manifest", path, "--contract-source", self.contract, "--contract-digest", digest,
+                "--unit-class", "report-only", "--base", base, *extra]
+
+    def test_an_unmerged_head_is_refused_under_every_spelling(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base_sha)
+        for base in self.SPELLINGS:
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 2, out)
+                self.assertIn("head_sha is not an ancestor of origin/main", out)
+                self.assertNotIn("origin/origin", out)
+
+    def test_a_merged_head_passes_under_every_spelling(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.head_sha)
+        for base in self.SPELLINGS:
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base, "--symbol", "MARKER"))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("ancestry check skipped", out)
+                self.assertNotIn("not found on", out)
+
+    def test_a_base_sha_off_the_base_is_refused_under_every_spelling(self):
+        unrelated = self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                             f"{self.head_sha}^{{tree}}", "-m", "unrelated history")
+        self.git("update-ref", "refs/remotes/origin/main", unrelated)
+        for base in self.SPELLINGS:
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 2, out)
+                self.assertIn(f"base_sha {self.base_sha[:12]} is not an ancestor of origin/main", out)
 
 
 class TranscriptFixture(RepoCase):

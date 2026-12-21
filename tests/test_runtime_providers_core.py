@@ -382,6 +382,18 @@ class TestPosixProviderAndSpawnIntegration(unittest.TestCase):
         self.assertTrue((wt / ".open-fleet" / "bridges" / "omp_pi_deny_bridge.ts").is_file())
         self.assertTrue((wt / ".crush-orca-ro" / "crush.json").is_file())
 
+    def test_the_claude_deny_hook_blocks_when_it_fails_or_times_out(self):
+        # AR-02 (#811): without onFailure a timed-out, crashed or missing hook let the call run.
+        wt = Path(self.tmp.name) / "wt-onfail"
+        wt.mkdir()
+        self.posix_mod.install_worktree_hooks(wt, agent="claude", profile="rw")
+        doc = json.loads((wt / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+        hooks = [h for e in doc["hooks"]["PreToolUse"] for h in e["hooks"]]
+        self.assertTrue(hooks)
+        for hook in hooks:
+            self.assertEqual(hook.get("onFailure"), "block", hook)
+            self.assertIsInstance(hook.get("timeout"), int, hook)
+
     def test_install_worktree_hooks_never_writes_through_a_link(self):
         # A worktree's content is the worker's: a landed commit can carry `.claude` (or a guard file)
         # as a symbolic link, and the guard must never be written through it (PR #653 review sweep).

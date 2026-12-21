@@ -34,8 +34,48 @@ fn waiver_records(
             }
         }
     }
+    // A waiver id with any record whose stamp cannot be read grants nothing: dropping only that
+    // record could drop the retirement and leave the grant standing (#811 AR-09, fail closed).
+    let unreadable: std::collections::HashSet<String> = records
+        .iter()
+        // The same for a record holding a line-break character, which standing() drops as
+        // malformed (#811 AR-37): a `superseded` written with one must still retire.
+        .filter(|r| decisions::instant(&r.ts).is_none() || decisions::has_line_break(&r.raw))
+        .map(|r| r.id.trim().to_string())
+        .collect();
+    records.retain(|r| !unreadable.contains(r.id.trim()));
     let filtered = if verified_only {
-        decisions::standing(&records, grant_pub)
+        let stood = decisions::standing(&records, grant_pub);
+        // The newest one-way line on a waiver id must itself stand, or the id grants nothing:
+        // standing() drops a one-way line whose signature nothing verifies (no key pinned, or
+        // the pinned key does not verify it), and dropping only that line dropped the
+        // retirement and left the older grant standing (#811 AR-114; fail closed, as AR-09 did for
+        // an unreadable stamp).
+        let mut newest: std::collections::HashMap<&str, (_, &DecisionRecord)> =
+            std::collections::HashMap::new();
+        for (position, record) in records.iter().enumerate() {
+            if record.class != "one-way" {
+                continue;
+            }
+            let key = decisions::recency(record, position);
+            match newest.get(record.id.as_str()) {
+                Some((current, _)) if *current >= key => {}
+                _ => {
+                    newest.insert(record.id.as_str(), (key, record));
+                }
+            }
+        }
+        // standing() keeps or drops a one-way line on its own text alone, so the raw line
+        // identifies it (two identical lines stand or fall together).
+        let blocked: std::collections::HashSet<&str> = newest
+            .iter()
+            .filter(|(_, (_, record))| !stood.iter().any(|kept| kept.raw == record.raw))
+            .map(|(ident, _)| *ident)
+            .collect();
+        stood
+            .into_iter()
+            .filter(|r| !blocked.contains(r.id.as_str()))
+            .collect()
     } else {
         records
     };
@@ -45,7 +85,15 @@ fn waiver_records(
 fn scoped_allows<'a>(finding: &Finding, records: &'a [DecisionRecord]) -> Vec<&'a DecisionRecord> {
     let mut out = Vec::new();
     for rec in records {
-        if !rec.answer.trim().eq_ignore_ascii_case("allow") {
+        // The answer field as written, padded only by space or tab, as the reference engine
+        // compares it (#811 AR-37): `trim()` also took Unicode spaces, so `allow\u{a0}` granted.
+        let answer = rec
+            .raw
+            .split(decisions::SEP_CHAR)
+            .nth(3)
+            .unwrap_or("")
+            .trim_matches(|c| c == ' ' || c == '\t');
+        if !answer.eq_ignore_ascii_case("allow") {
             continue;
         }
         let rest = &rec.id.trim()[WAIVER_ID_PREFIX.len()..];

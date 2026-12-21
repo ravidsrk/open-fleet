@@ -59,24 +59,42 @@ def _run_proc(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None, 
         return {"ok": False, "returncode": 127, "stdout": "", "stderr": str(exc)}
 
 
-def _git_info(repo: Path, base: str) -> dict[str, Any]:
-    env = {
+def _valid_git_ref(value: str) -> bool:
+    """The native `validate_git_ref` rule: no empty, option-shaped or control-character ref (AR-17)."""
+    return bool(value) and not value.startswith("-") and not any(c in value for c in "\0\r\n")
+
+
+def _git_env() -> dict[str, str]:
+    """Environment for a read-only git call that no replace ref, graft or user config can steer."""
+    return {
         **os.environ,
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_GRAFT_FILE": os.devnull,
     }
-    head = _run_proc(["git", "-C", str(repo), "rev-parse", "HEAD"], cwd=repo, env=env, timeout=20)
-    tree = _run_proc(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], cwd=repo, env=env, timeout=20)
-    base_res = _run_proc(["git", "-C", str(repo), "rev-parse", f"{base}^{{commit}}"], cwd=repo, env=env, timeout=20)
-    files_res = _run_proc(
-        ["git", "-C", str(repo), "diff", "--name-only", "--no-renames", f"{base}...HEAD"],
+
+
+def _git_info(repo: Path, base: str) -> dict[str, Any]:
+    env = _git_env()
+    git = ["git", "-C", str(repo)]
+    refused = {"ok": False, "stdout": ""}
+    ok_base = _valid_git_ref(base)
+    head = _run_proc([*git, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], cwd=repo, env=env, timeout=20)
+    tree = _run_proc([*git, "rev-parse", "--verify", "--end-of-options", "HEAD^{tree}"], cwd=repo, env=env, timeout=20)
+    base_res = refused if not ok_base else _run_proc(
+        [*git, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], cwd=repo, env=env, timeout=20
+    )
+    diff = [*git, "diff", "--no-ext-diff", "--no-textconv"]
+    files_res = refused if not ok_base else _run_proc(
+        [*diff, "--name-only", "--no-renames", f"{base}...HEAD", "--"],
         cwd=repo,
         env=env,
         timeout=30,
     )
-    stat_res = _run_proc(
-        ["git", "-C", str(repo), "diff", "--stat", f"{base}...HEAD"],
+    stat_res = refused if not ok_base else _run_proc(
+        [*diff, "--stat", f"{base}...HEAD", "--"],
         cwd=repo,
         env=env,
         timeout=30,
@@ -174,6 +192,8 @@ def run_solo_review(
     base_ref = str(base or "").strip()
     if not base_ref:
         raise ValueError("base ref is required (e.g. origin/main or an integration BASE branch)")
+    if not _valid_git_ref(base_ref):
+        raise ValueError(f"invalid base {base_ref!r}: option-shaped or control characters refused")
 
     env = dict(os.environ)
     env["OPEN_FLEET_ROOT"] = str(base_root)

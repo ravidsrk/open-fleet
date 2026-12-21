@@ -1191,7 +1191,8 @@ class TheAlertPathNamesWorkflowsThatExist(unittest.TestCase):
         watched = self._workflow_run_lists(
             (ROOT / ".github" / "workflows" / "alert-on-failure.yml").read_text(encoding="utf-8"))
         self.assertEqual({self.NAMES.get(n) for n in watched},
-                         {"validate.yml", "negative-control.yml"})
+                         {"validate.yml", "negative-control.yml",
+                          "rust-engine.yml"})
 
     def test_main_health_reads_a_watched_workflow_file(self):
         text = (ROOT / ".github" / "workflows" / "main-health.yml").read_text(encoding="utf-8")
@@ -1214,6 +1215,67 @@ class TheAlertPathNamesWorkflowsThatExist(unittest.TestCase):
         for name in asked:
             with self.subTest(workflow=name):
                 self.assertIn(name, self.NAMES, f"release_check asks gh for {name!r} runs")
+
+
+class TheRustEngineHasAnAlwaysRunningAggregateGate(unittest.TestCase):
+    """#811 AR-21: `rust-engine` had three jobs and no aggregate, so no single context could be
+    required and PRs merged with it red, and the alert never watched it, so a red `main` stayed
+    silent. `rust-gates` follows validate.yml's `gates`: it always runs, needs every other job,
+    and its first step fails unless EVERY need succeeded (failed, cancelled and skipped too)."""
+
+    PATH = ROOT / ".github" / "workflows" / "rust-engine.yml"
+    GATE = "rust-gates"
+
+    def _gate(self):
+        jobs = _jobs(self.PATH.read_text(encoding="utf-8"))
+        self.assertIn(self.GATE, jobs, "rust-engine.yml has no aggregate job")
+        return jobs, jobs[self.GATE]
+
+    @staticmethod
+    def _key(job_lines, key):
+        found = [ln.split(":", 1)[1].strip() for ln in job_lines
+                 if re.match(rf"^    {key}:", ln)]
+        return found[0] if len(found) == 1 else None
+
+    def test_the_gate_always_runs_and_needs_every_other_job(self):
+        jobs, gate = self._gate()
+        self.assertEqual(self._key(gate, "if"), "always()")
+        needs = self._key(gate, "needs")
+        self.assertIsNotNone(needs, "rust-gates has no one-line needs: list")
+        self.assertRegex(needs, r"^\[.*\]$")
+        listed = {n.strip() for n in needs[1:-1].split(",") if n.strip()}
+        self.assertEqual(listed, set(jobs) - {self.GATE})
+        self.assertGreaterEqual(len(listed), 3)
+        self.assertIsNotNone(self._key(gate, "timeout-minutes"))
+
+    def test_the_first_step_fails_unless_every_need_succeeded(self):
+        steps = _steps(self._gate()[1])
+        self.assertTrue(steps, "rust-gates has no steps")
+        self.assertEqual(_step_env(steps[0]).get("NEEDS_JSON"), "${{ toJSON(needs) }}")
+        script = _step_script(steps[0])
+        ok = {"verify": {"result": "success"}, "musl": {"result": "success"},
+              "cross-platform": {"result": "success"}}
+        cases = [(ok, 0), ({}, 1)]
+        for result in ("failure", "cancelled", "skipped", None):
+            for job in ok:
+                cases.append(({**ok, job: {"result": result}}, 1))
+        for needs, want in cases:
+            with self.subTest(needs=needs):
+                r = _bash(script, {"NEEDS_JSON": json.dumps(needs)})
+                self.assertEqual(r.returncode != 0, bool(want), r.stdout + r.stderr)
+                if want:
+                    self.assertIn("::error::", r.stdout)
+
+    def test_the_alert_watches_the_rust_engine(self):
+        names = TheAlertPathNamesWorkflowsThatExist.NAMES
+        watched = TheAlertPathNamesWorkflowsThatExist._workflow_run_lists(
+            (ROOT / ".github" / "workflows" / "alert-on-failure.yml").read_text(encoding="utf-8"))
+        self.assertIn("rust-engine.yml", {names.get(n) for n in watched})
+
+    def test_ops_names_the_gate_and_the_alert(self):
+        ops = (ROOT / "docs" / "ops.md").read_text(encoding="utf-8")
+        self.assertIn("`rust-gates`", ops)
+        self.assertIn("`rust-engine`", ops)
 
 
 class EveryToolModuleRunsIsolated(unittest.TestCase):
@@ -1385,6 +1447,168 @@ class TheReleaseTagIsCheckedBeforeAnythingFetchesIt(unittest.TestCase):
         refs = [ln.strip() for ln in checkout if ln.strip().startswith("ref:")]
         self.assertEqual(refs, ["ref: ${{ steps.tag.outputs.ref }}"])
         self.assertIn("id: tag", "\n".join(self._check("publish-dist.yml")[1]))
+
+
+class TheEnginePublisherRefusesAnyoneButTheMaintainer(TagPublishersRefuseAnyoneButTheMaintainer):
+    """#811 AR-25: release-engine.yml published the engine binary, the Homebrew formula and the
+    npm packages from any `engine-v*` tag with none of its siblings' guards. It has several jobs,
+    so the maintainer step is the first step of its first job, `guard`, which every other job
+    needs; the inherited tests run that step and look for the on-main check."""
+
+    PUBLISHERS = ("release-engine.yml",)
+
+    def _guard(self, name):
+        text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        jobs = _jobs(text)
+        self.assertEqual(next(iter(jobs), None), "guard", f"{name}: guard is not the first job")
+        steps = _steps(jobs["guard"])
+        self.assertTrue(steps, f"{name}: no guard steps parsed")
+        return text, steps
+
+
+class TheEngineTagIsCheckedBeforeAnythingFetchesIt(TheReleaseTagIsCheckedBeforeAnythingFetchesIt):
+    """#811 AR-25: the engine tag grammar, `engine-vMAJOR.MINOR.PATCH`, checked in the guard job
+    before its checkout, exactly as the siblings check `vMAJOR.MINOR.PATCH`."""
+
+    PUBLISHERS = ("release-engine.yml",)
+    GOOD = ("engine-v0.1.0", "engine-v1.1.1", "engine-v10.20.30")
+    BAD = ("v1.0.0", "main", "engine-v1", "engine-v1.0", "engine-v1.0.0-rc1", "engine-v1.0.0 ",
+           " engine-v1.0.0", "engine-v1.0.0\nmain", "refs/tags/engine-v1.0.0",
+           "engine-v1.0.0:refs/heads/x", "-engine-v1.0.0", "engine-v01x.0.0", "engine-1.0.0", "")
+
+    def test_the_engine_tag_reaches_the_check_through_env_and_the_checkout_takes_it(self):
+        steps, step = self._check("release-engine.yml")
+        self.assertEqual(_step_env(step).get("TAG"), "${{ github.ref_name }}")
+        self.assertIn("id: tag", "\n".join(step))
+        checkout = next(s for s in steps if any("actions/checkout@" in ln for ln in s))
+        refs = [ln.strip() for ln in checkout if ln.strip().startswith("ref:")]
+        self.assertEqual(refs, ["ref: ${{ steps.tag.outputs.ref }}"])
+
+
+class TheEngineReleaseRunsOnlyBehindItsGuard(unittest.TestCase):
+    """#811 AR-25: every job of release-engine.yml depends on `guard`, which refuses a
+    lightweight tag, a tag off main, a tag that is not `engine-v` + ENGINE_VERSION and a run that
+    is not on that tag; the workspace tests and parity oracles pass before anything publishes; a
+    missing NPM_TOKEN is a visible warning, not a silent skip; a published asset is never
+    replaced. The guard's tag step is run here against real repositories."""
+
+    PATH = ROOT / ".github" / "workflows" / "release-engine.yml"
+    STEP = "The tag is annotated, on main, at this run's commit, and names ENGINE_VERSION"
+
+    def _jobs(self):
+        return _jobs(self.PATH.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _needs(job_lines):
+        found = [ln.split(":", 1)[1].split(" #", 1)[0].strip() for ln in job_lines
+                 if re.match(r"^    needs:", ln)]
+        if not found:
+            return set()
+        value = found[0]
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1]
+        return {n.strip() for n in value.split(",") if n.strip()}
+
+    def _closure(self, jobs, name):
+        seen, todo = set(), [name]
+        while todo:
+            for dep in self._needs(jobs[todo.pop()]):
+                if dep not in seen:
+                    seen.add(dep)
+                    todo.append(dep)
+        return seen
+
+    def test_every_other_job_needs_the_guard(self):
+        jobs = self._jobs()
+        self.assertEqual(next(iter(jobs)), "guard")
+        self.assertEqual(self._needs(jobs["guard"]), set())
+        self.assertGreaterEqual(len(jobs), 4)
+        for name in jobs:
+            if name == "guard":
+                continue
+            with self.subTest(job=name):
+                self.assertIn("guard", self._closure(jobs, name),
+                              f"{name} can run without the guard")
+
+    def test_the_guard_never_holds_a_write_token(self):
+        guard = self._jobs()["guard"]
+        self.assertEqual([ln for ln in guard if re.match(r"^\s+[a-z-]+:\s*write\b", ln)
+                          or re.match(r"^\s+permissions:\s*write", ln)], [])
+        self.assertTrue(any(re.match(r"^    timeout-minutes:\s*\d+", ln) for ln in guard))
+
+    def test_the_workspace_tests_and_oracles_pass_before_anything_publishes(self):
+        jobs = self._jobs()
+        gates = [name for name, lines in jobs.items()
+                 if "cargo test --workspace --locked" in "\n".join(lines)
+                 and "scripts/rust_*_oracle.py" in "\n".join(lines)]
+        self.assertEqual(len(gates), 1, "no single test-gate job")
+        for name in ("publish", "publish-npm"):
+            with self.subTest(job=name):
+                self.assertIn(gates[0], self._closure(jobs, name))
+
+    def test_a_published_asset_is_never_replaced(self):
+        code = [ln.split("#", 1)[0] for ln in self.PATH.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([ln for ln in code if "--clobber" in ln], [])
+        self.assertIn('gh release upload "$TAG_NAME" dist/*', "\n".join(code))
+
+    def test_a_missing_npm_token_is_a_warning_not_a_silent_skip(self):
+        step = next(s for s in _steps(self._jobs()["publish-npm"])
+                    if "NODE_AUTH_TOKEN" in "\n".join(s))
+        self.assertEqual(_step_env(step).get("NODE_AUTH_TOKEN"), "${{ secrets.NPM_TOKEN }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _bash(_step_script(step), {"NODE_AUTH_TOKEN": "", "TAG_NAME": "engine-v1.2.3",
+                                           "GITHUB_STEP_SUMMARY": str(Path(tmp) / "s")}, cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("::warning::", r.stdout)
+            self.assertIn("NPM_TOKEN", r.stdout)
+
+    def _run_tag_step(self, *, lightweight=False, off_main=False, version="1.2.3",
+                      tag="engine-v1.2.3", run_ref=None, run_sha=None):
+        step = _named_step(_steps(self._jobs()["guard"]), self.STEP)
+        self.assertIsNotNone(step, "the guard has no annotated/on-main/version step")
+        env = _step_env(step)
+        self.assertEqual(env.get("TAG"), "${{ steps.tag.outputs.tag }}")
+        self.assertEqual(env.get("RUN_REF"), "${{ github.ref }}")
+        self.assertEqual(env.get("RUN_SHA"), "${{ github.sha }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = lambda *a: subprocess.run(["git", *a], cwd=repo,
+                                            env={**os.environ, **_GIT_FIXTURE_ENV}, check=True,
+                                            capture_output=True, text=True).stdout.strip()
+            git("init", "-q", "-b", "main")
+            (repo / "ENGINE_VERSION").write_text("1.2.3\n", encoding="utf-8")
+            git("add", "ENGINE_VERSION")
+            git("commit", "-q", "-m", "base")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            if off_main:
+                git("checkout", "-q", "-b", "side")
+            (repo / "ENGINE_VERSION").write_text(version + "\n", encoding="utf-8")
+            git("commit", "-q", "--allow-empty", "-am", "cut")
+            if not off_main:
+                git("update-ref", "refs/remotes/origin/main", "HEAD")
+            if lightweight:
+                git("tag", tag)
+            else:
+                git("tag", "-a", tag, "-m", tag)
+            head = git("rev-parse", "HEAD")
+            return _bash(_step_script(step), {
+                "TAG": tag, "RUN_REF": run_ref or f"refs/tags/{tag}",
+                "RUN_SHA": run_sha or head}, cwd=repo)
+
+    def test_an_annotated_tag_on_main_naming_the_version_passes(self):
+        r = self._run_tag_step()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_the_guard_refuses_each_unsafe_tag(self):
+        cases = {"lightweight tag": {"lightweight": True},
+                 "tag off main": {"off_main": True},
+                 "tag is not ENGINE_VERSION": {"version": "1.2.4"},
+                 "run on a branch": {"run_ref": "refs/heads/engine-v1.2.3"},
+                 "run builds another commit": {"run_sha": "0" * 40}}
+        for label, kwargs in cases.items():
+            with self.subTest(case=label):
+                r = self._run_tag_step(**kwargs)
+                self.assertNotEqual(r.returncode, 0, f"{label} passed: {r.stdout}{r.stderr}")
 
 
 class AReleaseForAnOlderTagIsNeverLatest(unittest.TestCase):

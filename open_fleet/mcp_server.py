@@ -43,6 +43,42 @@ from open_fleet.state import read_decisions, read_workspace_status
 PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
+# Path arguments confined to the server's workspace (the native of-mcp rule; AR-15).
+_CONFINED_PATH_ARGS = ("sessions_dir", "db_path", "contract_path", "contract_source", "manifest")
+
+
+def _confine(workspace: Path, raw: str) -> Path:
+    """Resolve `raw` strictly inside `workspace`, or raise ValueError (port of `confine_path`)."""
+    text = str(raw).strip()
+    if not text or "\0" in text:
+        raise ValueError("invalid empty or NUL path")
+    candidate = Path(text)
+    if ".." in candidate.parts:
+        raise ValueError(f"path {raw!r} escapes confined workspace (parent-dir '..' traversal refused)")
+    base = workspace.resolve(strict=True)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    existing = Path(os.path.normpath(candidate))
+    missing: list[str] = []
+    while not os.path.lexists(existing):
+        if existing.parent == existing:
+            raise ValueError(f"path {raw!r} has no valid ancestor")
+        missing.append(existing.name)
+        existing = existing.parent
+    try:
+        resolved = existing.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"refusing dangling or unresolvable path {raw!r}: {exc}") from exc
+    for seg in reversed(missing):
+        resolved = resolved / seg
+    if resolved != base and base not in resolved.parents:
+        raise ValueError(f"path {raw!r} resolves outside confined workspace {base}")
+    return resolved
+
+
+def _mcp_opt_in(var: str) -> bool:
+    return os.environ.get(var, "").strip() == "1"
+
 
 def _run_helper(
     root: Path,
@@ -502,12 +538,43 @@ class OpenFleetMCPServer:
             ],
         }
 
+    def _confine_args(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Refuse a `root` override and confine every path argument to the workspace (AR-15)."""
+        out = dict(args)
+        raw_root = str(args.get("root") or "").strip()
+        if raw_root:
+            if ".." in Path(raw_root).parts:
+                raise ValueError(f"untrusted root override refused: {raw_root!r}")
+            try:
+                same = Path(raw_root).resolve(strict=True) == self.root.resolve()
+            except (OSError, RuntimeError):
+                same = False
+            if not same:
+                raise ValueError(f"untrusted root override {raw_root!r} does not match trusted catalog root {self.root}")
+        repo = self.repo
+        if str(args.get("repo") or "").strip():
+            repo = _confine(self.repo, str(args["repo"]))
+            out["repo"] = str(repo)
+        for key in _CONFINED_PATH_ARGS:
+            if str(args.get(key) or "").strip():
+                out[key] = str(_confine(repo, str(args[key])))
+        return out
+
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = arguments if isinstance(arguments, dict) else {}
         is_error = False
         result: Any
 
-        if name == "fleet_doctor":
+        refusal = ""
+        try:
+            args = self._confine_args(args)
+        except (ValueError, OSError) as exc:
+            refusal = str(exc) or "path argument refused"
+
+        if refusal:
+            is_error = True
+            result = {"ok": False, "error": refusal}
+        elif name == "fleet_doctor":
             result = doctor(self.root, runtime=args.get("runtime"))
             result["mcp_config_claude"] = build_mcp_config("claude", self.root)
         elif name == "fleet_route_mission":
@@ -670,6 +737,20 @@ class OpenFleetMCPServer:
             except (ValueError, FileNotFoundError, OSError) as exc:
                 is_error = True
                 result = {"error": str(exc)}
+        elif name == "fleet_session_approve_gate" and not _mcp_opt_in("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE"):
+            sid = str(args.get("session_id") or "<session_id>")
+            gate = str(args.get("gate") or "<gate>")
+            is_error = True
+            result = {
+                "ok": False,
+                "refused": True,
+                "error": (
+                    "human one-way gate approval over MCP is refused by default: an autonomous agent must not "
+                    "self-approve a human gate. Have the human operator run `open-fleet session approve "
+                    f"{sid} --gate {gate} --actor \"<name>\" --rationale \"<why>\"` in their terminal or approve it "
+                    "in the Mission Control UI (operators may explicitly opt in via OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1)."
+                ),
+            }
         elif name == "fleet_session_approve_gate":
             repo = Path(str(args.get("repo") or self.repo)).expanduser().resolve()
             sdir = Path(str(args["sessions_dir"])).expanduser().resolve() if args.get("sessions_dir") else None
@@ -708,6 +789,20 @@ class OpenFleetMCPServer:
             result = {"sessions": list_sessions(repo=repo, sessions_dir=sdir)}
             if args.get("include_benchmark"):
                 result["benchmark"] = benchmark_progressive_savings(self.root)
+        elif (
+            name == "fleet_solo_review"
+            and str(args.get("nc_command") or "").strip()
+            and not _mcp_opt_in("OPEN_FLEET_MCP_ALLOW_EXECUTE_NC")
+        ):
+            is_error = True
+            result = {
+                "ok": False,
+                "error": (
+                    "nc_command over MCP is disabled by default (fail-closed against arbitrary host command "
+                    "execution). Run `open-fleet solo-review --nc-command ...` in your terminal, or explicitly "
+                    "opt in via OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1."
+                ),
+            }
         elif name == "fleet_solo_review":
             repo = Path(str(args.get("repo") or self.repo)).expanduser().resolve()
             try:

@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -1041,22 +1041,7 @@ pub fn cmd_append(args: &AppendArgs) -> i32 {
             }
         }
     }
-    let exists = args.file.exists();
-    let write_res = (|| -> Result<(), std::io::Error> {
-        let mut fh = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&args.file)?;
-        if !exists {
-            fh.write_all(
-                b"# DECISIONS\n\n`ts \xc2\xb7 gate-or-ask-id \xc2\xb7 class \xc2\xb7 answer \xc2\xb7 why \xc2\xb7 task_id?`\n\n",
-            )?;
-        }
-        fh.write_all(line.as_bytes())?;
-        fh.write_all(b"\n")?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
+    if let Err(err) = append_record(&args.file, &line) {
         eprintln!(
             "decisions: could not run: {} could not be appended: {err}",
             args.file.display()
@@ -1065,6 +1050,42 @@ pub fn cmd_append(args: &AppendArgs) -> i32 {
     }
     println!("{line}");
     EXIT_OK
+}
+
+/// The bytes one append writes: the header for a new file, a newline that ends an unterminated
+/// last line (else the record is glued onto it and neither parses as itself), the record and its
+/// newline. One buffer, so one `write_all` (#811 AR-08, AR-39).
+fn append_record_bytes(exists: bool, last_byte: Option<u8>, line: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(line.len() + 96);
+    if !exists {
+        buf.extend_from_slice(
+            b"# DECISIONS\n\n`ts \xc2\xb7 gate-or-ask-id \xc2\xb7 class \xc2\xb7 answer \xc2\xb7 why \xc2\xb7 task_id?`\n\n",
+        );
+    } else if last_byte.is_some_and(|b| b != b'\n') {
+        buf.push(b'\n');
+    }
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    buf
+}
+
+/// Append one record with a single write on a file opened in append mode, so two concurrent
+/// appenders cannot interleave inside a record (#811 AR-39).
+fn append_record(path: &Path, line: &str) -> std::io::Result<()> {
+    let exists = path.exists();
+    let mut fh = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let mut last_byte = None;
+    if fh.metadata()?.len() > 0 {
+        let mut one = [0u8; 1];
+        fh.seek(SeekFrom::End(-1))?;
+        fh.read_exact(&mut one)?;
+        last_byte = Some(one[0]);
+    }
+    fh.write_all(&append_record_bytes(exists, last_byte, line))
 }
 
 pub fn cmd_active(file: &Path, pin_ref: Option<&str>, json_out: bool) -> i32 {
@@ -1554,4 +1575,86 @@ pub fn cmd_sign_grant(args: &SignGrantArgs) -> i32 {
     println!("{}", hex::encode(sig.to_bytes()));
     eprintln!("decisions: signed for ts={ts} — append this grant with --ts {ts}");
     EXIT_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REC: &str = "2026-09-02T00:00:00Z \u{b7} gate-b \u{b7} taste \u{b7} b \u{b7} why";
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("of-ledgers-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn append_bytes_end_an_unterminated_last_line_in_one_buffer() {
+        assert_eq!(
+            append_record_bytes(true, Some(b'1'), REC),
+            format!("\n{REC}\n").into_bytes()
+        );
+        assert_eq!(
+            append_record_bytes(true, Some(b'\n'), REC),
+            format!("{REC}\n").into_bytes()
+        );
+        assert_eq!(
+            append_record_bytes(true, None, REC),
+            format!("{REC}\n").into_bytes()
+        );
+        let fresh = append_record_bytes(false, None, REC);
+        assert!(fresh.starts_with(b"# DECISIONS\n\n"));
+        assert!(fresh.ends_with(format!("\n\n{REC}\n").as_bytes()));
+    }
+
+    #[test]
+    fn append_onto_an_unterminated_ledger_keeps_both_records() {
+        let dir = scratch("unterminated");
+        let file = dir.join("DECISIONS.md");
+        fs::write(
+            &file,
+            "2026-09-01T00:00:00Z \u{b7} gate-a \u{b7} taste \u{b7} a \u{b7} why",
+        )
+        .unwrap();
+        append_record(&file, REC).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+        assert!(text.ends_with(&format!("why\n{REC}\n")), "{text:?}");
+    }
+
+    #[test]
+    fn concurrent_appenders_never_glue_or_lose_a_record() {
+        let dir = scratch("concurrent");
+        let file = dir.join("DECISIONS.md");
+        fs::write(&file, "# DECISIONS\n\n").unwrap();
+        let (threads, rounds) = (8usize, 25usize);
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for r in 0..rounds {
+                        let line = format!("{REC} t{t}r{r}");
+                        append_record(&file, &line).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let records: Vec<&str> = text.lines().filter(|l| l.starts_with("2026-")).collect();
+        assert_eq!(records.len(), threads * rounds);
+        for rec in records {
+            assert_eq!(rec.matches("2026-").count(), 1, "glued: {rec:?}");
+            assert!(rec.starts_with(REC), "{rec:?}");
+        }
+    }
 }

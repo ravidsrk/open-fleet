@@ -309,7 +309,7 @@ fn check_claude_floor_hook(home: &Path) -> bool {
             };
             for h in inner {
                 if let Some(cmd) = h.get("command").and_then(|v| v.as_str()) {
-                    if cmd.contains("open-fleet") && cmd.contains("floor") {
+                    if is_own_floor_command(cmd) && !own_executable_is_gone(cmd) {
                         return true;
                     }
                 }
@@ -319,11 +319,252 @@ fn check_claude_floor_hook(home: &Path) -> bool {
     false
 }
 
+/// One of this installer's own hook commands, split into words: leading `NAME=value`
+/// assignments, the executable word and its argument words (AR-61). `None` when the text is
+/// not a plain command line of that shape (a redirect, a pipe, an expansion, a list ...), so a
+/// user hook that merely mentions the words is never taken for ours.
+struct OwnCommand {
+    assigns: Vec<(String, String)>,
+    exe: String,
+    args: Vec<String>,
+}
+
+fn split_plain_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => cur.push(ch),
+                        None => return None,
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(ch @ ('"' | '\\')) => cur.push(ch),
+                            Some(ch) => {
+                                cur.push('\\');
+                                cur.push(ch);
+                            }
+                            None => return None,
+                        },
+                        Some('$' | '`') | None => return None,
+                        Some(ch) => cur.push(ch),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                cur.push(chars.next()?);
+            }
+            c if c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c) || !c.is_ascii() => {
+                in_word = true;
+                cur.push(c);
+            }
+            _ => return None,
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Some(words)
+}
+
+fn parse_own_command(cmd: &str) -> Option<OwnCommand> {
+    let mut words = split_plain_words(cmd)?.into_iter().peekable();
+    let mut assigns = Vec::new();
+    while let Some(w) = words.peek() {
+        let Some((name, value)) = w.split_once('=') else {
+            break;
+        };
+        let mut nc = name.chars();
+        let ident = nc
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && nc.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ident {
+            break;
+        }
+        assigns.push((name.to_string(), value.to_string()));
+        words.next();
+    }
+    let exe = words.next()?;
+    Some(OwnCommand {
+        assigns,
+        exe,
+        args: words.collect(),
+    })
+}
+
+fn parse_own_open_fleet(cmd: &str) -> Option<OwnCommand> {
+    parse_own_command(cmd).filter(|c| c.exe.contains("open-fleet"))
+}
+
+fn is_own_floor_command(cmd: &str) -> bool {
+    parse_own_open_fleet(cmd).is_some_and(|c| {
+        c.args.first().map(String::as_str) == Some("floor")
+            || c.args
+                .iter()
+                .map(String::as_str)
+                .eq(["hook", "--mode", "floor"])
+    })
+}
+
+/// The floor hook command older installs wrote. `open-fleet floor` exits 1 on findings and 2
+/// when it cannot run, so as a Stop/TaskCompleted hook it never blocked on findings (AR-04).
+fn is_old_floor_hook_command(cmd: &str) -> bool {
+    parse_own_open_fleet(cmd)
+        .is_some_and(|c| c.args.iter().map(String::as_str).eq(["floor", "--quiet"]))
+}
+
+/// AR-04: rewrite, in place, each of our old `floor --quiet` entries to the current binary's
+/// `hook --mode floor`, keeping its assignments and other keys. A user's own hook, or a floor
+/// command with other arguments, is left alone.
+fn upgrade_own_floor_entries(entries: &mut [Value], quoted_bin: &str) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for h in arr.iter_mut() {
+            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if !is_old_floor_hook_command(cmd) {
+                continue;
+            }
+            let Some(own) = parse_own_open_fleet(cmd) else {
+                continue;
+            };
+            let mut parts: Vec<String> = own
+                .assigns
+                .iter()
+                .map(|(n, v)| format!("{n}={}", shell_single_quote(v)))
+                .collect();
+            parts.push(format!("{quoted_bin} hook --mode floor"));
+            if let Some(map) = h.as_object_mut() {
+                map.insert("command".to_string(), Value::String(parts.join(" ")));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn is_own_deny_command(cmd: &str) -> bool {
+    parse_own_open_fleet(cmd).is_some_and(|c| {
+        c.args.first().map(String::as_str) == Some("deny-hook")
+            || c.args
+                .iter()
+                .map(String::as_str)
+                .eq(["hook", "--mode", "deny"])
+    })
+}
+
 fn is_deny_hook_command(cmd: &str) -> bool {
-    cmd.contains("deny-hook.sh")
-        || (cmd.contains("open-fleet")
-            && (cmd.contains("deny-hook")
-                || (cmd.contains("hook") && cmd.contains("--mode") && cmd.contains("deny"))))
+    cmd.contains("deny-hook.sh") || is_own_deny_command(cmd)
+}
+
+/// True when the command is ours and names an absolute executable that is not a file: the host
+/// cannot start it, so the hook never runs. A bare name or a `$VAR` cannot be judged here.
+fn own_executable_is_gone(cmd: &str) -> bool {
+    parse_own_open_fleet(cmd).is_some_and(|c| {
+        let exe = Path::new(&c.exe);
+        exe.is_absolute() && !exe.is_file()
+    })
+}
+
+/// Rebuild one of our commands around `quoted_bin`, keeping its assignments and arguments.
+fn rebuild_own_command(cmd: &str, quoted_bin: &str) -> Option<String> {
+    let c = parse_own_open_fleet(cmd)?;
+    let mut parts: Vec<String> = c
+        .assigns
+        .iter()
+        .map(|(n, v)| format!("{n}={}", shell_single_quote(v)))
+        .collect();
+    parts.push(quoted_bin.to_string());
+    parts.extend(c.args.iter().cloned());
+    Some(parts.join(" "))
+}
+
+/// Host timeout for our PreToolUse deny hook. The hook ends its own evaluation at 10 s
+/// (`of_hook::DEFAULT_DEADLINE_MS`), well inside this.
+const DENY_HOOK_TIMEOUT_SECS: u64 = 30;
+
+/// AR-02: give each of our PreToolUse deny entries `"onFailure": "block"` and a numeric
+/// `timeout`, so a hook that times out, crashes or cannot start blocks the call (Claude Code
+/// 2.1.295 or later; older hosts ignore the key). Older installs lacked both.
+fn upgrade_own_deny_entries(entries: &mut [Value]) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for h in arr.iter_mut() {
+            let ours = h
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(is_own_deny_command);
+            let Some(map) = h.as_object_mut().filter(|_| ours) else {
+                continue;
+            };
+            if map.get("onFailure").and_then(Value::as_str) != Some("block") {
+                map.insert("onFailure".to_string(), json!("block"));
+                changed = true;
+            }
+            if !map.get("timeout").is_some_and(Value::is_number) {
+                map.insert("timeout".to_string(), json!(DENY_HOOK_TIMEOUT_SECS));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Replace, in place, every one of our commands in `entries` whose executable is gone (AR-61).
+fn repair_gone_commands(
+    entries: &mut [Value],
+    is_ours: fn(&str) -> bool,
+    quoted_bin: &str,
+) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for h in arr.iter_mut() {
+            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if !is_ours(cmd) || !own_executable_is_gone(cmd) {
+                continue;
+            }
+            if let (Some(fresh), Some(map)) =
+                (rebuild_own_command(cmd, quoted_bin), h.as_object_mut())
+            {
+                map.insert("command".to_string(), Value::String(fresh));
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn has_worktree_boundary_assignment(cmd: &str) -> bool {
@@ -350,7 +591,7 @@ fn check_claude_deny_hook(home: &Path) -> bool {
         };
         for h in inner {
             if let Some(cmd) = h.get("command").and_then(|v| v.as_str()) {
-                if is_deny_hook_command(cmd) {
+                if is_deny_hook_command(cmd) && !own_executable_is_gone(cmd) {
                     return true;
                 }
             }
@@ -511,12 +752,115 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
-    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
-        let meta = fs::symlink_metadata(dst).map_err(|e| format!("stat {}: {e}", dst.display()))?;
-        if meta.file_type().is_symlink() || meta.is_file() {
-            fs::remove_file(dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
+/// File a copy-mode install writes into each mission directory it copies (AR-19). Its presence
+/// proves the directory is the installer's own, so a later `init` may replace it.
+const COPY_MARKER: &str = ".open-fleet-installed";
+
+/// What sits at a skill destination, and whether `init` may replace it (AR-19).
+enum SkillDest {
+    Missing,
+    Symlink,
+    OwnCopy,
+}
+
+/// True when `dst` holds exactly the regular files and directories of `src` (as
+/// `copy_dir_recursive` would copy them), byte for byte, ignoring the installer's marker.
+fn dir_matches_source(src: &Path, dst: &Path) -> bool {
+    let Ok(src_rd) = fs::read_dir(src) else {
+        return false;
+    };
+    let mut want: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for entry in src_rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let p = entry.path();
+        if p.is_dir() || p.is_file() {
+            want.push((entry.file_name(), p));
+        }
+    }
+    let Ok(dst_rd) = fs::read_dir(dst) else {
+        return false;
+    };
+    let mut have = 0usize;
+    for entry in dst_rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name() != COPY_MARKER {
+            have += 1;
+        }
+    }
+    if have != want.len() {
+        return false;
+    }
+    want.iter().all(|(name, s)| {
+        let d = dst.join(name);
+        let Ok(dm) = fs::symlink_metadata(&d) else {
+            return false;
+        };
+        if s.is_dir() {
+            dm.is_dir() && dir_matches_source(s, &d)
         } else {
+            dm.is_file()
+                && fs::read(s)
+                    .ok()
+                    .is_some_and(|a| fs::read(&d).ok() == Some(a))
+        }
+    })
+}
+
+/// Classify a skill destination. A symlink is replaced (the link only, never its target); a
+/// real directory only when the installer's marker proves it wrote it or it is identical to the
+/// source; anything else is the user's and is refused, so nothing is deleted (AR-19).
+fn check_skill_dest(src: &Path, dst: &Path) -> Result<SkillDest, String> {
+    let meta = match fs::symlink_metadata(dst) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SkillDest::Missing),
+        Err(e) => return Err(format!("stat {}: {e}", dst.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(SkillDest::Symlink);
+    }
+    if meta.is_dir() {
+        let marked = fs::symlink_metadata(dst.join(COPY_MARKER)).is_ok_and(|m| m.is_file());
+        if marked || dir_matches_source(src, dst) {
+            return Ok(SkillDest::OwnCopy);
+        }
+        return Err(format!(
+            "{} exists and is a real directory; remove it before linking",
+            dst.display()
+        ));
+    }
+    if meta.is_file() {
+        return Err(format!(
+            "{} exists and is a regular file; remove it before linking",
+            dst.display()
+        ));
+    }
+    Err(format!(
+        "{} exists and is not a link or a directory; remove it before linking",
+        dst.display()
+    ))
+}
+
+fn copy_skill(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive(src, dst)?;
+    let marker = dst.join(COPY_MARKER);
+    fs::write(
+        &marker,
+        "Copied by `open-fleet init`; init replaces this directory on its next run.\n",
+    )
+    .map_err(|e| format!("write {}: {e}", marker.display()))
+}
+
+fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
+    match check_skill_dest(src, dst)? {
+        SkillDest::Missing => {}
+        SkillDest::Symlink => {
+            fs::remove_file(dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
+        }
+        SkillDest::OwnCopy => {
             fs::remove_dir_all(dst).map_err(|e| format!("rmdir {}: {e}", dst.display()))?;
         }
     }
@@ -529,10 +873,10 @@ fn install_skill(src: &Path, dst: &Path, mode: &str) -> Result<(), String> {
         }
         #[cfg(not(unix))]
         {
-            return copy_dir_recursive(src, dst);
+            return copy_skill(src, dst);
         }
     }
-    copy_dir_recursive(src, dst)
+    copy_skill(src, dst)
 }
 
 fn verify_settings_path_safe(settings_path: &Path) -> Result<(), String> {
@@ -686,7 +1030,7 @@ fn merge_claude_hooks_inner(
         .ok_or_else(|| "settings.json `hooks` must be a JSON object".to_string())?;
 
     let quoted_bin = shell_single_quote(bin_cmd);
-    let floor_cmd = format!("{quoted_bin} floor --quiet");
+    let floor_cmd = format!("{quoted_bin} hook --mode floor");
     let deny_cmd = if let Some(wt) = worktree {
         let canon_wt = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
         let wt_str = canon_wt.to_string_lossy();
@@ -709,6 +1053,12 @@ fn merge_claude_hooks_inner(
             .as_array_mut()
             .ok_or_else(|| format!("settings.json `hooks.{event}` must be an array"))?;
 
+        if repair_gone_commands(entries, is_own_floor_command, &quoted_bin) {
+            changed = true;
+        }
+        if upgrade_own_floor_entries(entries, &quoted_bin) {
+            changed = true;
+        }
         let already = entries.iter().any(|entry| {
             entry
                 .get("hooks")
@@ -717,7 +1067,7 @@ fn merge_claude_hooks_inner(
                     arr.iter().any(|h| {
                         h.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|c| c.contains("open-fleet") && c.contains("floor"))
+                            .map(is_own_floor_command)
                             .unwrap_or(false)
                     })
                 })
@@ -745,6 +1095,12 @@ fn merge_claude_hooks_inner(
             .as_array_mut()
             .ok_or_else(|| "settings.json `hooks.PreToolUse` must be an array".to_string())?;
 
+        if repair_gone_commands(pre_entries, is_own_deny_command, &quoted_bin) {
+            changed = true;
+        }
+        if upgrade_own_deny_entries(pre_entries) {
+            changed = true;
+        }
         if worktree.is_some() {
             let already_armed = pre_entries.iter().any(|entry| {
                 entry
@@ -797,7 +1153,8 @@ fn merge_claude_hooks_inner(
                             {
                                 "type": "command",
                                 "command": deny_cmd,
-                                "timeout": 30
+                                "timeout": DENY_HOOK_TIMEOUT_SECS,
+                                "onFailure": "block"
                             }
                         ]
                     }));
@@ -826,7 +1183,8 @@ fn merge_claude_hooks_inner(
                         {
                             "type": "command",
                             "command": deny_cmd,
-                            "timeout": 30
+                            "timeout": DENY_HOOK_TIMEOUT_SECS,
+                            "onFailure": "block"
                         }
                     ]
                 }));
@@ -921,6 +1279,38 @@ pub fn install(cfg: &InstallConfig) -> Result<InstallReport, String> {
     } else {
         None
     };
+
+    // AR-19: check every skill destination and every settings file before the first write, so a
+    // refusal or a bad settings file never follows a change.
+    for profile in &selected {
+        if !cfg.floor_only {
+            let skills_dir = base_dir.join(profile.skills_rel);
+            if fs::symlink_metadata(&skills_dir).is_ok() && !skills_dir.is_dir() {
+                return Err(format!(
+                    "{} exists and is not a directory",
+                    skills_dir.display()
+                ));
+            }
+            for m in &missions {
+                check_skill_dest(&catalog_root.join("skills").join(m), &skills_dir.join(m))?;
+            }
+        }
+        if (cfg.with_hooks || cfg.floor_only) && profile.supports_hooks {
+            if let Some(rel) = profile.settings_rel {
+                let sp = base_dir.join(rel);
+                if cfg.floor_only {
+                    merge_claude_floor_only_hooks(&sp, &exe_raw, true)?;
+                } else {
+                    merge_claude_floor_hooks_with_worktree(
+                        &sp,
+                        &exe_raw,
+                        project_worktree.as_deref(),
+                        true,
+                    )?;
+                }
+            }
+        }
+    }
 
     let mut targets = Vec::new();
     let mut any_user_unarmed_hook = false;
@@ -1070,6 +1460,206 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn hook_commands(parsed: &Value, event: &str) -> Vec<String> {
+        parsed["hooks"][event]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .flat_map(|e| e["hooks"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|h| h["command"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_hook_whose_binary_is_gone_is_not_wired_and_is_repaired_in_place() {
+        // AR-61 (#811): a moved binary left init and doctor reporting the hooks wired.
+        let home = fresh_tmp("stale-bin-home");
+        let claude = home.join(".claude");
+        fs::create_dir_all(&claude).expect("mkdir");
+        let sp = claude.join("settings.json");
+        let gone = shell_single_quote(&home.join("old place/open-fleet").to_string_lossy());
+        let doc = json!({"hooks": {
+            "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": format!("{gone} floor --quiet"), "timeout": 30}]}],
+            "TaskCompleted": [{"matcher": "*", "hooks": [{"type": "command", "command": format!("{gone} floor --quiet"), "timeout": 30}]}],
+            "PreToolUse": [{"matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit", "hooks": [{"type": "command", "command": format!("{gone} hook --mode deny"), "timeout": 30}]}],
+        }});
+        fs::write(&sp, serde_json::to_string(&doc).expect("ser")).expect("write");
+        assert!(
+            !check_claude_floor_hook(&home),
+            "a missing floor binary is not wired"
+        );
+        assert!(
+            !check_claude_deny_hook(&home),
+            "a missing deny binary is not wired"
+        );
+
+        let new_bin = home.join("bin/open-fleet");
+        fs::create_dir_all(new_bin.parent().expect("parent")).expect("mkdir");
+        fs::write(&new_bin, b"#!/bin/sh\n").expect("write bin");
+        let new_bin_s = new_bin.to_string_lossy().into_owned();
+        merge_claude_floor_hooks(&sp, &new_bin_s, false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read")).expect("json");
+        let q = shell_single_quote(&new_bin_s);
+        for event in ["Stop", "TaskCompleted"] {
+            assert_eq!(
+                parsed["hooks"][event].as_array().expect("arr").len(),
+                1,
+                "{event}"
+            );
+            assert_eq!(
+                hook_commands(&parsed, event),
+                vec![format!("{q} hook --mode floor")]
+            );
+        }
+        assert_eq!(
+            parsed["hooks"]["PreToolUse"].as_array().expect("arr").len(),
+            1
+        );
+        assert_eq!(
+            hook_commands(&parsed, "PreToolUse"),
+            vec![format!("{q} hook --mode deny")]
+        );
+        assert!(check_claude_floor_hook(&home));
+        assert!(check_claude_deny_hook(&home));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_user_hook_that_only_mentions_the_words_does_not_count_as_ours() {
+        let home = fresh_tmp("words-home");
+        let claude = home.join(".claude");
+        fs::create_dir_all(&claude).expect("mkdir");
+        let sp = claude.join("settings.json");
+        let user_stop = "echo 'open-fleet session ended, floor next' >> /tmp/floor-notes.log";
+        let user_pre = "echo open-fleet hook --mode deny >> /tmp/notes.log";
+        let doc = json!({"hooks": {
+            "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": user_stop}]}],
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": user_pre}]}],
+        }});
+        fs::write(&sp, serde_json::to_string(&doc).expect("ser")).expect("write");
+        assert!(!check_claude_floor_hook(&home));
+        assert!(!check_claude_deny_hook(&home));
+        merge_claude_floor_hooks(&sp, "open-fleet", false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read")).expect("json");
+        let stop = hook_commands(&parsed, "Stop");
+        assert_eq!(stop.len(), 2, "{stop:?}");
+        assert!(stop.contains(&user_stop.to_string()));
+        assert!(stop.contains(&"'open-fleet' hook --mode floor".to_string()));
+        let pre = hook_commands(&parsed, "PreToolUse");
+        assert_eq!(pre.len(), 2, "{pre:?}");
+        assert!(pre.contains(&user_pre.to_string()));
+        assert!(pre.contains(&"'open-fleet' hook --mode deny".to_string()));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_deny_hook_blocks_on_failure_and_old_entries_are_upgraded() {
+        // AR-02 (#811): a timed-out, crashed or missing deny hook let the call run.
+        let tmp = fresh_tmp("on-failure");
+        let fresh = tmp.join("fresh.json");
+        merge_claude_floor_hooks(&fresh, "open-fleet", false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&fresh).expect("read")).expect("json");
+        let hook = &parsed["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["onFailure"], "block", "{hook}");
+        assert!(hook["timeout"].is_number(), "{hook}");
+
+        let old = tmp.join("old.json");
+        fs::write(
+            &old,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'open-fleet' hook --mode deny"},{"type":"command","command":"/usr/local/bin/user-hook"}]}]}}"#,
+        )
+        .expect("write");
+        merge_claude_floor_hooks(&old, "open-fleet", false).expect("merge old");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&old).expect("read")).expect("json");
+        let pre = parsed["hooks"]["PreToolUse"].as_array().expect("arr");
+        assert_eq!(pre.len(), 1, "the old entry is upgraded, not duplicated");
+        assert_eq!(pre[0]["hooks"][0]["onFailure"], "block");
+        assert!(pre[0]["hooks"][0]["timeout"].is_number());
+        assert!(
+            pre[0]["hooks"][1].get("onFailure").is_none(),
+            "a user's own hook is not touched"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn old_floor_entries_are_rewritten_to_the_blocking_hook_command() {
+        // AR-04 (#811): `floor --quiet` exits 1 on findings, which never blocks a Stop.
+        let home = fresh_tmp("floor-upgrade-home");
+        let claude = home.join(".claude");
+        fs::create_dir_all(&claude).expect("mkdir");
+        let sp = claude.join("settings.json");
+        let old_bin = home.join("old/open-fleet");
+        fs::create_dir_all(old_bin.parent().expect("parent")).expect("mkdir");
+        fs::write(&old_bin, b"#!/bin/sh\n").expect("write bin");
+        let old_q = shell_single_quote(&old_bin.to_string_lossy());
+        let user_stop = "/usr/local/bin/user-stop-hook";
+        let doc = json!({"hooks": {
+            "Stop": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": format!("{old_q} floor --quiet"), "timeout": 30},
+                {"type": "command", "command": user_stop}]}],
+            "TaskCompleted": [{"matcher": "*", "hooks": [{"type": "command", "command": "'open-fleet' floor --quiet", "timeout": 30}]}],
+        }});
+        fs::write(&sp, serde_json::to_string(&doc).expect("ser")).expect("write");
+        merge_claude_floor_hooks(&sp, "open-fleet", false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&sp).expect("read")).expect("json");
+        assert_eq!(
+            hook_commands(&parsed, "Stop"),
+            vec![
+                "'open-fleet' hook --mode floor".to_string(),
+                user_stop.to_string()
+            ],
+            "rewritten in place, not duplicated; the user's hook kept"
+        );
+        assert_eq!(
+            hook_commands(&parsed, "TaskCompleted"),
+            vec!["'open-fleet' hook --mode floor".to_string()]
+        );
+        assert!(check_claude_floor_hook(&home));
+        let before = fs::read_to_string(&sp).expect("read");
+        merge_claude_floor_hooks(&sp, "open-fleet", false).expect("again");
+        assert_eq!(fs::read_to_string(&sp).expect("read"), before, "idempotent");
+
+        let fresh = home.join("fresh.json");
+        merge_claude_floor_only_hooks(&fresh, "open-fleet", false).expect("fresh");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&fresh).expect("read")).expect("json");
+        for event in ["Stop", "TaskCompleted"] {
+            assert_eq!(
+                hook_commands(&parsed, event),
+                vec!["'open-fleet' hook --mode floor".to_string()],
+                "{event}"
+            );
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_older_binary_that_still_exists_is_left_alone() {
+        let tmp = fresh_tmp("old-bin");
+        let old_bin = tmp.join("old/open-fleet");
+        fs::create_dir_all(old_bin.parent().expect("parent")).expect("mkdir");
+        fs::write(&old_bin, b"#!/bin/sh\n").expect("write bin");
+        let sp = tmp.join("settings.json");
+        merge_claude_floor_hooks(&sp, &old_bin.to_string_lossy(), false).expect("first");
+        let before = fs::read_to_string(&sp).expect("read");
+        merge_claude_floor_hooks(&sp, "/elsewhere/open-fleet", false).expect("second");
+        assert_eq!(fs::read_to_string(&sp).expect("read"), before);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn untrusted_attacker_repo_cannot_hijack_resolve_catalog_root() {
         let _guard = ENV_LOCK.lock().expect("env lock");
@@ -1167,12 +1757,12 @@ mod tests {
         #[cfg(not(windows))]
         {
             let expected_q = "'/tmp/dir $(id) `uname` \"quoted\" it'\\''s/open-fleet'";
-            assert_eq!(floor_cmd, format!("{expected_q} floor --quiet"));
+            assert_eq!(floor_cmd, format!("{expected_q} hook --mode floor"));
             assert_eq!(deny_cmd, format!("{expected_q} hook --mode deny"));
         }
         #[cfg(windows)]
         {
-            assert!(floor_cmd.contains("floor --quiet"));
+            assert!(floor_cmd.contains("hook --mode floor"));
             assert!(deny_cmd.contains("hook --mode deny"));
         }
 
@@ -1253,6 +1843,143 @@ mod tests {
             env::set_var("OPEN_FLEET_ROOT", v);
         }
         let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    fn user_cfg(home: &Path, repo: &Path, mode: &str) -> InstallConfig {
+        InstallConfig {
+            harness: "claude".to_string(),
+            scope: "user".to_string(),
+            mode: mode.to_string(),
+            home: home.to_path_buf(),
+            repo: repo.to_path_buf(),
+            with_hooks: true,
+            floor_only: false,
+            dry_run: false,
+            json: false,
+        }
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn init_never_deletes_a_users_directory_or_file_at_a_skill_destination() {
+        // AR-19 (#811): init removed a real directory at a skill destination recursively, before
+        // later steps could fail.
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved_root = env::var_os("OPEN_FLEET_ROOT");
+        env::remove_var("OPEN_FLEET_ROOT");
+        let repo = fresh_tmp("ar19-repo");
+        let (catalog, _) = resolve_catalog_root(&repo).expect("catalog");
+        let mission = discover_missions(&catalog)
+            .into_iter()
+            .next()
+            .expect("a mission");
+
+        for mode in ["symlink", "copy"] {
+            let home = fresh_tmp(&format!("ar19-dir-{mode}"));
+            let skills = home.join(".claude/skills");
+            let private = skills.join(&mission).join("notes/private.md");
+            fs::create_dir_all(private.parent().expect("parent")).expect("mkdir");
+            fs::write(&private, "mine\n").expect("write");
+            let err = install(&user_cfg(&home, &repo, mode)).expect_err("must refuse");
+            assert!(
+                err.contains(&mission) && err.contains("real directory"),
+                "{err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&private).expect("kept"),
+                "mine\n",
+                "{mode}"
+            );
+            assert_eq!(
+                dir_names(&skills),
+                vec![mission.clone()],
+                "nothing else written"
+            );
+            assert!(!home.join(".claude/settings.json").exists(), "{mode}");
+            let _ = fs::remove_dir_all(&home);
+
+            let home = fresh_tmp(&format!("ar19-file-{mode}"));
+            let skills = home.join(".claude/skills");
+            fs::create_dir_all(&skills).expect("mkdir");
+            fs::write(skills.join(&mission), "a file\n").expect("write");
+            let err = install(&user_cfg(&home, &repo, mode)).expect_err("must refuse a file");
+            assert!(err.contains(&mission), "{err}");
+            assert_eq!(
+                fs::read_to_string(skills.join(&mission)).expect("kept"),
+                "a file\n"
+            );
+            assert_eq!(dir_names(&skills), vec![mission.clone()]);
+            let _ = fs::remove_dir_all(&home);
+        }
+
+        // A settings failure is found before any skill is written.
+        #[cfg(unix)]
+        {
+            let home = fresh_tmp("ar19-settings");
+            let outside = fresh_tmp("ar19-outside");
+            fs::write(outside.join("settings.json"), "{}").expect("write");
+            fs::create_dir_all(home.join(".claude")).expect("mkdir");
+            std::os::unix::fs::symlink(
+                outside.join("settings.json"),
+                home.join(".claude/settings.json"),
+            )
+            .expect("symlink");
+            assert!(install(&user_cfg(&home, &repo, "symlink")).is_err());
+            assert!(!home.join(".claude/skills").exists(), "no skill written");
+            let _ = fs::remove_dir_all(&home);
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        // Copy mode can be re-run: the installer's marker proves the copy is its own.
+        let home = fresh_tmp("ar19-recopy");
+        install(&user_cfg(&home, &repo, "copy")).expect("first copy");
+        install(&user_cfg(&home, &repo, "copy")).expect("second copy");
+        install(&user_cfg(&home, &repo, "symlink")).expect("then symlink");
+        // `--mode symlink` links only on unix; elsewhere install_skill falls back to a marked copy.
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(home.join(".claude/skills").join(&mission))
+                .expect("stat")
+                .file_type()
+                .is_symlink()
+        );
+        #[cfg(not(unix))]
+        {
+            let dst = home.join(".claude/skills").join(&mission);
+            let meta = fs::symlink_metadata(&dst).expect("stat");
+            assert!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "a real copy"
+            );
+            assert!(
+                fs::symlink_metadata(dst.join(COPY_MARKER)).is_ok_and(|m| m.is_file()),
+                "the copy fallback carries the installer's marker"
+            );
+        }
+        let _ = fs::remove_dir_all(&home);
+
+        // A pre-fix copy has no marker but is still identical to the source: replaced.
+        let home = fresh_tmp("ar19-prefix-copy");
+        let dst = home.join(".claude/skills").join(&mission);
+        copy_dir_recursive(&catalog.join("skills").join(&mission), &dst).expect("copy");
+        install(&user_cfg(&home, &repo, "symlink")).expect("identical copy is replaced");
+        let _ = fs::remove_dir_all(&home);
+
+        if let Some(v) = saved_root {
+            env::set_var("OPEN_FLEET_ROOT", v);
+        }
         let _ = fs::remove_dir_all(&repo);
     }
 

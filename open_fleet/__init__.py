@@ -10,7 +10,13 @@ import json
 
 
 def find_catalog_root(start: str | Path | None = None) -> Path:
-    """Locate the open-fleet catalog root (directory holding skills/, playbooks/, runtime/)."""
+    """Locate the open-fleet catalog root (directory holding skills/, playbooks/, runtime/).
+
+    Candidates are `start` (and its parents), OPEN_FLEET_ROOT / ORCA_FLEET_ROOT and the
+    directory holding this package. The current directory is never a candidate: a repository
+    under check must not supply the verifier scripts that check it. Raises FileNotFoundError
+    when nothing resolves.
+    """
     import os
 
     candidates: list[Path] = []
@@ -23,8 +29,6 @@ def find_catalog_root(start: str | Path | None = None) -> Path:
             candidates.append(Path(val).expanduser().resolve())
     here = Path(__file__).resolve().parent.parent
     candidates.append(here)
-    cwd = Path.cwd().resolve()
-    candidates.extend([cwd, *cwd.parents])
     seen: set[Path] = set()
     for cand in candidates:
         if cand in seen:
@@ -32,7 +36,7 @@ def find_catalog_root(start: str | Path | None = None) -> Path:
         seen.add(cand)
         if (cand / "skills").is_dir() and (cand / "playbooks").is_dir() and (cand / "runtime").is_dir():
             return cand
-    return here
+    raise FileNotFoundError("no open-fleet catalog found: set OPEN_FLEET_ROOT or pass --root")
 
 
 def catalog_version(root: Path | None = None) -> str:

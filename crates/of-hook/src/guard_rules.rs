@@ -1801,9 +1801,71 @@ fn guarded_exact(
             return true;
         }
     }
+    if hard_link_to_guard(&real, cfg) {
+        return true;
+    }
     deleting
         && cfg.unit_worktree.is_some()
         && (groot.as_ref() == real.as_str() || groot.starts_with(&real_prefix))
+}
+
+/// AR-27: an existing file that shares `(st_dev, st_ino)` with a guard file IS that guard file
+/// under another name, whatever the name says. Only a file with more than one link is compared.
+#[cfg(unix)]
+fn hard_link_to_guard(real: &str, cfg: &HookConfig) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::metadata(real) else {
+        return false;
+    };
+    if !md.is_file() || md.nlink() < 2 {
+        return false;
+    }
+    let id = (md.dev(), md.ino());
+    guard_file_candidates(cfg).iter().any(|p| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && (m.dev(), m.ino()) == id)
+            .unwrap_or(false)
+    })
+}
+
+/// No portable file identity off unix; the hard-link source rule still applies there.
+#[cfg(not(unix))]
+fn hard_link_to_guard(_real: &str, _cfg: &HookConfig) -> bool {
+    false
+}
+
+/// Every guard file the inode comparison checks: each guard sample and each file directly in a
+/// guard directory (but `.orca/`), under the worktree root (as the root spells it and resolved), the hook's own
+/// files, and the hooks, bridges and binary under `~/.open-fleet`.
+#[cfg(unix)]
+fn guard_file_candidates(cfg: &HookConfig) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut roots: Vec<PathBuf> = vec![cfg.groot.clone()];
+    if let Some(wt) = cfg.unit_worktree.as_deref() {
+        roots.push(PathBuf::from(crate::path_guard::normalize_host_path(wt)));
+    }
+    let mut out: Vec<PathBuf> = cfg.gself.iter().cloned().collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        for g in GUARD_SAMPLES {
+            out.push(root.join(g));
+        }
+        // `.orca/` holds only two guard files (the pubkeys, both samples), not a guard dir.
+        for d in GUARD_DIRS_REL.iter().filter(|d| **d != ".orca") {
+            dirs.push(root.join(d));
+        }
+    }
+    if !cfg.home.is_empty() {
+        for d in ["hooks", "bridges", "bin"] {
+            dirs.push(Path::new(&cfg.home).join(".open-fleet").join(d));
+        }
+    }
+    for d in dirs {
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            out.extend(entries.flatten().map(|e| e.path()));
+        }
+    }
+    out
 }
 
 fn operands(rest: &[String], opt_arg: &[&str]) -> Vec<String> {
@@ -2492,6 +2554,10 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
             let mut ops: Vec<String> = Vec::new();
             let mut whole_flag = false;
             let mut end_opts = false;
+            // AR-27: `ln` without `-s` and `cp -l` make a hard link, which IS its source under
+            // another name; a later write to that name changes the source.
+            let mut symbolic = false;
+            let mut cp_link = false;
             let mut i = 0usize;
             while i < rest.len() {
                 let ws_item = rest[i].as_str();
@@ -2501,6 +2567,8 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
                     continue;
                 }
                 if !end_opts && ws_item.starts_with("--") {
+                    symbolic |= long_is(ws_item, &["symbolic", "symbolic-link"]);
+                    cp_link |= long_is(ws_item, &["link"]);
                     let after = &ws_item[2..];
                     let (name, eq_val) = match after.split_once('=') {
                         Some((n, v)) => (n, Some(v)),
@@ -2532,6 +2600,10 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
                     continue;
                 }
                 if !end_opts && ws_item.starts_with('-') && ws_item != "-" {
+                    if re.short_alpha_flag.is_match(ws_item) {
+                        symbolic |= ws_item[1..].contains('s');
+                        cp_link |= ws_item[1..].contains('l');
+                    }
                     if ws_item == "-t" || re.short_end_t.is_match(ws_item) {
                         if i + 1 < rest.len() {
                             i += 1;
@@ -2581,10 +2653,21 @@ fn guard_targets(words: &[String], depth: usize, cfg: &HookConfig) -> Vec<(Strin
                     out.push((combined, false));
                 }
             }
+            let hard_link = (head == "ln" && !symbolic) || (head == "cp" && cp_link);
             if head == "mv" {
                 for s in srcs {
                     out.push((s, true));
                 }
+            } else if hard_link {
+                for s in srcs {
+                    out.push((s, false));
+                }
+            }
+        }
+        "link" => {
+            // AR-27: `link SRC DST` hard-links SRC as DST; both names reach the same file.
+            for w in operands(&rest, &[]) {
+                out.push((w, false));
             }
         }
         "sed" | "perl" => {

@@ -306,8 +306,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lane", default=os.environ.get("OF_LANE", ""))
     parser.add_argument("--provenance", default=os.environ.get("OF_PROVENANCE", ""))
     parser.add_argument("--github-repo", default=os.environ.get("OF_GITHUB_REPO", ""))
+    parser.add_argument("--auto-nc", default=os.environ.get("OF_AUTO_NC", "false"),
+                        help="native engine only: this Python fallback refuses it (exit 2)")
+    parser.add_argument("--test-cmd", default=os.environ.get("OF_TEST_CMD", ""),
+                        help="native engine only: this Python fallback refuses it (exit 2)")
+    parser.add_argument("--sarif-file", default=os.environ.get("OF_SARIF_FILE", ""),
+                        help="native engine only: this Python fallback refuses it (exit 2)")
     parser.add_argument("--json", action="store_true", help="emit structured JSON result")
     args = parser.parse_args(argv)
+
+    # AR-12 (#811): manifest-free auto-nc (with its test-cmd) and SARIF output exist only in the
+    # native engine. Dropping them here reported PASS where the native engine fails the same
+    # tautological test, so the fallback refuses instead of grading what it did not check.
+    native_only = [name for name, given in (("auto-nc", _parse_bool(args.auto_nc)),
+                                            ("test-cmd", bool(str(args.test_cmd).strip())),
+                                            ("sarif-file", bool(str(args.sarif_file).strip())))
+                   if given]
+    if native_only:
+        print(f"open-fleet ci-check (Python fallback): input(s) {', '.join(native_only)} need the native "
+              "open-fleet engine; this fallback has no manifest-free auto-nc and writes no SARIF, so it "
+              "refuses rather than report a verdict it did not check. Use the native engine "
+              "(OPEN_FLEET_BIN, open-fleet on PATH, or auto-download on a platform with a release "
+              "asset) or remove the input(s).", file=sys.stderr)
+        return 2
 
     root = Path(args.root).expanduser().resolve() if args.root else find_catalog_root()
     repo = Path(args.repo).expanduser().resolve()

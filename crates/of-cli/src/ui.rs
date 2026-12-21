@@ -463,7 +463,9 @@ impl MissionControlApp {
             "detail": probes["receipt"]["verdict"].as_str().unwrap_or("NO-GO"),
         }));
 
-        // 5. Certification record integrity & pin freshness
+        // 5. Certification record structure & pin freshness. The native check does not
+        // re-verify witness bindings (AR-18): its summary says so, and the entry carries
+        // `bindings_verified: false` so a GO here is never read as the reference check's.
         let cert = run_certification_check(&self.root);
         let cert_ok = cert.get("ok").and_then(Value::as_bool).unwrap_or(false)
             && cert.get("fresh").and_then(Value::as_bool).unwrap_or(false);
@@ -471,6 +473,7 @@ impl MissionControlApp {
             "id": "certification",
             "ok": cert_ok,
             "detail": cert["summary"].as_str().unwrap_or(""),
+            "bindings_verified": cert.get("bindings_verified").and_then(Value::as_bool).unwrap_or(false),
         }));
 
         let all_ok = checks

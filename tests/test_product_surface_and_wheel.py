@@ -1,6 +1,7 @@
 """Contract tests for product-surface documentation coverage (document-it) and wheel packaging."""
 import importlib.util
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -185,6 +186,61 @@ class TestWheelBuildAndFreshVenvInstall(unittest.TestCase):
         self.assertGreaterEqual(rep["mcp_tools"], 19)
         self.assertGreaterEqual(rep["mcp_resources"], 10)
         self.assertTrue(rep["cli_version"].startswith("open-fleet "))
+
+
+class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):
+    """An installed package never loads its catalog or verifier scripts from the cwd (AR-16)."""
+
+    def _run(self, site: Path, cwd: Path, code: str) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in ("OPEN_FLEET_ROOT", "ORCA_FLEET_ROOT", "PYTHONPATH")}
+        return subprocess.run(
+            [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(site)!r}); {code}"],
+            cwd=str(cwd), env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def test_hostile_cwd_catalog_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="open-fleet-cwd-") as tmp:
+            base = Path(tmp).resolve()
+            site = base / "site-packages"
+            shutil.copytree(ROOT / "open_fleet", site / "open_fleet",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            hostile = base / "hostile"
+            for sub in ("skills", "playbooks", "runtime/scripts"):
+                (hostile / sub).mkdir(parents=True)
+            marker = base / "HOSTILE_RAN"
+            (hostile / "runtime" / "scripts" / "floor_guard.py").write_text(
+                f"open({str(marker)!r}, 'w').write('x')\nprint('floor-guard: clean')\n", encoding="utf-8")
+            nested = hostile / "skills"
+
+            for cwd in (hostile, nested):
+                with self.subTest(cwd=cwd):
+                    found = self._run(site, cwd, "import open_fleet; print(open_fleet.find_catalog_root())")
+                    self.assertNotEqual(found.returncode, 0, found.stdout)
+                    self.assertNotIn(str(hostile), found.stdout)
+                    self.assertIn("no open-fleet catalog found", found.stderr)
+
+                    floor = self._run(site, cwd, "from open_fleet import cli; sys.exit(cli.main(['floor']))")
+                    self.assertEqual(floor.returncode, 2, floor.stdout + floor.stderr)
+                    self.assertIn("no open-fleet catalog found", floor.stderr)
+                    self.assertFalse(marker.exists())
+
+            version = self._run(site, hostile, "from open_fleet import cli; sys.exit(cli.main(['--version']))")
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertTrue(version.stdout.startswith("open-fleet "))
+            helped = self._run(site, hostile, "from open_fleet import cli; sys.exit(cli.main(['--help']))")
+            self.assertEqual(helped.returncode, 0, helped.stderr)
+
+            # An explicit OPEN_FLEET_ROOT still wins.
+            env_root = self._run(site, hostile, f"import os; os.environ['OPEN_FLEET_ROOT'] = {str(ROOT)!r}; "
+                                 "import open_fleet; print(open_fleet.find_catalog_root())")
+            self.assertEqual(env_root.returncode, 0, env_root.stderr)
+            self.assertEqual(env_root.stdout.strip(), str(ROOT.resolve()))
+
+    def test_source_checkout_still_resolves_its_own_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found = self._run(ROOT, Path(tmp), "import open_fleet; print(open_fleet.find_catalog_root())")
+            self.assertEqual(found.returncode, 0, found.stderr)
+            self.assertEqual(found.stdout.strip(), str(ROOT.resolve()))
 
 
 if __name__ == "__main__":

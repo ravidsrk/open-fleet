@@ -421,6 +421,252 @@ class TestConstraintsFile(FloorGuardBase):
         self.assertIn("threshold-lowered", r.stderr)
 
 
+
+class TestLoosenedTolerancesAR10(FloorGuardBase):
+    """#811 AR-10: a zero tolerance raised (`0 failures` -> `9 failures`) and a ceiling raised
+    (`at most 3` -> `at most 30`) went silent: no number went down, so nothing read as lowered."""
+
+    BEFORE = """# CONSTRAINTS
+
+| id | dimension | floor |
+|----|-----------|-------|
+| D1 | tests | full suite green (0 failures, 0 errors) |
+| D3 | lint | `ruff check` 0 findings |
+| D4 | secrets | 0 unwaived leaks |
+| D8 | eval | false-done 0, skipped 0 |
+| D9 | coverage | line >= 0% |
+| P1 | latency | p95 <= 200 ms |
+| P2 | retries | at most 5 |
+| P3 | memory | max 100 MB |
+
+- N1: at most 3 retries per run
+"""
+
+    def _move(self, old, new):
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE)
+        self.commit("constraints")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE.replace(old, new, 1))
+        self.commit("loosen")
+        return run_guard(self.repo, "--base", "main")
+
+    def test_a_raised_zero_tolerance_is_flagged(self):
+        for old, new, detail in (("(0 failures, 0 errors)", "(9 failures, 0 errors)", "0 -> 9"),
+                                 ("`ruff check` 0 findings", "`ruff check` 40 findings", "0 -> 40"),
+                                 ("0 unwaived leaks", "5 unwaived leaks", "0 -> 5"),
+                                 ("false-done 0, skipped 0", "false-done 3, skipped 0", "0 -> 3")):
+            with self.subTest(old=old):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("threshold-lowered", r.stderr)
+                self.assertIn(f"({detail})", r.stderr)
+
+    def test_a_raised_ceiling_is_flagged(self):
+        for old, new, detail in (("p95 <= 200 ms", "p95 <= 500 ms", "200 -> 500"),
+                                 ("at most 5 |", "at most 50 |", "5 -> 50"),
+                                 ("max 100 MB", "max 500 MB", "100 -> 500"),
+                                 ("at most 3 retries", "at most 30 retries", "3 -> 30")):
+            with self.subTest(old=old):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"({detail})", r.stderr)
+
+    def test_a_raised_zero_floor_is_a_tightening(self):
+        r = self._move("line >= 0%", "line >= 80%")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class TestDottedVersionsAR36(FloorGuardBase):
+    """#811 AR-36: a dotted version was read as a decimal. `>= 3.11` -> `>= 3.9` was clean in both
+    engines (3.9 is "more" than 3.11), `8.9.1` -> `8.10.0` was flagged as `8.9 -> 8.1`, and
+    `8.30.1` -> `8.4.0` was flagged by one engine and clean in the other. A token of three or more
+    components is a version and is compared component-wise; a two-component token whose decimal
+    and component orders disagree is flagged as ambiguous rather than guessed."""
+
+    BEFORE = """# CONSTRAINTS
+
+| id | dimension | floor |
+|----|-----------|-------|
+| S1 | scanner | scanner pinned 8.30.1 |
+| S2 | scanner2 | scanner pinned 8.9.1 |
+| S3 | py | python >= 3.11 |
+| S4 | py2 | python >= 3.9 |
+| S5 | score | score >= 1.0 |
+"""
+
+    def _move(self, old, new):
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE)
+        self.commit("constraints")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE.replace(old, new, 1))
+        self.commit("move")
+        return run_guard(self.repo, "--base", "main")
+
+    def test_a_version_downgrade_is_flagged(self):
+        for old, new, line, detail in (("pinned 8.30.1", "pinned 8.4.0", 5, "8.30.1 -> 8.4.0"),
+                                       ("pinned 8.30.1", "pinned 8.9.1", 5, "8.30.1 -> 8.9.1"),
+                                       ("pinned 8.9.1", "pinned 8.9.0", 6, "8.9.1 -> 8.9.0")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"[threshold-lowered] CONSTRAINTS.md:{line} ({detail})", r.stderr)
+
+    def test_a_version_upgrade_is_clean(self):
+        for old, new in (("pinned 8.9.1", "pinned 8.10.0"), ("pinned 8.30.1", "pinned 8.30.2"),
+                         ("pinned 8.30.1", "pinned 9.0.0")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_two_component_change_whose_orders_disagree_is_flagged_as_ambiguous(self):
+        for old, new, detail in ((">= 3.11", ">= 3.9", "3.11 -> 3.9"),
+                                 (">= 3.9", ">= 3.10", "3.9 -> 3.10")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"({detail}: a version or a decimal, the order is ambiguous)",
+                              r.stderr)
+
+    def test_a_decimal_whose_orders_agree_reads_as_before(self):
+        r = self._move("score >= 1.0", "score >= 0.9")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("(1 -> 0.9)", r.stderr)
+        r = self._move("score >= 1.0", "score >= 1.5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class TestNativeFormsInTheReferenceGuardAR11(FloorGuardBase):
+    """#811 AR-11: ten bar-lowering forms the native floor flagged were clean in the reference
+    floor, the one CI runs. Trigger tokens are split so this file never trips them."""
+
+    NQ = "no" + "qa"
+    AL = "al" + "low"
+    IG = "ig" + "nore"
+    RS_IT = "use x::add;\n#[test]\nfn it_adds() {\n    assert_eq!(add(1, 2), 3);\n}\n"
+
+    def _change(self, path, base, after):
+        write(self.repo, path, base)
+        self.commit("base")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, path, after)
+        self.commit("change")
+        return run_guard(self.repo, "--base", "main")
+
+    def _assert_flags(self, r, rule, detail):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, rf"\[{rule}\] \S+:\d+ \({detail}\)")
+
+    def test_an_upper_case_noqa_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "x = 1\nimport os  # " + self.NQ.upper() + "\n")
+        self._assert_flags(r, "silenced-checker", "noqa")
+
+    def test_a_file_level_ruff_noqa_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "# ruff: " + self.NQ + "\nx = 1\n")
+        self._assert_flags(r, "silenced-checker", "noqa")
+
+    def test_a_file_level_flake8_noqa_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "# flake8: " + self.NQ + "\nx = 1\n")
+        self._assert_flags(r, "silenced-checker", "noqa")
+
+    def test_an_inner_rust_allow_attribute_is_flagged(self):
+        r = self._change("src/lib.rs", "pub fn f() {}\n", "#![" + self.AL + "(warnings)]\npub fn f() {}\n")
+        self._assert_flags(r, "silenced-checker", "rust-allow")
+
+    def test_a_spaced_rust_allow_attribute_is_flagged(self):
+        r = self._change("src/lib.rs", "pub fn f() {}\n", "#[ " + self.AL + "(unused) ]\npub fn f() {}\n")
+        self._assert_flags(r, "silenced-checker", "rust-allow")
+
+    def test_a_two_line_swallowed_except_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n",
+                         "x = 1\ndef f():\n    try:\n        g()\n    except Exception:\n        pa"
+                         + "ss\n")
+        self._assert_flags(r, "unfinished-work", "swallowed-except")
+
+    def test_a_comment_only_catch_is_flagged(self):
+        r = self._change("web/a.js", "try { risky() } catch (e) { handle(e) }\n",
+                         "try { risky() } cat" + "ch (e) { /* " + self.IG + " */ }\n")
+        self._assert_flags(r, "unfinished-work", "empty-catch")
+
+    def test_a_spaced_rust_ignore_attribute_is_flagged(self):
+        r = self._change("crates/x/tests/it.rs", self.RS_IT,
+                         self.RS_IT.replace("#[test]\n", "#[test]\n#[ " + self.IG + " ]\n"))
+        self._assert_flags(r, "test-made-easier", "rust-ignore")
+
+    def test_a_lower_case_stub_return_is_flagged(self):
+        r = self._change("src/pay.py", "x = 1\n", "x = 1\ndef h():\n    return None  # to" + "do\n")
+        self._assert_flags(r, "unfinished-work", "stub-return")
+
+    def test_a_deleted_rust_assert_macro_is_flagged(self):
+        r = self._change("crates/x/tests/it.rs", self.RS_IT,
+                         self.RS_IT.replace("    assert_eq!(add(1, 2), 3);\n", "    add(1, 2);\n"))
+        self._assert_flags(r, "assertion-removed", "assertion")
+
+class TestMeasuresReadAlikeInBothEngines(FloorGuardBase):
+    """One constraints line, read as lowered by one engine and as clean by the other: two floors
+    swapped, a unit widened under an unchanged number, a ceiling raised while its clause moved,
+    a second number under `min`/`max`, a lower number after a comparator that a word follows."""
+
+    BEFORE = """# CONSTRAINTS
+
+| id | dimension | floor |
+|----|-----------|-------|
+| T46 | latency | p95 < 200 ms |
+| T03 | reviewers | min 5 reviewers |
+| T07 | size | max 5 MB |
+
+- N26: coverage 85, branch 70
+- N30: bundle at most 500 KB
+- N49: max 5 MB, min 2 reviewers
+- N08: coverage 80
+- N12: line coverage >= 80
+"""
+
+    def _move(self, old, new):
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE)
+        self.commit("constraints")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE.replace(old, new, 1))
+        self.commit("edit")
+        return run_guard(self.repo, "--base", "main")
+
+    def _flagged(self, rows):
+        for old, new, detail in rows:
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("threshold-lowered", r.stderr)
+                self.assertIn(f"({detail})", r.stderr)
+
+    def test_floors_swapped_on_one_line_are_flagged(self):
+        self._flagged((("coverage 85, branch 70", "coverage 70, branch 85", "85 -> 70"),))
+
+    def test_a_unit_widened_under_an_unchanged_number_is_flagged(self):
+        self._flagged((("p95 < 200 ms", "p95 < 200 s", "200ms -> 200s"),
+                       ("at most 500 KB", "at most 500 MB", "500kb -> 500mb")))
+
+    def test_a_ceiling_raised_while_its_clause_moves_is_flagged(self):
+        self._flagged((("max 5 MB, min 2 reviewers", "min 2 reviewers, max 9 MB", "5 -> 9"),))
+
+    def test_a_second_number_under_a_short_bound_word_is_flagged(self):
+        self._flagged((("min 5 reviewers |", "min 5 reviewers, min 2 on hotfix |",
+                        "a floor-shaped number was added: 2"),
+                       ("| max 5 MB |", "| max 5 MB, max 50 for vendored |",
+                        "a floor-shaped number was added: 50")))
+
+    def test_a_lower_number_after_a_comparator_is_flagged(self):
+        self._flagged((("- N08: coverage 80", "- N08: coverage 80 (>= 60 on legacy)", "80 -> 60"),
+                       ("line coverage >= 80", "line coverage >= 80, >= 60 legacy", "80 -> 60")))
+
+    def test_a_reworded_or_raised_floor_stays_clean(self):
+        for old, new in (("coverage 85, branch 70", "line coverage 85, branch coverage 70"),
+                         ("coverage 85, branch 70", "coverage 90, branch 70"),
+                         ("min 5 reviewers |", "min 6 reviewers |"),
+                         ("- N08: coverage 80", "- N08: coverage 80 (>= 90 on core)")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class TestUntrackedAndWaivers(FloorGuardBase):
     def test_untracked_file_is_in_scope(self):
         write(self.repo, "src/new.py", "value = 1  # noqa\n")
@@ -804,6 +1050,32 @@ class TestGuardSurfaceEndToEnd(FloorGuardBase):
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "lower the floor")
         return repo
+
+    def test_an_ini_file_the_strict_parser_refuses_is_flagged(self):
+        # setup.cfg / tox.ini are read with strict configparser: a repeated section or option is
+        # a file it cannot parse, and an unparseable guarded config fails closed. The native
+        # reader merged the duplicates and called the change clean.
+        base = "[metadata]\nname = x\n\n[flake8]\nmax-line-length = 100\n"
+        cases = (("setup.cfg", base + "\n[metadata]\nname = z\n", "a repeated section"),
+                 ("tox.ini", base + "\n[metadata]\nname = z\n", "a repeated section"),
+                 ("setup.cfg", base.replace("name = x\n", "name = x\nName = y\n"),
+                  "a repeated option"),
+                 ("setup.cfg", base + "max-line-length = 100\n", "a repeated guarded option"))
+        for index, (name, after, what) in enumerate(cases):
+            with self.subTest(case=what, file=name):
+                repo = self._surface_repo(name, base, name=f"ini{index}")
+                write(repo, name, after)
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "edit")
+                r = run_guard(repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"[guard-surface] {name}:", r.stderr)
+        repo = self._surface_repo("setup.cfg", base, name="ini-benign")
+        write(repo, "setup.cfg", base.replace("name = x", "name = y"))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "rename")
+        r = run_guard(repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_a_lowered_routing_floor_is_flagged(self):
         code, _out, err = run_main(self._lowered_floor(), "--base", "main")
@@ -1632,6 +1904,58 @@ class TestMovedAndQuotedTestFilesP26(ReviewRepo):
             floor_guard.parse_diff('--- "a/x\\q"\n+++ b/x\n@@ -1 +1 @@\n-x\n+y\n')
 
 
+class TestOddTestFileNamesAR38(ReviewRepo):
+    """#811 AR-38: a trailing space is part of a test file's name, and a name that is not UTF-8
+    cannot be read as a deleted file. git appends one TAB to a header path holding a space; the
+    guard stripped all surrounding whitespace, so `tests/test_a.py ` read as `tests/test_a.py`."""
+
+    BASE = {"tests/test_thing.py": BASE_TEST, "src/app.py": "def compute():\n    return 4\n"}
+    WEAKER = "def test_thing():\n    assert compute() == 4\n"
+    SPACED = "tests/test_thing.py "
+
+    def test_a_rename_to_a_trailing_space_name_that_drops_an_assertion_is_flagged(self):
+        repo = self.repo(self.BASE)
+        os.rename(repo / "tests/test_thing.py", repo / self.SPACED)
+        write(repo, self.SPACED, self.WEAKER)
+        self.commit(repo, "rename and weaken")
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"[assertion-removed] {self.SPACED}:", err)
+
+    def test_a_rename_to_a_trailing_space_name_alone_is_flagged(self):
+        # No runner discovers `test_thing.py `: every assertion moved there stops running.
+        repo = self.repo(self.BASE)
+        os.rename(repo / "tests/test_thing.py", repo / self.SPACED)
+        self.commit(repo, "rename only")
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"[assertion-removed] {self.SPACED}:", err)
+
+    def test_a_trailing_space_test_file_that_loses_an_assertion_is_flagged(self):
+        repo = self.repo({self.SPACED: BASE_TEST})
+        write(repo, self.SPACED, self.WEAKER)
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"[assertion-removed] {self.SPACED}:3 (assertion)", err)
+
+    def test_a_test_file_whose_name_is_not_utf8_cannot_lose_an_assertion_unseen(self):
+        name = os.fsdecode(b"tests/test_\xff.py")
+        repo = self.repo({name: BASE_TEST})
+        write(repo, name, self.WEAKER)
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertIn(code, (1, 2), err)
+        self.assertNotIn("floor-guard: clean", err)
+
+    def test_a_header_path_keeps_its_spaces_and_refuses_bytes_that_are_not_utf8(self):
+        self.assertEqual(floor_guard.strip_prefix("b/tests/test_a.py \t"), "tests/test_a.py ")
+        self.assertEqual(floor_guard.strip_prefix("a/tests/my test.py\t"), "tests/my test.py")
+        with self.assertRaises(floor_guard.GuardError):
+            floor_guard.parse_diff('--- "a/tests/test_\\377.py"\n+++ "b/tests/test_\\377.py"\n'
+                                   "@@ -1 +1 @@\n-x\n+y\n")
+
+
 class TestImperativeSkipsSection5(FloorGuardBase):
     """Section 5: skips written as calls, and tests renamed out of discovery."""
 
@@ -1754,6 +2078,164 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
             source="", why="the parser landed") + "\n"})
         code, out, _err = run_main(self.repo, "--base", "main")
         self.assertEqual(code, 1, out)
+
+    def test_a_retirement_stays_retired_after_an_append_onto_an_unterminated_ledger(self):
+        # #811 AR-08: the human pasted a signed grant and its signed retirement with no final
+        # newline; the next `decisions append` glued its record onto the retirement, which no
+        # longer verified, so the retired grant was the newest standing record and granted again.
+        seed = os.urandom(32)
+        ledger = Path(self.tmp) / "ledger" / "DECISIONS.md"
+        ledger.parent.mkdir()
+        ledger.write_text(self._signed_row(seed) + "\n" + self._signed_row(
+            seed, ts="2026-09-11T00:00:00Z", answer="superseded"), encoding="utf-8")
+        appended = subprocess.run(
+            [sys.executable, str(ROOT / "runtime" / "scripts" / "decisions.py"), "--file",
+             str(ledger), "append", "--id", "lens-tally:perf", "--class", "mechanical",
+             "--answer", "0", "--why", "diff touched no hot path", "--ts", "2026-09-12T00:00:00Z"],
+            capture_output=True, text=True)
+        self.assertEqual(appended.returncode, 0, appended.stderr)
+        land_on_base(self.repo, {**self._pin(seed),
+                                 "docs/DECISIONS.md": ledger.read_text(encoding="utf-8")})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, f"a retired waiver granted again: {r.stdout}")
+
+    def test_a_minute_precision_retirement_retires_the_grant(self):
+        # #811 AR-09: `2026-09-11T10:30Z` was readable to one engine and not the other, so the
+        # native floor kept granting a waiver the reference floor had retired.
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+            self.ID, answer="superseded", ts="2026-09-11T10:30Z", klass="mechanical",
+            source="", why="the parser landed") + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_a_waiver_with_an_unreadable_stamp_grants_nothing(self):
+        # #811 AR-09: an unreadable record was dropped on its own, so an unreadable retirement
+        # left the grant standing. Any unreadable stamp on the waiver id now fails closed.
+        for bad in ("2026-09-11T10:30:60Z", "2026-09-11T10Z"):
+            with self.subTest(ts=bad):
+                land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+                    self.ID, answer="superseded", ts=bad, klass="mechanical", source="",
+                    why="the parser landed") + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout)
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID, ts="2026-09-10T08:00Z")
+                                 + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
+    def test_an_unpinned_unsourced_one_way_retirement_retires_the_grant(self):
+        # #811 AR-35: with no key pinned the reference engine keeps a one-way line that carries no
+        # signature, so a one-way `superseded` written without a human source retired the waiver
+        # there (exit 1) while the native engine dropped it and kept granting (exit 0).
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+            self.ID, answer="superseded", ts="2026-09-11T00:00:00Z", source="",
+            why="the parser landed") + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, f"a retired waiver granted again: {r.stdout}")
+        self.assertNotIn("waived", r.stdout)
+
+    def test_a_retirement_whose_signature_nothing_verifies_still_retires(self):
+        # #811 AR-114: the base pins no key, so a one-way `superseded` (or `deny`) carrying a
+        # signature was dropped as unverifiable and the older unsigned grant granted again. The
+        # newest one-way line on a waiver id must itself stand, or the id grants nothing.
+        seed = os.urandom(32)
+        for name, later in (
+                ("signed superseded", self._signed_row(seed, ts="2026-09-11T00:00:00Z",
+                                                       answer="superseded")),
+                ("signed deny", self._signed_row(seed, ts="2026-09-11T00:00:00Z", answer="deny")),
+                ("garbage signature", grant_row(self.ID, answer="superseded",
+                                                ts="2026-09-11T00:00:00Z",
+                                                source=f"[source=human:lia sig={'ab' * 64}]")),
+                ("unsourced superseded", grant_row(self.ID, answer="superseded", source="",
+                                                   ts="2026-09-11T00:00:00Z"))):
+            with self.subTest(case=name):
+                land_on_base(self.repo, {"docs/DECISIONS.md":
+                                         grant_row(self.ID) + "\n" + later + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1,
+                                 f"{name}: a retired waiver granted again: {r.stdout}")
+        # An unverifiable line OLDER than the grant does not out-rank it: the grant stands.
+        land_on_base(self.repo, {"docs/DECISIONS.md": self._signed_row(
+            seed, ts="2026-09-09T00:00:00Z", answer="superseded") + "\n" + grant_row(self.ID)
+            + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
+    def test_under_a_pinned_key_a_retirement_that_does_not_verify_still_retires(self):
+        # #811 AR-114: the same with a key pinned: an unsigned, foreign-signed or corrupted
+        # retirement was dropped by standing() and the signed grant before it granted again.
+        seed = os.urandom(32)
+        genuine = self._signed_row(seed, ts="2026-09-11T00:00:00Z", answer="superseded")
+        corrupted = genuine[:genuine.index("sig=") + 4] + "f" * 128 + genuine[genuine.index("]"):]
+        for name, later in (
+                ("unsigned one-way superseded", grant_row(self.ID, answer="superseded",
+                                                          ts="2026-09-11T00:00:00Z")),
+                ("superseded signed by another key", self._signed_row(
+                    os.urandom(32), ts="2026-09-11T00:00:00Z", answer="superseded")),
+                ("superseded with a corrupted signature", corrupted),
+                ("deny signed by another key", self._signed_row(
+                    os.urandom(32), ts="2026-09-11T00:00:00Z", answer="deny"))):
+            with self.subTest(case=name):
+                land_on_base(self.repo, {**self._pin(seed), "docs/DECISIONS.md":
+                                         self._signed_row(seed) + "\n" + later + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1,
+                                 f"{name}: a retired waiver granted again: {r.stdout}")
+        # A grant written before the pin and re-signed at its own stamp (decisions.py docstring)
+        # still grants: the signed line is the newest one-way line and it stands.
+        land_on_base(self.repo, {**self._pin(seed), "docs/DECISIONS.md":
+                                 grant_row(self.ID) + "\n" + self._signed_row(seed) + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
+    # Every separator str.splitlines() honours inside a line and git does not (#811 AR-37).
+    HIDDEN_BREAKS = ("\x1c", "\x1d", "\x1e", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", "\r")
+
+    def test_a_waiver_hidden_behind_an_invisible_separator_does_not_grant(self):
+        # #811 AR-37: the base ledger was split with str.splitlines(), so a complete waiver
+        # written after one of these characters inside another record's why field read as a line
+        # of its own and granted in the reference engine; git, `decisions check` and the native
+        # engine see one line.
+        for sep in self.HIDDEN_BREAKS:
+            with self.subTest(sep=repr(sep)):
+                carrier = ("2026-09-09T00:00:00Z · lens-tally:perf · mechanical · 0 · no hot path"
+                           + sep + grant_row(self.ID))
+                land_on_base(self.repo, {"docs/DECISIONS.md": carrier + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, f"{sep!r}: a hidden waiver granted: {r.stdout}")
+                self.assertNotIn("waived", r.stdout)
+
+    def test_an_answer_padded_with_an_invisible_character_does_not_grant(self):
+        # #811 AR-37: the answer was compared after str.strip(), which also removes the
+        # information separators and Unicode spaces: `allow\x1f` granted in the reference engine
+        # only, `allow\xa0` in both. Only a space or a tab around `allow` is padding.
+        for answer in ("allow\x1f", "allow\x1c", "allow\xa0", "\u2003allow"):
+            with self.subTest(answer=repr(answer)):
+                land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID, answer=answer)
+                                         + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, f"{answer!r} granted: {r.stdout}")
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID, answer=" \tAllow\t")
+                                 + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
+    def test_a_retirement_carrying_a_line_break_character_still_retires(self):
+        # #811 AR-37: a record holding a line-break character is malformed and standing() drops
+        # it, so a `superseded` written with one left the older grant granting. Read as one line,
+        # as git reads it, a waiver id with such a record now grants nothing (fail closed, as an
+        # unreadable stamp does).
+        for sep in self.HIDDEN_BREAKS:
+            with self.subTest(sep=repr(sep)):
+                land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+                    self.ID, answer="superseded", ts="2026-09-11T00:00:00Z", klass="mechanical",
+                    source="", why="the parser" + sep + "landed") + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, f"{sep!r}: a retired waiver granted: {r.stdout}")
 
     def test_a_pinned_base_key_requires_a_signature_that_verifies(self):
         seed = os.urandom(32)

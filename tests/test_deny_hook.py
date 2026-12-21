@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -100,6 +101,11 @@ class HookBase(unittest.TestCase):
         if not result.stdout.strip():
             return None
         parsed = json.loads(result.stdout)
+        # AR-01: the host validates the WHOLE reply; a top-level `decision` other than
+        # approve|block fails that check, the reply is dropped and the tool call runs.
+        if "decision" in parsed:
+            self.assertIn(parsed["decision"], ("approve", "block"),
+                          f"an exit-0 reply the host would discard: {result.stdout}")
         self.assertIn("hookSpecificOutput", parsed,
                       "a top-level permissionDecision is ignored by the host — it must be nested")
         block = parsed["hookSpecificOutput"]
@@ -3833,3 +3839,78 @@ class TestAdversarialHardeningW2(HookBase):
             event("Bash", command="python3 runtime/scripts/guard_text.py --source issue --fetch gh issue view 42 --json title,body"),
         )
         self.assertEqual(got_ok, "allow", why_ok)
+
+
+class TestHostDecisionContract(ReviewHookBase):
+    """AR-01 (#811): the hook printed a top-level `"decision": "deny"|"ask"` at exit 0. The host
+    accepts only approve|block there, rejects the whole reply as invalid and runs the call (a
+    force-push ran live). The Claude path now prints only `hookSpecificOutput`; headless-strict
+    blocks with exit 2 and the reason on stderr; the strict and goose bytes are unchanged."""
+
+    FORCE_PUSH = "git push --force origin main"
+    NEVER_ASK = "git reset --hard"
+
+    def test_the_claude_path_prints_only_the_nested_decision(self):
+        for command, want in ((self.FORCE_PUSH, "deny"), (self.NEVER_ASK, "ask")):
+            with self.subTest(command=command):
+                r = self.fire(event("Bash", command=command))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                doc = json.loads(r.stdout)
+                self.assertEqual(sorted(doc), ["hookSpecificOutput"], r.stdout)
+                self.assertEqual(doc["hookSpecificOutput"]["permissionDecision"], want)
+                self.assertEqual(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+                self.assertTrue(doc["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_headless_strict_blocks_with_exit_2(self):
+        for env_var in ("CODEX_CI", "CODEX_SANDBOX", "OPEN_FLEET_HEADLESS_STRICT"):
+            for command in (self.FORCE_PUSH, self.NEVER_ASK):
+                with self.subTest(env_var=env_var, command=command):
+                    r = self.fire(event("Bash", command=command), {env_var: "1"})
+                    self.assertEqual(r.returncode, 2, r.stdout)
+                    self.assertTrue(r.stderr.strip(), "exit 2 must carry the reason on stderr")
+                    block = json.loads(r.stdout)["hookSpecificOutput"]
+                    self.assertEqual(block["permissionDecision"], "deny")
+
+    def test_strict_and_goose_bytes_keep_their_top_level_decision(self):
+        r = self.fire(event("Bash", command=self.FORCE_PUSH), {"OPEN_FLEET_HOOK_STRICT_EXIT": "1"})
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+        g = self.fire(event("Bash", command=self.FORCE_PUSH), {"GOOSE_MODE": "1"})
+        self.assertEqual(g.returncode, 0, g.stderr)
+        self.assertEqual(json.loads(g.stdout)["decision"], "block")
+
+
+class TestHookDeadline(ReviewHookBase):
+    """AR-02 (#811): 48 KB of `env ` prefixes kept the hook busy past the host's limit, and a
+    timed-out hook renders no decision, so the refused call ran. The hook now ends a too-long
+    evaluation itself with exit 2 and the reason on stderr. OPEN_FLEET_HOOK_DEADLINE_MS can only
+    lower the budget (default 10 s), which keeps this test short."""
+
+    def test_a_padded_refused_command_is_refused_at_the_deadline(self):
+        command = "env " * 12000 + "git push --force origin main"
+        started = time.monotonic()
+        r = self.fire(event("Bash", command=command), {"OPEN_FLEET_HOOK_DEADLINE_MS": "1000"})
+        elapsed = time.monotonic() - started
+        self.assertEqual(r.returncode, 2, f"{r.stdout[:200]} {r.stderr[:200]}")
+        self.assertIn("did not finish", r.stderr)
+        self.assertLess(elapsed, 1.0 + 4.0, "the deadline did not end the evaluation")
+
+    def test_a_large_benign_command_is_still_allowed_inside_the_default_budget(self):
+        body = "\n".join(f"line {i} of a benign heredoc body" for i in range(3500))
+        command = f"cat <<'EOF'\n{body}\nEOF"
+        self.assertGreater(len(command), 100_000)
+        started = time.monotonic()
+        r = self.fire(event("Bash", command=command))
+        elapsed = time.monotonic() - started
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
+        self.assertLess(elapsed, 5.0)
+
+    def test_the_budget_knob_cannot_raise_the_default(self):
+        command = "env " * 12000 + "git push --force origin main"
+        started = time.monotonic()
+        r = self.fire(event("Bash", command=command), {"OPEN_FLEET_HOOK_DEADLINE_MS": "600000"})
+        self.assertLess(time.monotonic() - started, 10.0 + 5.0)
+        if r.returncode == 0:
+            self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        else:
+            self.assertEqual(r.returncode, 2, r.stderr[:200])

@@ -179,8 +179,9 @@ partition `base.py`'s `SUPPORTED_HARNESSES` x `{ro, rw}`. It also fails on any o
   own rows);
 - the fields copied from a run receipt that disagree with the witness: a live harness cell's
   `upstream.version` not named in `witnessed.harness_version`, an `in-repo` provider whose
-  `witnessed.upstream_version` is not a commit on HEAD's history (the receipt's
-  `host.catalog_commit`), or a `witnessed.date` that is not `YYYY-MM-DD`;
+  `witnessed.upstream_version` (the receipt's `host.catalog_commit`) is not a commit that is an
+  ancestor of HEAD or whose non-empty tree is the tree of a commit on HEAD's history (an id-only
+  history rewrite keeps the content), or a `witnessed.date` that is not `YYYY-MM-DD`;
 - a provider whose pin (`upstream.pin`, `<file>#<key>`) moved after `certified_against`.
 
 A moved pin also makes every cell of that provider read `stale`. `--pins` points the freshness
@@ -503,7 +504,20 @@ Exits: 0 in hook-decision mode — the decision is the output, not the status �
 and strict mode (`ORCA_HOOK_STRICT_EXIT=1`, `OPEN_FLEET_HOOK_STRICT_EXIT=1`,
 `OPEN_FLEET_HOOK_EXIT2=1`, a set `JCODE_HOOK_TOOL_NAME`, or a non-Claude tool name), where an ask
 also becomes a deny. Outside strict mode, `CODEX_CI`, `CODEX_SANDBOX` or
-`OPEN_FLEET_HEADLESS_STRICT` also turn an ask into a deny, still at exit 0. `--settings` exits 2 when the worktree is missing/invalid or python3 is absent;
+`OPEN_FLEET_HEADLESS_STRICT` (headless-strict) also turn an ask into a deny, and a deny exits 2
+with the reason on stderr. On Claude Code's own path (none of those set, no `GOOSE_MODE`) the
+output is the `hookSpecificOutput` object alone: the host validates the whole reply, and a
+top-level `decision` other than `approve`/`block` makes it drop the reply and run the call.
+`--verify-settings` for a Claude registration refuses a probe reply of that shape. Minimum
+Claude Code host: 2.1.295. Deadline: an evaluation that runs past 10 s ends with exit 2 and the
+reason on stderr (`OPEN_FLEET_HOOK_DEADLINE_MS` can only lower it), because a hook the host
+times out renders no decision and the call runs. Every Claude registration this repo writes
+(`open-fleet init`, `--settings`, `install_worktree_hooks`, the multiclaude worker settings)
+carries `"timeout": 30` and `"onFailure": "block"`, so a hook that times out, crashes or cannot start blocks the call on
+Claude Code 2.1.295 or later; an older host ignores the key and still lets such a call run. The
+cost: a moved or deleted hook binary blocks every matched call until a human re-runs
+`open-fleet init`, which rewrites its own entries (a missing executable, a missing key).
+`--settings` exits 2 when the worktree is missing/invalid or python3 is absent;
 `--verify-settings` exits 2 when the registration is not armed; any other argument exits 2
 as well.
 
@@ -511,7 +525,9 @@ as well.
 > with prompts turned down, so the hook is the only thing between an improvised command
 > and the disk. Polarity is fail-closed (unparseable input denies) and the decision
 > nesting is load-bearing (`runtime/scripts/deny-hook.sh:permissionDecision` — a
-> top-level decision is ignored, which is how a deny silently becomes an allow). HIGH
+> top-level `permissionDecision` is ignored, and a top-level `decision` of `deny` or `ask`
+> fails the host's schema check so the whole reply is dropped: either way a deny silently
+> becomes an allow). HIGH
 > denies what has no legitimate form while the Never list asks what does; the worktree
 > boundary (`runtime/scripts/deny-hook.sh:ORCA_UNIT_WORKTREE`) resolves the full symlink
 > chain because a worker that can run a shell can spell any write as a redirect. The peeler
@@ -1090,7 +1106,9 @@ Rules (stable ids): `silenced-checker`, `test-made-easier`, `unfinished-work`,
 `assertion-removed` (removed lines in test paths that still exist, or that moved: a deleted
 test file whose lines reappear elsewhere is attributed to its destination),
 `threshold-lowered` (a number in the constraints file that went down, or a row removed,
-re-keyed, or with its number replaced by a word), `new-exception`,
+re-keyed, or with its number replaced by a word; a dotted version of three or more parts is
+compared part by part, and a two-part `3.9` -> `3.10` whose decimal and part orders disagree is
+flagged as ambiguous), `new-exception`,
 `guard-surface` (CONSTRAINTS.md's frozen tool-config: whole files trip on any line,
 keyed files on the key's assignment only).
 Reporting is redaction-first: rule id, file:line, pattern name — never the matched text.
@@ -2652,7 +2670,9 @@ or a list row that starts like one of the receipt's own lines (`KEY=`, `---`, th
 `(unreadable message skipped)` marker) indented too, so none can pass for a `--- <id> (<role>)`
 header or a `SOURCE=`/`STATE=` field, W4-11, Codex round 2); `stop` and
 `abandon` take `--dispatch`, `--retry-request` (scripted fencing; `stop_unknown` fails,
-never claims); `release` and `retain` take `--dispatch`, `--retry-request` (reclaim; only
+never claims; a stop whose kill was not confirmed adds `KILL_CONFIRMED=false`, and one that
+left processes still carrying the dispatch id adds `STILL_CARRYING_DISPATCH_ID=<n>`, so an
+unclean `STATE=stopped` is told apart from a clean one); `release` and `retain` take `--dispatch`, `--retry-request` (reclaim; only
 `release_unknown` fails); `list` takes `--run`, `--terminal-state`, `--include-remote`,
 `--limit`, `--cursor` (watchdog enumeration: `ROWS`/`SCOPE` lines, newest first, opaque
 cursor).
@@ -2905,7 +2925,11 @@ Top-level keys: `_about` (the contract), `quarantined` (the list, empty by defau
 Each entry carries `component` (`mission:<name>`, `playbook:<name>`, or
 `pack:<pins.json key>`), `ref` (`*`, or a pack commit of at least 7 hex chars matched
 by prefix either way), `reason`, `date` (YYYY-MM-DD), and `by` (`human:<who>` —
-anything else is refused at parse). A quarantined mission's files stay in the catalog
+anything else is refused at parse). The `<name>` must be the canonical lower-case
+kebab-case spelling (`mission:Ship-It` or `"mission:ship-it "` is malformed, not inert), and a
+key repeated in any object is refused rather than letting the last copy hide the first; either
+fails every gate closed. `scripts/validate.py`, which sees the whole catalog, also fails an
+entry that names no mission, playbook or `pins.json` pack. A quarantined mission's files stay in the catalog
 as evidence while dispatch is refused; a quarantined playbook or pack ref still routed
 to by the catalog fails validation until the references are removed or a human lifts
 the entry.

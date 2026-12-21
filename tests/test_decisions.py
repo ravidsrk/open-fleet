@@ -480,6 +480,50 @@ class TestActive(DecisionsBase):
         self.assertEqual(r.stdout.strip(), "")
 
 
+class TestUnpinnedOneWayLinesReadAlikeAR35(DecisionsBase):
+    """#811 AR-35: with no key pinned, the reference engine drops a one-way line only if it carries
+    a signature nothing can verify; the native engine dropped every one-way line with any grant
+    problem, so a one-way retirement written without a human source retired a grant in one engine
+    and not the other. Driven through the CLI, so the decisions oracle holds both engines to it."""
+
+    def test_an_unsourced_one_way_retirement_retires_the_grant(self):
+        self.seed([
+            "2026-09-10T00:00:00Z · door-7 · one-way · allow · deploy to prod [source=human:lia] · t-1",
+            "2026-09-11T00:00:00Z · door-7 · one-way · superseded · the release shipped · t-1",
+        ])
+        r = self.run_dec("active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("door-7", r.stdout, f"a retired grant is still active: {r.stdout}")
+
+    def test_an_unsourced_one_way_line_is_listed_as_it_always_was(self):
+        self.seed(["2026-09-10T00:00:00Z · door-8 · one-way · allow · deploy to prod · t-1"])
+        r = self.run_dec("active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("door-8", r.stdout)
+
+
+class TestInformationSeparatorsAreLineBreaksAR37(DecisionsBase):
+    """#811 AR-37: U+001C..U+001E end a line for str.splitlines() and for nothing else that reads
+    the ledger, so `check` called a file valid that the reference floor read as two records. Both
+    engines now refuse them where they refuse every other line-break character."""
+
+    def test_check_refuses_a_record_holding_a_separator(self):
+        for sep in ("\x1c", "\x1d", "\x1e"):
+            with self.subTest(sep=repr(sep)):
+                self.seed([f"2026-09-01T00:00:00Z · gate-1 · mechanical · retry · flaky{sep}net · t-1"])
+                r = self.run_dec("check")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("line break", r.stderr)
+
+    def test_append_refuses_a_field_holding_a_separator(self):
+        for sep in ("\x1c", "\x1d", "\x1e"):
+            with self.subTest(sep=repr(sep)):
+                r = self.append("gate-2", "mechanical", "retry", f"flaky{sep}network")
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("line break", r.stderr)
+        self.assertFalse(self.log.exists() and "gate-2" in self.log.read_text(encoding="utf-8"))
+
+
 class TestTally(DecisionsBase):
     def _zeros(self, lens, n, then=None):
         lines = [f"2026-09-{i + 1:02d}T00:00:00Z · lens-tally:{lens} · mechanical · 0 · "
@@ -1778,6 +1822,91 @@ class TestSecurityHardening772(TestPinRefIsTheTrustAnchor):
         self.assertEqual(with_base.returncode, 1, with_base.stdout + with_base.stderr)
         self.assertIn(":4:", with_base.stdout + with_base.stderr)
         self.assertNotIn(":3:", with_base.stdout + with_base.stderr)
+
+
+class TestAppendEndsAnUnterminatedLastLineAR08(DecisionsBase):
+    """#811 AR-08: an append onto a ledger whose last record has no final newline glued the new
+    record onto it, so neither parsed as itself and a retirement could vanish."""
+
+    def _seed_unterminated(self, lines):
+        self.seed(lines)
+        self.log.write_bytes(self.log.read_bytes().rstrip(b"\n"))
+
+    def test_the_new_record_lands_on_its_own_line(self):
+        self._seed_unterminated(["2026-09-01T00:00:00Z · gate-a8 · taste · option-a · first · t-1"])
+        r = self.append("gate-b8", "taste", "option-b", "second decision",
+                        extra=("--ts", "2026-09-02T00:00:00Z"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        records = [ln for ln in self.log.read_text(encoding="utf-8").splitlines()
+                   if ln.startswith("2026-")]
+        self.assertEqual(len(records), 2, records)
+        data = self.log.read_bytes()
+        self.assertIn(b"t-1\n2026-09-02T00:00:00Z", data)
+        self.assertTrue(data.endswith(b"second decision\n"), data[-40:])
+        rows = json.loads(self.run_dec("active", "--json").stdout)
+        self.assertEqual(sorted(r["id"] for r in rows), ["gate-a8", "gate-b8"], rows)
+        self.assertEqual(self.run_dec("check").returncode, 0)
+
+    def test_a_retirement_appended_after_an_unterminated_line_still_retires(self):
+        self._seed_unterminated([
+            "2026-09-01T00:00:00Z · gate-c8 · taste · option-a · first · t-1",
+            "2026-09-02T00:00:00Z · gate-c8 · taste · superseded · dropped · t-1",
+        ])
+        r = self.append("gate-d8", "taste", "option-d", "unrelated",
+                        extra=("--ts", "2026-09-03T00:00:00Z"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        active_out = self.run_dec("active").stdout
+        self.assertNotIn("gate-c8", active_out, "the retirement was glued away")
+        self.assertIn("gate-d8", active_out)
+
+    def test_a_terminated_ledger_gets_no_blank_line(self):
+        self.seed(["2026-09-01T00:00:00Z · gate-e8 · taste · option-a · first · t-1"])
+        self.append("gate-f8", "taste", "option-f", "second",
+                    extra=("--ts", "2026-09-02T00:00:00Z"))
+        self.assertNotIn(b"\n\n2026-09-02", self.log.read_bytes())
+
+
+class TestOneTimestampGrammarAR09(DecisionsBase):
+    """#811 AR-09: the engines read different stamp grammars, so a retirement one honoured the
+    other ignored. One explicit grammar now; everything outside it is unreadable in both."""
+
+    READABLE = ("2026-09-01T10:30Z", "2026-09-01T10:30", "2026-09-01 10:30:00Z",
+                "2026-09-01T10:30:00.5+05:30", "2026-09-01T10:30:00+0530",
+                "2026-09-01T10:30:00.123456789-02:00", "2026-09-01")
+    UNREADABLE = ("2026-09-01T10:30:60Z", "2026-09-01  10:30Z", "2026-09-01T10Z",
+                  "2026-09-01T10:30:00+05", "2026-09-01X10:30Z", "2026-02-30",
+                  "2026-09-01T24:00Z", "2026-09-01T10:30:00,5Z", "2026-09-01T10:30+24:00")
+
+    def test_check_reads_exactly_the_grammar(self):
+        for ts, readable in [(t, True) for t in self.READABLE] + [(t, False)
+                                                                 for t in self.UNREADABLE]:
+            with self.subTest(ts=ts):
+                self.seed([f"{ts} · gate-g9 · mechanical · retry · transient failure · t-1"])
+                r = self.run_dec("check")
+                self.assertEqual(r.returncode, 0 if readable else 1, r.stdout + r.stderr)
+                self.assertEqual("not a readable timestamp" in r.stdout + r.stderr, not readable)
+
+    def test_a_minute_precision_retirement_retires(self):
+        self.seed([
+            "2026-09-01T00:00:00Z · gate-m9 · taste · option-a · first pass · t-1",
+            "2026-09-02T10:30Z · gate-m9 · taste · superseded · dropped · t-1",
+        ])
+        r = self.run_dec("active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("gate-m9", r.stdout)
+
+    def test_minute_precision_and_offset_stamps_order_as_instants(self):
+        self.seed([
+            "2026-09-02T10:30Z · gate-o9 · taste · option-later · ten thirty utc · t-1",
+            "2026-09-02T12:00+0200 · gate-o9 · taste · option-earlier · ten utc · t-1",
+        ])
+        r = self.run_dec("active")
+        self.assertIn("option-later", r.stdout, r.stdout)
+        self.assertNotIn("option-earlier", r.stdout)
+
+    def test_every_stamp_in_the_repository_ledger_is_readable(self):
+        r = self.run_dec("check", log=ROOT / "docs" / "DECISIONS.md")
+        self.assertNotIn("not a readable timestamp", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

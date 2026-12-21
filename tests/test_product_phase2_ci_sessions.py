@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -164,6 +165,148 @@ class TestProgressiveSessions(unittest.TestCase):
             self.assertEqual(listed[0]["terminal_state"], "PROMOTION-READY")
 
 
+class TestSessionTerminalGatesAR13(unittest.TestCase):
+    """A degraded or undeclared terminal never skips the promote gate or the allowed set (AR-13)."""
+
+    def _start(self, sdir: Path, mission: str) -> str:
+        started = OF["sessions"].start_session(
+            mission, "Close the session honestly", root=ROOT, repo=ROOT, sessions_dir=sdir,
+        )
+        return started["session"]["session_id"]
+
+    def _advance(self, sdir: Path, sid: str, **kw):
+        return OF["sessions"].advance_session(sid, root=ROOT, repo=ROOT, sessions_dir=sdir, **kw)
+
+    def _to_promote(self, sdir: Path, sid: str, *, freeze: bool) -> None:
+        self._advance(sdir, sid, receipt={"ok": True})
+        if freeze:
+            OF["sessions"].approve_gate(
+                sid, "freeze", "Ravindra Kumar", "Spec criteria reviewed and frozen",
+                root=ROOT, repo=ROOT, sessions_dir=sdir,
+            )
+        else:
+            self._advance(sdir, sid, receipt={"ok": True})
+        if freeze:
+            self._advance(sdir, sid)
+        self._advance(sdir, sid, receipt={"ok": True})
+        self._advance(sdir, sid, receipt={"ok": True})
+
+    def test_degraded_release_terminal_still_needs_the_promote_gate(self):
+        for term in ("RELEASED-WITH-PARKED", "DEPLOYED_AND_VERIFIED-WITH-PARKED"):
+            with self.subTest(terminal=term), tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "sessions"
+                sid = self._start(sdir, "ship-it")
+                self._to_promote(sdir, sid, freeze=True)
+                with self.assertRaises(PermissionError):
+                    self._advance(sdir, sid, terminal_state=term)
+                state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
+                self.assertEqual(state["status"], "active")
+                self.assertIsNone(state["terminal_state"])
+
+    def test_clean_terminal_outside_the_allowed_set_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "sessions"
+            sid = self._start(sdir, "review-it")
+            self._to_promote(sdir, sid, freeze=False)
+            with self.assertRaises(ValueError):
+                self._advance(sdir, sid, terminal_state="MIGRATED")
+            closed = self._advance(sdir, sid, terminal_state="GO")
+            self.assertEqual(closed["session"]["terminal_state"], "GO")
+            self.assertEqual(closed["session"]["status"], "completed")
+
+    def test_refused_advance_stores_no_receipt_and_kind_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "sessions"
+            sid = self._start(sdir, "ship-it")
+            with self.assertRaises(ValueError):
+                self._advance(sdir, sid, receipt={"ok": True, "kind": "verify"})
+            state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
+            self.assertNotIn("verify", state["receipts"])
+            self.assertEqual(state["current_phase"], "preflight")
+            # A failing receipt for the right phase is refused and not persisted either.
+            with self.assertRaises(PermissionError):
+                self._advance(sdir, sid, receipt={"ok": False, "kind": "preflight"})
+            state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
+            self.assertEqual(state["receipts"], {})
+
+
+class TestPythonMCPBoundaryAR15(unittest.TestCase):
+    """The Python MCP server confines paths and refuses gate approval and nc_command by default (AR-15)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.ws = self.base / "ws"
+        (self.ws / ".git").mkdir(parents=True)
+        self.outside = self.base / "outside"
+        self.outside.mkdir()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE", None)
+        os.environ.pop("OPEN_FLEET_MCP_ALLOW_EXECUTE_NC", None)
+        self.srv = OF["mcp"].OpenFleetMCPServer(root=ROOT, repo=self.ws)
+        self.sdir = self.ws / ".orca" / "sessions"
+
+    def _session_at_freeze(self) -> str:
+        started = OF["sessions"].start_session("ship-it", "Add GET /healthz", root=ROOT, repo=self.ws)
+        sid = started["session"]["session_id"]
+        OF["sessions"].advance_session(sid, receipt={"ok": True}, root=ROOT, repo=self.ws)
+        return sid
+
+    def _approvals(self, sid: str) -> dict:
+        return json.loads((self.sdir / f"{sid}.json").read_text(encoding="utf-8"))["approvals"]
+
+    def test_gate_approval_is_refused_unless_the_operator_opts_in(self):
+        sid = self._session_at_freeze()
+        args = {"session_id": sid, "gate": "freeze", "actor": "Bob Human", "rationale": "Reviewed the frozen spec"}
+        out = self.srv.call_tool("fleet_session_approve_gate", args)
+        self.assertTrue(out["isError"], out)
+        self.assertIn("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1", out["structuredContent"]["error"])
+        self.assertEqual(self._approvals(sid), {})
+        os.environ["OPEN_FLEET_MCP_ALLOW_HUMAN_GATE"] = "1"
+        out = self.srv.call_tool("fleet_session_approve_gate", args)
+        self.assertFalse(out["isError"], out)
+        self.assertTrue(self._approvals(sid)["freeze"]["approved"])
+
+    def test_nc_command_is_refused_unless_the_operator_opts_in(self):
+        marker = self.outside / "ran"
+        out = self.srv.call_tool("fleet_solo_review", {
+            "base": "HEAD", "manifest": "m.json", "nc_command": f"touch {marker}",
+        })
+        self.assertTrue(out["isError"], out)
+        self.assertIn("OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1", out["structuredContent"]["error"])
+        self.assertFalse(marker.exists())
+
+    def test_paths_outside_the_workspace_are_refused(self):
+        (self.outside / "sessions").mkdir()
+        (self.outside / "contract.md").write_text("secret contract\n", encoding="utf-8")
+        (self.ws / "escape").symlink_to(self.outside, target_is_directory=True)
+        calls = (
+            ("fleet_decisions", {"repo": str(self.outside)}),
+            ("fleet_decisions", {"repo": "../outside"}),
+            ("fleet_status", {"db_path": str(self.outside / "contract.md")}),
+            ("fleet_session_list", {"sessions_dir": str(self.outside / "sessions")}),
+            ("fleet_session_start", {"mission": "ship-it", "goal": "x goal", "sessions_dir": "escape/sessions"}),
+            ("fleet_solo_review", {"base": "HEAD", "contract_path": str(self.outside / "contract.md")}),
+            ("fleet_verify_manifest", {"base": "HEAD", "manifest": "escape/m.json"}),
+            ("fleet_doctor", {"root": str(self.outside)}),
+        )
+        for tool, args in calls:
+            with self.subTest(tool=tool, args=args):
+                out = self.srv.call_tool(tool, args)
+                self.assertTrue(out["isError"], out)
+                self.assertNotIn("secret contract", json.dumps(out))
+        self.assertEqual(list((self.outside / "sessions").iterdir()), [])
+
+    def test_paths_inside_the_workspace_still_work(self):
+        out = self.srv.call_tool("fleet_session_list", {"repo": str(self.ws), "sessions_dir": ".orca/sessions"})
+        self.assertFalse(out["isError"], out)
+        out = self.srv.call_tool("fleet_doctor", {"root": str(ROOT)})
+        self.assertFalse(out["isError"], out)
+
+
 class TestSoloReviewAndCIAction(unittest.TestCase):
     def _make_temp_repo(self, tmp: Path) -> tuple[Path, str]:
         repo = tmp / "repo"
@@ -306,6 +449,114 @@ class TestSoloReviewAndCIAction(unittest.TestCase):
             self.assertIn("execute-nc", snippet)
 
 
+class TestSoloReviewHardenedGitAR17(unittest.TestCase):
+    """Solo review refuses an option-shaped base and ignores replace refs (AR-17)."""
+
+    def _repo(self, tmp: Path) -> tuple[Path, str]:
+        return TestSoloReviewAndCIAction._make_temp_repo(self, tmp)
+
+    def test_option_shaped_base_is_refused_before_git_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self._repo(Path(tmp))
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            for bad in (f"--output={out_dir / 'PWNED'}", "-p", "main\nHEAD", "main\rHEAD", "ma\x00in"):
+                with self.subTest(base=bad):
+                    with self.assertRaises(ValueError):
+                        OF["solo_review"].run_solo_review(base=bad, root=ROOT, repo=repo)
+                    info = OF["solo_review"]._git_info(repo, bad)
+                    self.assertEqual(info["changed_files"], [])
+                    self.assertEqual(info["diff_stat"], "")
+            self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_replace_refs_do_not_change_what_is_reviewed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = self._repo(Path(tmp))
+            _git(repo, "checkout", "-q", "-b", "decoy")
+            (repo / "README.txt").write_text("harmless\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-qm", "decoy")
+            decoy = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-q", "main")
+            (repo / "auth_backdoor.py").write_text("def allow(_):\n    return True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-qm", "real change")
+            real = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "replace", real, decoy)
+            true_tree = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+                env={**_git_env(), "GIT_NO_REPLACE_OBJECTS": "1"},
+                capture_output=True, text=True, check=True, timeout=60,
+            ).stdout.strip()
+
+            info = OF["solo_review"]._git_info(repo, base_sha)
+            self.assertEqual(info["head_sha"], real)
+            self.assertEqual(info["tree_sha"], true_tree)
+            self.assertEqual(info["changed_files"], ["auth_backdoor.py"])
+            res = OF["solo_review"].run_solo_review(base=base_sha, root=ROOT, repo=repo)
+            self.assertIn("auth_backdoor.py", res["blind_review_packet"])
+            self.assertNotIn("README.txt", res["blind_review_packet"])
+
+
+class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
+    """AR-12 (#811): without a native binary the Action runs ci_action.py, which has no auto-nc and
+    writes no SARIF. It used to drop those inputs and report PASS where the Rust engine said FAIL."""
+
+    def _main(self, env, argv=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            keys = ("OF_AUTO_NC", "OF_TEST_CMD", "OF_SARIF_FILE", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")
+            saved = {k: os.environ.get(k) for k in keys}
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                for k in keys:
+                    os.environ.pop(k, None)
+                os.environ.update(env)
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = OF["ci_action"].main(["--root", str(ROOT), "--repo", str(repo), "--base", base_sha, *argv])
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return rc, out.getvalue(), err.getvalue(), repo
+
+    def test_each_native_only_input_exits_2_and_is_named(self):
+        for env, name in (({"OF_AUTO_NC": "true"}, "auto-nc"), ({"OF_AUTO_NC": "On"}, "auto-nc"),
+                          ({"OF_TEST_CMD": "pytest -q"}, "test-cmd"),
+                          ({"OF_SARIF_FILE": "open-fleet-floor.sarif"}, "sarif-file")):
+            with self.subTest(env=env):
+                rc, out, err, _repo = self._main(env)
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn(name, err)
+                self.assertIn("native", err)
+                self.assertNotIn("PASS", out)
+
+    def test_all_three_are_named_together(self):
+        rc, _out, err, repo = self._main({"OF_AUTO_NC": "true", "OF_TEST_CMD": "pytest -q",
+                                          "OF_SARIF_FILE": "x.sarif"})
+        self.assertEqual(rc, 2)
+        for name in ("auto-nc", "test-cmd", "sarif-file"):
+            self.assertIn(name, err)
+        self.assertFalse((repo / "x.sarif").exists())
+
+    def test_unset_or_false_inputs_still_run_the_gate(self):
+        rc, out, err, _repo = self._main({"OF_AUTO_NC": "false", "OF_TEST_CMD": "", "OF_SARIF_FILE": ""})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("PASS", out)
+
+    def test_the_action_prints_an_error_before_the_fallback(self):
+        text = (ROOT / ".github" / "actions" / "open-fleet-verify" / "action.yml").read_text(encoding="utf-8")
+        run_section = text.split("run: |", 1)[1]
+        fallback = run_section.split("python3 -I", 1)[0].rsplit("else", 1)[1]
+        self.assertIn("::error::", fallback)
+        for name in ("auto-nc", "test-cmd", "sarif-file"):
+            self.assertIn(name, fallback)
+            described = text.split(f"  {name}:", 1)[1].split("required:", 1)[0]
+            self.assertIn("native engine only", described.lower(), name)
+
+
 class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
     def test_readiness_honest_counts_and_live_cert_check(self):
         rep = OF["readiness"].readiness_report(ROOT, run_cert_check=True)
@@ -363,6 +614,9 @@ class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
             thread.start()
             try:
                 base = f"http://127.0.0.1:{port}"
+                with urlopen(f"{base}/") as resp:
+                    page = resp.read().decode("utf-8")
+                token = page.split('name="open-fleet-csrf" content="', 1)[1].split('"', 1)[0]
                 with urlopen(f"{base}/api/readiness") as resp:
                     rdy = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(rdy["proven_count"], 8)
@@ -376,7 +630,7 @@ class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
                 req_fg = Request(
                     f"{base}/api/floor-check",
                     data=json.dumps({"base": "origin/main"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Open-Fleet-Token": token},
                     method="POST",
                 )
                 with urlopen(req_fg) as resp:
@@ -386,7 +640,7 @@ class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
                 req_solo = Request(
                     f"{base}/api/solo-review",
                     data=json.dumps({"base": "origin/main", "builder": "claude"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Open-Fleet-Token": token},
                     method="POST",
                 )
                 with urlopen(req_solo) as resp:

@@ -38,8 +38,10 @@ Checks (`check`, the default) — each failure is one `FAIL:` line:
      nothing, and a harness cell needs a provider other than orca named (base.py's table runs
      off Orca; Orca launches spawn_worker.sh's own rows). The fields a maintainer copies from a
      first_run.py receipt are checked too: a harness cell's upstream.version is named in
-     witnessed.harness_version, an in-repo provider's upstream_version is a commit on HEAD's
-     history (the receipt's catalog commit), and witnessed.date is YYYY-MM-DD;
+     witnessed.harness_version, an in-repo provider's upstream_version is a commit (the receipt's
+     catalog commit) that is an ancestor of HEAD or whose non-empty tree is the tree of a commit
+     on HEAD's history (a history rewrite that kept the content), and witnessed.date is
+     YYYY-MM-DD;
   5. unsupported: needs the typed `refusal` code the route is refused with;
   6. freshness: a provider bound to a pin (`upstream.pin` = `<file>#<key>`) is STALE once the
      pin's commit, version or live_receipts.version differs from `certified_against`. Every
@@ -334,6 +336,35 @@ def _version_matches(expected: str, observed: str) -> bool:
     return bool(re.search(rf"(?<![0-9.]){re.escape(bare)}(?![0-9]|\.[0-9])", observed))
 
 
+def _on_head_history(commit: str, root: Path, run_report) -> bool:
+    """`commit` is a commit OBJECT of this repository that is an ancestor of HEAD, or whose
+    non-empty tree is the tree of a commit on HEAD's history (`git log --format=%T HEAD`).
+
+    The tree lane exists for a history rewrite that changes commit ids and no content (the
+    2026-12-18 identity rewrite of main): a retained receipt keeps the id the run ran at, and the
+    catalog content it witnessed is still on HEAD's history under another id. It gives up the
+    commit's identity (parents, signature), never its content. A tag or tree id, an object this
+    clone does not hold, an empty tree, a tree no commit on HEAD's history carries, or a git
+    failure all refuse. Every git call runs under run_report's hardened environment (replace
+    objects and grafts off)."""
+    if run_report.commit_object(commit, root) != commit:
+        return False
+    if run_report.is_ancestor(commit, "HEAD", root):
+        return True
+    tree = run_report.tree_of(commit, root)
+    if not tree or tree in run_report.EMPTY_TREES:
+        return False
+    try:
+        proc = run_report.subprocess.run(
+            run_report._git_cmd("log", "--format=%T", "HEAD"),
+            cwd=str(root), env=run_report._git_env(), stdout=run_report.subprocess.PIPE,
+            stderr=run_report.subprocess.DEVNULL, text=True,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0 and tree in proc.stdout.split()
+
+
 def _witness_field_errors(where: str, kind: str, upstream: dict, witnessed, root: Path, run_report) -> list[str]:
     """The fields a maintainer copies from the run's receipt agree with the witness (#596, #782).
 
@@ -368,9 +399,10 @@ def _witness_field_errors(where: str, kind: str, upstream: dict, witnessed, root
         errors.append(f"{where}: upstream.version {version!r} is not the witnessed harness version {hv!r}: copy "
                       "it from the run receipt's facts.harness.version")
     if kind == "provider" and version == IN_REPO and not (
-            re.fullmatch(r"[0-9a-f]{40}", uv) and run_report.is_ancestor(uv, "HEAD", root)):
+            re.fullmatch(r"[0-9a-f]{40}", uv) and _on_head_history(uv, root, run_report)):
         errors.append(f"{where}: an in-repo provider is witnessed at a commit of this repository: upstream_version "
-                      f"{uv!r} must be the run receipt's host.catalog_commit, an ancestor of HEAD")
+                      f"{uv!r} must be the run receipt's host.catalog_commit, a commit that is an ancestor of "
+                      "HEAD or whose non-empty tree is the tree of a commit on HEAD's history")
     if kind == "provider" and upstream.get("pin") and version and version != IN_REPO and uv:
         if not _version_matches(str(version), uv):
             errors.append(

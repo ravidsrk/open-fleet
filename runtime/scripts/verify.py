@@ -429,14 +429,35 @@ def hidden_criterion_ids(content, counted):
     contract does count — a contract's criteria are numbered in one family by construction, so
     `AC-2` beside a counted `AC-1` is a criterion in the wrong shape, while `RFC-7519` is not.
     A contract that hides ALL of them extracts nothing and is already refused upstream.
+
+    #811 AR-31: the same holds for a counted family written with a letter or decimal suffix or in
+    another case — `AC-1a`, `AC-2.1`, `ac-3`. The extractor counts none of them (and reads
+    `- AC-2.1:` as AC-2), and a suffix ends no word, so CRIT_SHAPED_RE missed them as well. They are
+    flagged here, never counted: a `.` continues an id only when a digit follows it, and a
+    case-only spelling of a counted id (`ac-1` beside `AC-1`) hides nothing. A lower- or mixed-case
+    token is read as a criterion only where one is declared, first on its line after an optional
+    list marker or table pipe (`- ac-3: …`, `| ac-3 |`): in prose it is a slug or a run id
+    (`fr-747853`), and refusing those would be the false red #268 removed.
     """
     prefixes = {_criterion_family(cid) for cid in counted}
+    odd_shape = re.compile(
+        r"\b((?:[A-Za-z][A-Za-z0-9]*-\d+)|(?:[A-Za-z]{2,}\d+))((?:[A-Za-z][A-Za-z0-9]*|\.\d+)*)")
     hidden = {}
     for i, line in enumerate(content.splitlines(), 1):
         for token in CRIT_SHAPED_RE.findall(line):
             if token in counted:
                 continue
             if _criterion_family(token) in prefixes:
+                hidden.setdefault(token, i)
+        lead = re.match(r"[ \t]*(?:[-*|]|\d+\.)?[ \t]*", line).end()
+        for found in odd_shape.finditer(line):
+            base, suffix = found.groups()
+            token = base + suffix
+            if token in counted or (not suffix and base.upper() in counted):
+                continue
+            if base != base.upper() and found.start() != lead:
+                continue
+            if _criterion_family(base.upper()) in prefixes:
                 hidden.setdefault(token, i)
     return hidden
 
@@ -874,6 +895,20 @@ class _Authority:
             return gitexec.remote_tracking_commit(run, name)
         except (OSError, ImportError, SyntaxError, AttributeError) as err:
             return None, name, f"could not be classed (gitexec.py: {err})"
+
+    @staticmethod
+    def origin_branch(base):
+        """The branch a --base names on origin (AR-07, #811), as the Rust engine's
+        normalize_base_ref reads it: `main`, `origin/main` and `refs/remotes/origin/main` all name
+        `main`, which the ancestry, base-binding and symbol legs look up as
+        refs/remotes/origin/main. The Action and the MCP tool pass `origin/main`, and prefixing it
+        again (refs/remotes/origin/origin/main) found no ref and turned a requested ancestry proof
+        into a skipped one. Any other spelling is kept, so it resolves as before."""
+        b = str(base).strip()
+        for prefix in ("refs/remotes/origin/", "origin/"):
+            if b.startswith(prefix):
+                return b[len(prefix):]
+        return b
 
     @classmethod
     def key_source(cls, source, what, *, probe_git=True):
@@ -2523,7 +2558,6 @@ def _is_test_path(path):
 # which is a change a reader sees in the diff.
 _PROSE_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc", ".org"})
 
-
 def _production_changes(base, head):
     """Changed paths that are not prose — the CODE a report-only unit must not touch.
 
@@ -2534,16 +2568,33 @@ def _production_changes(base, head):
 
     Tests count as code here, which is stricter than the first cut. A report-only unit editing the
     oracle under a class that skips the negative control is exactly the move this check exists to
-    refuse, so there is no reason to exempt it."""
+    refuse, so there is no reason to exempt it, whatever the file's suffix (AR-06)."""
     if not (base and head and HEX40_RE.match(str(base)) and HEX40_RE.match(str(head))):
         return None, ("base_sha and head_sha must both be pinned 40-hex commits before the class "
                       "claim can be measured against the change")
-    code, out = _git(["diff", "--name-only", "-z", f"{base}..{head}"])
+    # --no-renames: `git mv app.py app.txt` lists app.py too, so a rename cannot hide code (AR-06).
+    code, out = _git(["diff", "--name-only", "--no-renames", "-z", f"{base}..{head}"])
     if code != 0:
         return None, "cannot diff base_sha..head_sha, so the class claim cannot be measured"
     # -z: a filename containing a newline must not split into phantom paths (#382)
     changed = [p for p in out.split("\0") if p]
-    return [p for p in changed if Path(p).suffix.lower() not in _PROSE_SUFFIXES], None
+
+    def is_prose(path):
+        # `.txt` is the one prose suffix code also wears: dependency and build manifests
+        # (requirements*.txt, constraints*.txt, CMakeLists.txt) and test oracles
+        # (tests/golden.txt). A `.txt` path is prose only inside a documentation directory, never
+        # a manifest, and never under the tests globs (AR-06, #811). Mirrors Rust is_report_prose.
+        if _is_test_path(path) is not False:   # a test path, or an unloadable classifier: code
+            return False
+        low = str(path).lower()
+        suffix = Path(low).suffix
+        if suffix not in _PROSE_SUFFIXES:
+            return False
+        if suffix != ".txt":
+            return True
+        return (bool(re.search(r"(^|/)docs?/", low)) and not re.fullmatch(
+            r"(requirements[^/]*|constraints[^/]*|cmakelists)\.txt", low.rsplit("/", 1)[-1]))
+    return [p for p in changed if not is_prose(p)], None
 
 
 def _changed_paths(base, head, nc_command=None):
@@ -4027,7 +4078,8 @@ def check_ancestry(m, base):
     # a tag (or local branch) named origin/<base> that a worker can push shadowed the
     # remote-tracking branch and put any commit "on base" (2026-10-26 review) — and the full name
     # is looked up EXACTLY, never expanded (W3-07).
-    shown, ref = f"origin/{base}", f"refs/remotes/origin/{base}"
+    branch = _Authority.origin_branch(base)
+    shown, ref = f"origin/{branch}", f"refs/remotes/origin/{branch}"
     tip, _target, why = _Authority.anchor_commit(ref)  # once; every read below names `tip`
     if tip is None:
         why = f"{ref} {why}"
@@ -4046,10 +4098,11 @@ def check_symbol_on_base(symbol, base):
     read at the commit _Authority.anchor_commit resolves by exact name (W3-07)."""
     if not symbol or not base:
         return []
-    ref = f"refs/remotes/origin/{base}"
+    branch = _Authority.origin_branch(base)
+    ref = f"refs/remotes/origin/{branch}"
     tip, _target, why = _Authority.anchor_commit(ref)  # once (W3-07); the grep names `tip`
     if tip is None:
-        return [f"symbol '{symbol}' not found on origin/{base}: the base does not resolve by its "
+        return [f"symbol '{symbol}' not found on origin/{branch}: the base does not resolve by its "
                 f"exact name ({ref} {why})"]
     # timeout=20 is the LEGACY allowance, restored explicitly (#442 S2-R3). This leg used to
     # call _run, whose default is 20s; routing it through _git for the SHA root (#442) silently
@@ -4057,7 +4110,7 @@ def check_symbol_on_base(symbol, base):
     # on base into a fatal "not found". The root selection was the change; the clock was not.
     code, out = _git(["grep", "-l", "-e", symbol, tip], timeout=20)
     if code != 0 or not out.strip():
-        return [f"symbol '{symbol}' not found on origin/{base} (change may not be on base)"]
+        return [f"symbol '{symbol}' not found on origin/{branch} (change may not be on base)"]
     return []
 
 
@@ -4087,11 +4140,12 @@ def check_base_binding(m, base, execute_nc):
             return ["NOTE: --base not given — base_sha, the content the executed control restores, "
                     "is bound to no branch (worker-chosen on this lane)"]
         return []
-    tip, _target, _why = _Authority.anchor_commit(f"refs/remotes/origin/{base}")  # once (W3-07)
+    branch = _Authority.origin_branch(base)
+    tip, _target, _why = _Authority.anchor_commit(f"refs/remotes/origin/{branch}")  # once (W3-07)
     if tip is None:
         return []  # check_ancestry reports the unresolved ref (a NOTE or fatal by lane)
     if _git(["merge-base", "--is-ancestor", base_sha, tip])[0] != 0:
-        return [f"base_sha {base_sha[:12]} is not an ancestor of origin/{base} — the control would restore "
+        return [f"base_sha {base_sha[:12]} is not an ancestor of origin/{branch} — the control would restore "
                 "content the integration branch never held, so the worker chose its own base "
                 "(2026-10-26 review)"]
     return []

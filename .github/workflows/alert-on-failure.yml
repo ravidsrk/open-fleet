@@ -1,8 +1,8 @@
 name: alert-on-failure
 
-# In-repo alert path (issue #213, completion gap G-10). A failed `validate` or
-# `negative-control-demo` (#413) run on `main` opens — or updates — an issue
-# labeled `ci-failure`. Issue activity reaches
+# In-repo alert path (issue #213, completion gap G-10). A failed `validate`,
+# `negative-control-demo` (#413) or `rust-engine` (#811) run on `main` opens — or
+# updates — an issue labeled `ci-failure`. Issue activity reaches
 # the repository owner through GitHub's default issue notifications, so the alert
 # does not depend on the per-user Actions notification setting that a green CI run
 # never proves. `workflow_dispatch` runs the same path as a DRILL: it files a
@@ -12,7 +12,7 @@ name: alert-on-failure
 
 on:
   workflow_run:
-    workflows: [validate, negative-control-demo]
+    workflows: [validate, negative-control-demo, rust-engine]
     types: [completed]
     branches: [main]
   workflow_dispatch:
