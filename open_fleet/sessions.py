@@ -558,7 +558,13 @@ def advance_session(
     if receipt is not None:
         if not isinstance(receipt, dict):
             raise ValueError("receipt must be a JSON object")
-        key = str(receipt.get("kind") or req_receipt or phase["id"])
+        expected_kind = str(req_receipt or phase["id"])
+        key = str(receipt.get("kind") or expected_kind)
+        if key != expected_kind:
+            # A receipt only ever records the current phase's evidence (AR-13).
+            raise ValueError(
+                f"receipt kind {key!r} does not match phase {phase['id']!r}, which takes a {expected_kind!r} receipt"
+            )
         state.setdefault("receipts", {})[key] = {**receipt, "ts": now}
 
     # Check if this is the final phase (promote/close).
@@ -573,11 +579,13 @@ def advance_session(
         if t_class == "unknown":
             raise ValueError(f"unrecognized terminal state {term!r} (rejected fail-closed by chain_check)")
 
-        # Releasing / deploying on a write mission requires explicit promote human gate.
+        # Releasing / deploying on a write mission requires explicit promote human gate,
+        # whatever `-WITH-` qualifier follows (RELEASED-WITH-PARKED still released; AR-13).
         # Note chain_check.canonical() normalizes underscores to hyphens.
+        base_state = canon.split("-WITH-", 1)[0]
         needs_promote_gate = (
             phase.get("requires_human_gate")
-            and canon in {"RELEASED", "DEPLOYED-AND-VERIFIED"}
+            and base_state in {"RELEASED", "DEPLOYED-AND-VERIFIED"}
         )
         if needs_promote_gate:
             approval = (state.get("approvals") or {}).get("promote")
@@ -585,6 +593,14 @@ def advance_session(
                 raise PermissionError(
                     f"terminal state {canon} is a one-way release/deploy action and requires human gate 'promote' approval"
                 )
+
+        # A clean terminal must be one the session declared allowed; degraded and handoff
+        # names stay governed by chain_check's classification (AR-13).
+        allowed = {cc.canonical(a) for a in state.get("allowed_terminals") or []}
+        if t_class == "clean" and allowed and canon not in allowed:
+            raise ValueError(
+                f"terminal state {canon} is not in this session's allowed terminals {sorted(allowed)}"
+            )
 
         # Verify receipt must be present and ok before claiming any clean non-degraded terminal.
         verify_rec = (state.get("receipts") or {}).get("verify")
@@ -613,10 +629,9 @@ def advance_session(
         }
 
     # Non-final phase: check fail-closed blockers AFTER storing any newly supplied receipt.
+    # A refused advance persists nothing, the supplied receipt included (AR-13).
     blockers = _blocking_requirements(state)
     if blockers:
-        state["updated_at"] = now
-        _atomic_write_json(sdir / f"{state['session_id']}.json", state)
         raise PermissionError(f"cannot advance past phase {phase['id']!r}: " + "; ".join(blockers))
 
     next_idx = idx + 1
