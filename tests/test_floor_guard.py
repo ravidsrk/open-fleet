@@ -1878,6 +1878,58 @@ class TestMovedAndQuotedTestFilesP26(ReviewRepo):
             floor_guard.parse_diff('--- "a/x\\q"\n+++ b/x\n@@ -1 +1 @@\n-x\n+y\n')
 
 
+class TestOddTestFileNamesAR38(ReviewRepo):
+    """#811 AR-38: a trailing space is part of a test file's name, and a name that is not UTF-8
+    cannot be read as a deleted file. git appends one TAB to a header path holding a space; the
+    guard stripped all surrounding whitespace, so `tests/test_a.py ` read as `tests/test_a.py`."""
+
+    BASE = {"tests/test_thing.py": BASE_TEST, "src/app.py": "def compute():\n    return 4\n"}
+    WEAKER = "def test_thing():\n    assert compute() == 4\n"
+    SPACED = "tests/test_thing.py "
+
+    def test_a_rename_to_a_trailing_space_name_that_drops_an_assertion_is_flagged(self):
+        repo = self.repo(self.BASE)
+        os.rename(repo / "tests/test_thing.py", repo / self.SPACED)
+        write(repo, self.SPACED, self.WEAKER)
+        self.commit(repo, "rename and weaken")
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"[assertion-removed] {self.SPACED}:", err)
+
+    def test_a_rename_to_a_trailing_space_name_alone_is_flagged(self):
+        # No runner discovers `test_thing.py `: every assertion moved there stops running.
+        repo = self.repo(self.BASE)
+        os.rename(repo / "tests/test_thing.py", repo / self.SPACED)
+        self.commit(repo, "rename only")
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"[assertion-removed] {self.SPACED}:", err)
+
+    def test_a_trailing_space_test_file_that_loses_an_assertion_is_flagged(self):
+        repo = self.repo({self.SPACED: BASE_TEST})
+        write(repo, self.SPACED, self.WEAKER)
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"[assertion-removed] {self.SPACED}:3 (assertion)", err)
+
+    def test_a_test_file_whose_name_is_not_utf8_cannot_lose_an_assertion_unseen(self):
+        name = os.fsdecode(b"tests/test_\xff.py")
+        repo = self.repo({name: BASE_TEST})
+        write(repo, name, self.WEAKER)
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertIn(code, (1, 2), err)
+        self.assertNotIn("floor-guard: clean", err)
+
+    def test_a_header_path_keeps_its_spaces_and_refuses_bytes_that_are_not_utf8(self):
+        self.assertEqual(floor_guard.strip_prefix("b/tests/test_a.py \t"), "tests/test_a.py ")
+        self.assertEqual(floor_guard.strip_prefix("a/tests/my test.py\t"), "tests/my test.py")
+        with self.assertRaises(floor_guard.GuardError):
+            floor_guard.parse_diff('--- "a/tests/test_\\377.py"\n+++ "b/tests/test_\\377.py"\n'
+                                   "@@ -1 +1 @@\n-x\n+y\n")
+
+
 class TestImperativeSkipsSection5(FloorGuardBase):
     """Section 5: skips written as calls, and tests renamed out of discovery."""
 
