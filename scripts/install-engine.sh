@@ -91,7 +91,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/open-fleet-install.XXXXXX")"
 STAGE_BIN=""
 cleanup() {
     rm -rf "$TMP_DIR"
-    [ -n "$STAGE_BIN" ] && rm -f "$STAGE_BIN"
+    [ -z "$STAGE_BIN" ] || rm -f "$STAGE_BIN"
 }
 trap cleanup EXIT INT TERM
 
