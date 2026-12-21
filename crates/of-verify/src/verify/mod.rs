@@ -204,6 +204,16 @@ pub fn load_manifest(path: &str) -> Result<EvidenceManifest, String> {
             json_type_name(&val)
         ));
     }
+    // #811 AR-73: `artifacts` is absent, null or a list, as the reference engine reads it; any
+    // other shape is a malformed manifest, never an inventory that pins nothing.
+    if let Some(listed) = val.get("artifacts") {
+        if !listed.is_null() && !listed.is_array() {
+            return Err(format!(
+                "unreadable/invalid manifest: artifacts must be a list, got {}",
+                json_type_name(listed)
+            ));
+        }
+    }
     Ok(EvidenceManifest {
         data: val,
         raw,
@@ -4191,6 +4201,49 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar73_artifacts_that_are_not_a_list_make_a_malformed_manifest() {
+        let dir = tempfile::Builder::new()
+            .prefix("of-ar73-")
+            .tempdir()
+            .expect("tempdir");
+        let path = dir.path().join("m.json");
+        let path_s = path.to_string_lossy().into_owned();
+        for (listed, kind) in [
+            ("{}", "dict"),
+            ("{\"path\": \"r.md\"}", "dict"),
+            ("\"r.md\"", "str"),
+            ("3", "int"),
+            ("false", "bool"),
+        ] {
+            fs::write(
+                &path,
+                format!("{{\"unit\": \"u\", \"artifacts\": {listed}}}"),
+            )
+            .expect("w");
+            let err = load_manifest(&path_s)
+                .err()
+                .unwrap_or_else(|| panic!("artifacts {listed} must be refused"));
+            assert_eq!(
+                err,
+                format!("unreadable/invalid manifest: artifacts must be a list, got {kind}")
+            );
+        }
+        for listed in ["null", "[]", "[\"r.md\"]"] {
+            fs::write(
+                &path,
+                format!("{{\"unit\": \"u\", \"artifacts\": {listed}}}"),
+            )
+            .expect("w");
+            assert!(load_manifest(&path_s).is_ok(), "artifacts {listed} is read");
+        }
+        fs::write(&path, "{\"unit\": \"u\"}").expect("w");
+        assert!(
+            load_manifest(&path_s).is_ok(),
+            "an absent inventory is read"
+        );
+    }
 
     #[test]
     fn ar31_suffixed_and_lower_case_ids_are_flagged_not_counted() {

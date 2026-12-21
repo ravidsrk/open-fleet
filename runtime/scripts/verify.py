@@ -198,10 +198,43 @@ class _EvidenceManifest(dict):
 
 
 def load_manifest(path):
+    # #811 AR-73: the manifest is read as the native engine reads it, so one file never gets two
+    # verdicts: strict UTF-8 (no BOM, no UTF-16, no lone surrogate), no NaN/Infinity, no number
+    # out of the double range, an integer past 64 bits read as a double, a bare `-0` as -0.0,
+    # nesting at most 127 deep, and `artifacts` absent, null or a list. Anything else, a
+    # recursion or an over-long integer included, is the same refusal, never a traceback.
+    def refuse_constant(name):
+        raise ValueError(f"{name} is not a JSON number")
+
+    def finite(text):
+        value = float(text)
+        if abs(value) == float("inf"):
+            raise ValueError(f"number out of range: {text[:40]}")
+        return value
+
+    def integer(text):
+        if text == "-0":
+            return -0.0
+        value = int(text)
+        return value if -(1 << 63) <= value < (1 << 64) else finite(text)
+
     try:
         raw = Path(path).read_bytes()
-        obj = json.loads(raw)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as err:
+        obj = json.loads(raw.decode("utf-8"), parse_constant=refuse_constant,
+                         parse_float=finite, parse_int=integer)
+        json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        level = [(obj, 1)]
+        while level:
+            node, depth = level.pop()
+            if isinstance(node, (dict, list)):
+                if depth > 127:
+                    raise ValueError("recursion limit exceeded")
+                kids = node.values() if isinstance(node, dict) else node
+                level.extend((kid, depth + 1) for kid in kids)
+        listed = obj.get("artifacts") if isinstance(obj, dict) else None
+        if listed is not None and not isinstance(listed, list):
+            raise ValueError(f"artifacts must be a list, got {type(listed).__name__}")
+    except (OSError, ValueError, RecursionError) as err:
         return None, f"unreadable/invalid manifest: {err}"
     if not isinstance(obj, dict):
         return None, f"manifest must be a JSON object, got {type(obj).__name__}"
@@ -557,7 +590,7 @@ def check_scope(m, auth_source, auth_digest):
     contract, criteria = m.get("contract") or {}, m.get("criteria") or []
     if not isinstance(contract, dict):
         return [f"scope: manifest `contract` must be an object, got {type(contract).__name__}"]
-    if not isinstance(contract.get("digest") or "", str):
+    if contract.get("digest") is not None and not isinstance(contract["digest"], str):
         return ["scope: manifest contract.digest must be a string, got "
                 f"{type(contract['digest']).__name__}"]
     declared = contract.get("criterion_ids") or []
