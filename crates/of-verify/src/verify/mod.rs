@@ -2037,13 +2037,31 @@ pub fn normalize_base_ref(base: &str) -> (String, String) {
     (format!("refs/remotes/origin/{b}"), format!("origin/{b}"))
 }
 
+/// The branch a manifest `--base` names on origin, as verify.py `_Authority.origin_branch` reads it
+/// (the documented rule, docs/verify-gate.md): `main`, `origin/main` and
+/// `refs/remotes/origin/main` are one branch; any other spelling (a commit id, another remote's
+/// ref) is a branch name origin does not hold, so it does not resolve and the lane rule decides (a
+/// NOTE on the advisory lane, fatal on a lane claiming soundness) (AR-121, #811).
+/// `normalize_base_ref` keeps its wider reading for `--auto-nc` only.
+fn origin_base_ref(base: &str) -> (String, String) {
+    let b = py_strip(base);
+    let branch = b
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| b.strip_prefix("origin/"))
+        .unwrap_or(b);
+    (
+        format!("refs/remotes/origin/{branch}"),
+        format!("origin/{branch}"),
+    )
+}
+
 fn check_ancestry(ctx: &VerifyCtx, m: &Value, base: Option<&str>) -> Vec<String> {
     let Some(b) = base.filter(|s| !s.is_empty()) else {
         return vec![
             "NOTE: --base not given — ancestry check skipped (pre-merge/offline)".to_string(),
         ];
     };
-    let (full_ref, shown) = normalize_base_ref(b);
+    let (full_ref, shown) = origin_base_ref(b);
     let (tip_opt, _, why_opt) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         let why = format!("{full_ref} {}", why_opt.unwrap_or_default());
@@ -2092,7 +2110,7 @@ fn check_base_binding(
         }
         return Vec::new();
     };
-    let (full_ref, shown) = normalize_base_ref(b);
+    let (full_ref, shown) = origin_base_ref(b);
     let (tip_opt, _, _) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         return Vec::new();
@@ -2117,7 +2135,7 @@ fn check_symbol_on_base(ctx: &VerifyCtx, symbol: Option<&str>, base: Option<&str
     ) else {
         return Vec::new();
     };
-    let (full_ref, shown) = normalize_base_ref(b);
+    let (full_ref, shown) = origin_base_ref(b);
     let (tip_opt, _, why_opt) = ctx.anchor_commit(&full_ref);
     let Some(tip) = tip_opt else {
         return vec![format!(
@@ -3694,7 +3712,7 @@ fn resolve_auto_nc_commit(ctx: &mut VerifyCtx, spec: &str) -> Result<String, Str
 /// `refs/tags/origin/main` or `refs/heads/origin/main` before `refs/remotes/origin/main`, so a
 /// planted ref at HEAD made base == head and a tautological test a clean skip. Accepted: a full
 /// commit id; an exact `refs/...` name; otherwise the remote-tracking branch through
-/// `normalize_base_ref` (as the ancestry check reads it), then, for a name not spelled
+/// `normalize_base_ref`, then, for a name not spelled
 /// `origin/...`, the exact local branch `refs/heads/<name>` (a repo with no remote). A short
 /// name never reaches `rev-parse`.
 fn resolve_auto_nc_base(ctx: &mut VerifyCtx, spec: &str) -> Result<String, String> {
