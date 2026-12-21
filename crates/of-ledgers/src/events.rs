@@ -1391,6 +1391,15 @@ pub fn append_events(
             path.display()
         ))
     })?;
+    // Elsewhere std's whole-file lock (LockFileEx on Windows) serialises the read-verify-append
+    // the same way; it is released when `fh` closes (AR-51, #811).
+    #[cfg(not(unix))]
+    fh.lock().map_err(|err| {
+        EventsError::FailClosed(format!(
+            "event could not be written to {}: {err}",
+            path.display()
+        ))
+    })?;
 
     fh.seek(SeekFrom::Start(0)).map_err(|err| {
         EventsError::FailClosed(format!(

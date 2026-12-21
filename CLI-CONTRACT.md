@@ -192,7 +192,8 @@ open-fleet mcp [--root DIR] [--repo DIR] [--print-config HARNESS] [--runtime aut
 ### Platform & Custody Notes
 
 - **Linux static builds:** release Linux binaries target static `musl` (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) with zero glibc or Python runtime dependencies.
-- **Non-Unix (Windows) custody posture:** OS-level private-key custody checks (POSIX `0600` mode verification) and Unix `O_NOFOLLOW`/`flock` guarantees fail closed on non-Unix platforms until native Windows ACL custody is implemented.
+- **Non-Unix (Windows) custody posture:** OS-level private-key custody checks (POSIX `0600` mode verification) and Unix `O_NOFOLLOW` guarantees fail closed on non-Unix platforms until native Windows ACL custody is implemented.
+- **Ledger writer locks on every platform:** `egress write` and the `events` writers serialise read-verify-append under an exclusive lock everywhere. On Unix that is `flock` on the ledger itself. On non-Unix, `events` holds std's whole-file lock (`LockFileEx`) on the record, and `egress write` (which replaces the ledger by temp file and rename) holds a sidecar `.<ledger name>.lock` created with `create_new` from the read through the rename and removes it afterwards; a writer killed while holding it leaves the file, and later writers refuse (exit 3) after 30 s naming it, rather than write unlocked. `decisions append` takes no lock on any platform in either engine: it is one append-mode write per record.
 
 ### Strangler-Fig Pass-Through Verbs (Deferred / Kept in Python)
 
