@@ -147,6 +147,60 @@ class TestSetupAndDoctor(unittest.TestCase):
             stop_after = [h["command"] for e in after["hooks"]["Stop"] for h in e["hooks"]]
             self.assertEqual(stop_after, ["/usr/local/bin/custom-hook"])
 
+    def test_setup_keeps_a_user_hook_that_shares_the_gate_entry(self):
+        # AR-62 (#811): a user command added to the Stop entry open-fleet created was deleted
+        # with the whole entry by the next `setup --wire-hooks` and by `--uninstall`.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            settings_path = home / ".claude" / "settings.json"
+            settings_path.parent.mkdir(parents=True)
+            settings_path.write_text("{}", encoding="utf-8")
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True)
+            doc = json.loads(settings_path.read_text(encoding="utf-8"))
+            doc["hooks"]["Stop"][0]["matcher"] = "mine"
+            doc["hooks"]["Stop"][0]["hooks"].append({"type": "command", "command": "my-notify.sh done"})
+            settings_path.write_text(json.dumps(doc), encoding="utf-8")
+
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True)
+            again = json.loads(settings_path.read_text(encoding="utf-8"))
+            stop = [h["command"] for e in again["hooks"]["Stop"] for h in e["hooks"]]
+            self.assertIn("my-notify.sh done", stop)
+            self.assertEqual(sum("verify-gate.sh --event stop" in c for c in stop), 1)
+            mine = [e for e in again["hooks"]["Stop"] if any(h["command"] == "my-notify.sh done" for h in e["hooks"])]
+            self.assertEqual(mine[0].get("matcher"), "mine")
+            before = settings_path.read_bytes()
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True)
+            self.assertEqual(settings_path.read_bytes(), before, "a second run changes nothing")
+
+            OF["setup"].setup_host("claude", root=ROOT, home=home, uninstall=True)
+            after = json.loads(settings_path.read_text(encoding="utf-8"))
+            stop_after = [h["command"] for e in after["hooks"]["Stop"] for h in e["hooks"]]
+            self.assertEqual(stop_after, ["my-notify.sh done"])
+            self.assertNotIn("TaskCompleted", after["hooks"])
+
+    def test_setup_refuses_a_settings_file_of_the_wrong_shape(self):
+        # AR-62 (#811): a list at the top level, a list `hooks` or an object `hooks.Stop` was
+        # silently replaced (exit 0); it is refused and the file is left byte for byte.
+        shapes = {
+            "top-level list": [{"hooks": {}}],
+            "hooks list": {"hooks": [{"type": "command", "command": "x"}]},
+            "Stop object": {"hooks": {"Stop": {"hooks": [{"type": "command", "command": "x"}]}}},
+        }
+        for label, shape in shapes.items():
+            for mode in ("wire", "uninstall"):
+                with self.subTest(shape=label, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp)
+                    settings_path = home / ".claude" / "settings.json"
+                    settings_path.parent.mkdir(parents=True)
+                    raw = json.dumps(shape).encode("utf-8")
+                    settings_path.write_bytes(raw)
+                    kwargs = {"wire_hooks": True} if mode == "wire" else {"uninstall": True}
+                    with self.assertRaises(RuntimeError):
+                        OF["setup"].setup_host("claude", root=ROOT, home=home, **kwargs)
+                    self.assertEqual(settings_path.read_bytes(), raw)
+                    self.assertFalse((home / ".claude" / "skills" / "ship-it").exists(),
+                                     "refused before anything else changed")
+
     def test_doctor_does_not_count_a_gate_script_that_is_gone(self):
         # AR-61 (#811): a hook naming a verify-gate.sh that no longer exists never runs, so
         # it is not wired; the real gate path is (positive control).
