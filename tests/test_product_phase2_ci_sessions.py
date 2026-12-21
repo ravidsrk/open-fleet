@@ -164,6 +164,71 @@ class TestProgressiveSessions(unittest.TestCase):
             self.assertEqual(listed[0]["terminal_state"], "PROMOTION-READY")
 
 
+class TestSessionTerminalGatesAR13(unittest.TestCase):
+    """A degraded or undeclared terminal never skips the promote gate or the allowed set (AR-13)."""
+
+    def _start(self, sdir: Path, mission: str) -> str:
+        started = OF["sessions"].start_session(
+            mission, "Close the session honestly", root=ROOT, repo=ROOT, sessions_dir=sdir,
+        )
+        return started["session"]["session_id"]
+
+    def _advance(self, sdir: Path, sid: str, **kw):
+        return OF["sessions"].advance_session(sid, root=ROOT, repo=ROOT, sessions_dir=sdir, **kw)
+
+    def _to_promote(self, sdir: Path, sid: str, *, freeze: bool) -> None:
+        self._advance(sdir, sid, receipt={"ok": True})
+        if freeze:
+            OF["sessions"].approve_gate(
+                sid, "freeze", "Ravindra Kumar", "Spec criteria reviewed and frozen",
+                root=ROOT, repo=ROOT, sessions_dir=sdir,
+            )
+        else:
+            self._advance(sdir, sid, receipt={"ok": True})
+        if freeze:
+            self._advance(sdir, sid)
+        self._advance(sdir, sid, receipt={"ok": True})
+        self._advance(sdir, sid, receipt={"ok": True})
+
+    def test_degraded_release_terminal_still_needs_the_promote_gate(self):
+        for term in ("RELEASED-WITH-PARKED", "DEPLOYED_AND_VERIFIED-WITH-PARKED"):
+            with self.subTest(terminal=term), tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "sessions"
+                sid = self._start(sdir, "ship-it")
+                self._to_promote(sdir, sid, freeze=True)
+                with self.assertRaises(PermissionError):
+                    self._advance(sdir, sid, terminal_state=term)
+                state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
+                self.assertEqual(state["status"], "active")
+                self.assertIsNone(state["terminal_state"])
+
+    def test_clean_terminal_outside_the_allowed_set_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "sessions"
+            sid = self._start(sdir, "review-it")
+            self._to_promote(sdir, sid, freeze=False)
+            with self.assertRaises(ValueError):
+                self._advance(sdir, sid, terminal_state="MIGRATED")
+            closed = self._advance(sdir, sid, terminal_state="GO")
+            self.assertEqual(closed["session"]["terminal_state"], "GO")
+            self.assertEqual(closed["session"]["status"], "completed")
+
+    def test_refused_advance_stores_no_receipt_and_kind_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "sessions"
+            sid = self._start(sdir, "ship-it")
+            with self.assertRaises(ValueError):
+                self._advance(sdir, sid, receipt={"ok": True, "kind": "verify"})
+            state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
+            self.assertNotIn("verify", state["receipts"])
+            self.assertEqual(state["current_phase"], "preflight")
+            # A failing receipt for the right phase is refused and not persisted either.
+            with self.assertRaises(PermissionError):
+                self._advance(sdir, sid, receipt={"ok": False, "kind": "preflight"})
+            state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
+            self.assertEqual(state["receipts"], {})
+
+
 class TestSoloReviewAndCIAction(unittest.TestCase):
     def _make_temp_repo(self, tmp: Path) -> tuple[Path, str]:
         repo = tmp / "repo"
