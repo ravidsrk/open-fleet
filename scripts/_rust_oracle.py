@@ -127,24 +127,24 @@ def stub_survivors(build_suite, args):
 # Not applied under `-k`, which narrows the selection on purpose.
 MIN_SELECTED = {
     "rust_chain_check_oracle": 11,
-    "rust_decisions_oracle": 106,
+    "rust_decisions_oracle": 107,
     "rust_deny_hook_oracle": 407,
     "rust_deny_hook_oracle:conformance": 29,
     "rust_deny_hook_oracle:deny_hook": 265,
     "rust_deny_hook_oracle:multi": 52,
     "rust_deny_hook_oracle:trajectory": 61,
-    "rust_diff_scope_oracle": 63,
+    "rust_diff_scope_oracle": 65,
     "rust_dispatch_sign_oracle": 23,
     "rust_egress_oracle": 60,
     "rust_events_oracle": 100,
     "rust_floor_oracle": 150,
     "rust_inventory_oracle": 55,
     "rust_preflight_oracle": 36,
-    "rust_product_oracle": 14,
+    "rust_product_oracle": 15,
     "rust_proof_status_oracle": 8,
     "rust_quarantine_oracle": 23,
     "rust_run_report_oracle": 85,
-    "rust_verify_oracle": 44,
+    "rust_verify_oracle": 45,
 }
 
 

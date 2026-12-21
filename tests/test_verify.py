@@ -8585,6 +8585,45 @@ class ManifestNumbersAreReadAsTheNativeEngineReadsThem(unittest.TestCase):
             self.assertIs(type(m["low"]), int)
 
 
+class AnAbbreviatedOptionIsNotTheOption(RepoCase):
+    """#811 AR-78: the reference parser expanded a unique prefix (`--manif`, `--contract-dig`)
+    to the full option, which the native parser refuses, so one command line was `verify: OK` in
+    one engine and exit 2 in the other. Abbreviations are now refused in both. CLI-driven, so the
+    verify parity oracle runs it against the native engine too."""
+
+    def _unit(self):
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report\n")
+        head = self.commit("head")
+        digest = self.digest("contract.md")
+        text = json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head,
+            "criteria": [{"id": "AC-1", "addressed": True}],
+            "contract": {"digest": digest, "criterion_ids": ["AC-1"]},
+            "pr": {"reviewed_sha": head}})
+        return base, digest, text
+
+    def _argv(self, base, digest, manifest_flag="--manifest", digest_flag="--contract-digest"):
+        return [sys.executable, str(ROOT / "runtime" / "scripts" / "verify.py"),
+                manifest_flag, "manifest.json", "--contract-source", f"contract.md@{base}",
+                digest_flag, digest, "--unit-class", "report-only"]
+
+    def test_an_abbreviated_option_is_refused_and_the_full_one_still_reads(self):
+        base, digest, text = self._unit()
+        self.write("manifest.json", text)
+        full = subprocess.run(self._argv(base, digest), cwd=self.repo, capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+        for flags in ({"manifest_flag": "--manif"}, {"digest_flag": "--contract-dig"}):
+            with self.subTest(flags=flags):
+                proc = subprocess.run(self._argv(base, digest, **flags), cwd=self.repo,
+                                      capture_output=True, text=True, timeout=120)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertNotIn("verify: OK", proc.stdout)
+                self.assertNotIn("Traceback", proc.stderr)
+
+
 class VerifyCliParityRows(unittest.TestCase):
     """#811 AR-65: the table of CLI-driven verifier tests that the verify parity oracle
     (scripts/rust_verify_oracle.py) runs against the native engine whatever their source looks
@@ -8606,6 +8645,8 @@ class VerifyCliParityRows(unittest.TestCase):
         ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI.test_a_content_identical_head_move_stays_fresh_on_the_cli"),
         ("AR-73", "MalformedManifestJsonIsOneVerdictOnTheCLI.test_every_malformed_shape_is_refused_with_exit_2"),
         ("AR-73", "MalformedManifestJsonIsOneVerdictOnTheCLI.test_the_shapes_both_engines_read_stay_green"),
+        ("AR-78", "AnAbbreviatedOptionIsNotTheOption."
+                  "test_an_abbreviated_option_is_refused_and_the_full_one_still_reads"),
     )
 
     def test_every_row_names_a_test_that_drives_the_verifier_cli(self):

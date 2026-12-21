@@ -513,13 +513,39 @@ pub struct RouteMatch {
     pub launch_prompt: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct RouteResult {
     pub query: String,
-    pub min_evidence: f64,
+    /// The evidence floor, reported only when the goal was scored: a goal with no words (or a
+    /// catalog with no missions) carries none, as in the reference engine (#811 AR-78).
+    pub min_evidence: Option<f64>,
+    /// The floor the router applied, for the text report whether or not the goal was scored.
+    pub floor: f64,
     pub above_floor: bool,
     pub recommended: Option<RouteMatch>,
     pub matches: Vec<RouteMatch>,
+}
+
+impl Serialize for RouteResult {
+    /// The reference engine's two shapes, key for key and in its order: a scored goal is
+    /// `query, min_evidence, above_floor, recommended, matches`; an unscored one is
+    /// `query, matches, recommended, above_floor` (#811 AR-78).
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("query", &self.query)?;
+        if let Some(floor) = self.min_evidence {
+            map.serialize_entry("min_evidence", &floor)?;
+            map.serialize_entry("above_floor", &self.above_floor)?;
+            map.serialize_entry("recommended", &self.recommended)?;
+            map.serialize_entry("matches", &self.matches)?;
+        } else {
+            map.serialize_entry("matches", &self.matches)?;
+            map.serialize_entry("recommended", &self.recommended)?;
+            map.serialize_entry("above_floor", &self.above_floor)?;
+        }
+        map.end()
+    }
 }
 
 fn round4(v: f64) -> f64 {
@@ -563,7 +589,8 @@ pub fn route_intent(root: &Path, prompt: &str, top_k: usize) -> RouteResult {
     if prompt.trim().is_empty() || missions.is_empty() {
         return RouteResult {
             query: prompt.to_string(),
-            min_evidence,
+            min_evidence: None,
+            floor: min_evidence,
             above_floor: false,
             recommended: None,
             matches: Vec::new(),
@@ -574,7 +601,8 @@ pub fn route_intent(root: &Path, prompt: &str, top_k: usize) -> RouteResult {
     if query_tokens.is_empty() {
         return RouteResult {
             query: prompt.to_string(),
-            min_evidence,
+            min_evidence: None,
+            floor: min_evidence,
             above_floor: false,
             recommended: None,
             matches: Vec::new(),
@@ -699,7 +727,8 @@ pub fn route_intent(root: &Path, prompt: &str, top_k: usize) -> RouteResult {
         .unwrap_or(false);
     RouteResult {
         query: prompt.to_string(),
-        min_evidence,
+        min_evidence: Some(min_evidence),
+        floor: min_evidence,
         above_floor,
         recommended: if above_floor { best } else { None },
         matches: top,

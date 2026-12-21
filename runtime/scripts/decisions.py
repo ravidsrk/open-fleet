@@ -1154,6 +1154,9 @@ def cmd_check(args, net):
             print(f"decisions: --since {since!r} is not a date (YYYY-MM-DD)", file=sys.stderr)
             return EXIT_CANNOT_RUN
         fence = _instant(since + "T00:00:00Z")
+        if fence == _UNDATED:  # #811 AR-78: `2026-13-45` is shaped like a date and is none
+            print(f"decisions: --since {since!r} is not a valid calendar date", file=sys.stderr)
+            return EXIT_CANNOT_RUN
     base_counts = _base_record_counts(args.file, base_ref) if base_ref else None
     checked, legacy = [], 0
     for pos, record in enumerate(records):

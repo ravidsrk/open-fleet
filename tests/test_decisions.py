@@ -685,6 +685,26 @@ class TestCheckSince(DecisionsBase):
         self.assertEqual(r.returncode, 2, r.stdout)
 
 
+class TestCheckSinceIsACalendarDateAR78(DecisionsBase):
+    """#811 AR-78: `--since 2026-13-45` is shaped like a date and names none. The reference
+    engine read it as "before everything" and checked the whole ledger, exit 0; the native engine
+    refused it, exit 2. Both refuse it now: a fence that names no day is could-not-run."""
+
+    GOOD = ("2026-09-30T00:00:00Z · gate-new · one-way · approved · deploy to production "
+            "[source=human:lia] · t-2")
+
+    def test_a_date_shaped_fence_that_names_no_day_is_could_not_run(self):
+        self.seed([self.GOOD])
+        for since in ("2026-13-45", "2026-02-30", "2026-00-10", "2025-02-29"):
+            with self.subTest(since=since):
+                r = self.run_dec("check", "--since", since)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("is not a valid calendar date", r.stderr)
+        r = self.run_dec("check", "--since", "2024-02-29")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 record(s) valid", r.stdout)
+
+
 class TestScriptShape(unittest.TestCase):
     def test_executable_and_shebanged(self):
         self.assertTrue(os.access(DECISIONS, os.X_OK))

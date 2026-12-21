@@ -316,6 +316,17 @@ class TestPathClassification(ScopeBase):
         self.assertTrue(data["flags"]["FRONTEND"])
         self.assertFalse(data["flags"]["BACKEND"], "a view file is not backend")
 
+    def test_a_name_after_its_leading_dots_keeps_its_suffix(self):
+        # #811 AR-78: `..py` has the suffix `.py` (the last dot, not the first character); the
+        # native engine read it as suffix-less. A bare `.py` is a dotfile with no suffix in both.
+        self.assert_flag("BACKEND", "lib/..py", "def go():\n    return 1\n")
+
+    def test_a_dotfile_named_like_a_suffix_has_none(self):
+        write(self.repo, "lib/.py", "x = 1\n")
+        data, r = self.flags()
+        self.assertFalse(data["flags"]["BACKEND"], r.stdout + r.stderr)
+        self.assertEqual(data["unmatched"], ["lib/.py"], r.stdout + r.stderr)
+
     def test_tests_directory(self):
         self.assert_flag("TESTS", "tests/test_worker.py", "def test_x():\n    assert True\n")
 
