@@ -129,10 +129,45 @@ fn run_raw_inner(args: &[OsString]) -> i32 {
     });
 
     let cfg = HookConfig::from_env();
-    let mut payload = String::new();
-    let _ = io::stdin().read_to_string(&mut payload);
+    let payload = match read_payload(io::stdin().lock(), MAX_PAYLOAD_BYTES) {
+        Ok(p) => p,
+        Err(reason) => {
+            return emit_decision(
+                DecisionKind::Deny,
+                &reason,
+                true,
+                cfg.headless_strict,
+                cfg.goose_mode,
+            )
+        }
+    };
 
     evaluate_payload(&payload, &cfg)
+}
+
+/// The largest payload the hook reads (AR-71): one byte more is refused unread, never buffered
+/// whole. A tool call this large is far outside any real one.
+pub const MAX_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read at most `cap` bytes of payload. A read error or a payload over `cap` is an `Err`
+/// carrying the refusal reason; bytes that are not UTF-8 read as the empty payload, which
+/// `evaluate_payload` refuses as unparseable (the behaviour before the cap).
+pub fn read_payload<R: Read>(reader: R, cap: u64) -> Result<String, String> {
+    let mut buf = Vec::new();
+    reader
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            format!(
+                "deny-hook: the tool payload could not be read ({err}). Fail-closed: an unreadable payload is refused, never allowed."
+            )
+        })?;
+    if buf.len() as u64 > cap {
+        return Err(format!(
+            "deny-hook: the tool payload is larger than {cap} bytes. Fail-closed: an oversized payload is refused, never read whole."
+        ));
+    }
+    Ok(String::from_utf8(buf).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -260,6 +295,47 @@ mod tests {
             evaluate_payload(&bash_payload(&format!("{prefixes}git status")), &cfg),
             0,
             "a benign command behind 8 000 env prefixes must still be allowed"
+        );
+    }
+
+    /// AR-71: the payload read is bounded. One byte over the cap is refused with its reason (the
+    /// caller denies it with exit 2), a read error is refused too, a payload at the cap is read,
+    /// and bytes that are not UTF-8 still read as the empty payload, which is refused.
+    #[test]
+    fn the_payload_read_is_bounded_and_fails_closed() {
+        let cap = 64_u64;
+        let at_cap = "x".repeat(64);
+        assert_eq!(
+            read_payload(at_cap.as_bytes(), cap).as_deref(),
+            Ok(at_cap.as_str())
+        );
+        let over = "x".repeat(65);
+        let err = read_payload(over.as_bytes(), cap).expect_err("an oversized payload is refused");
+        assert!(err.contains("larger than 64 bytes"), "{err}");
+        assert!(err.contains("Fail-closed"), "{err}");
+        let (_, stderr, code) =
+            types::format_decision(DecisionKind::Deny, &err, true, false, false);
+        assert_eq!((stderr.as_deref(), code), (Some(err.as_str()), 2));
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("pipe broke"))
+            }
+        }
+        let err = read_payload(Broken, cap).expect_err("a read error is refused");
+        assert!(err.contains("could not be read (pipe broke)"), "{err}");
+
+        assert_eq!(read_payload(&[0xff_u8, 0xfe][..], cap).as_deref(), Ok(""));
+        let cfg = strict_cfg(Path::new("."));
+        assert_eq!(
+            evaluate_payload("", &cfg),
+            2,
+            "the empty payload is refused"
+        );
+        const _: () = assert!(
+            MAX_PAYLOAD_BYTES >= 1024 * 1024,
+            "the cap must leave room for a real tool call"
         );
     }
 
