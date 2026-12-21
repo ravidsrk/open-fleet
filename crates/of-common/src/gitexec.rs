@@ -754,6 +754,13 @@ fn path_kind(path: &Path) -> PathKind {
     }
 }
 
+/// The bytes of a regular file, opened without following a final symlink and without blocking
+/// (`O_NOFOLLOW | O_NONBLOCK` on unix); `Ok(None)` when it is gone, an error for a FIFO, device,
+/// socket, directory or symlink. The floor reads untracked files with it (#811 AR-45).
+pub fn read_regular_file_nofollow(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    open_regular_nonblock(path, true, None).map(|found| found.map(|(bytes, _)| bytes))
+}
+
 #[cfg(unix)]
 fn open_regular_nonblock(
     path: &Path,
