@@ -25,6 +25,11 @@ SKIP_METHODS = frozenset({
     "TestCleanAndExitCodes.test_help_exits_zero",
     "TestCleanAndExitCodes.test_exit_codes_are_documented_in_the_docstring",
     "TestDiffAcquisition.test_disappearing_untracked_file_is_exit_2",
+    # These inspect the reference engine's internals through mocks (#811 AR-20): with
+    # `run_main` on the binary there is nothing of the native engine for them to compare.
+    "TestDiffRenderingPinsP24.test_both_diffs_pin_the_rendering_keys_at_command_line_precedence",
+    "TestTextDiffP16.test_every_diff_the_guard_takes_passes_text",
+    "TestTheBaseIsResolvedByExactNameW307.test_waivers_and_the_diff_are_read_at_the_resolved_commit",
 })
 
 
@@ -36,6 +41,14 @@ def _build(binary, suite, args):
     mod = _O.load_module("test_floor_guard_oracle", _O.ROOT / "tests" / "test_floor_guard.py")
     mod.run_guard = lambda repo, *a: subprocess.run(
         [str(binary), "floor", "--repo", str(repo), *a], capture_output=True, text=True)
+
+    def run_main(repo, *a):
+        # The module's in-process `floor_guard.main()` helper: left alone it ran the reference
+        # engine, so every test through it passed whatever the binary did (#811 AR-20).
+        done = mod.run_guard(repo, *a)
+        return done.returncode, done.stdout, done.stderr
+
+    mod.run_main = run_main
     return _O.add_module_tests(
         suite, mod, skip_classes=SKIP_CLASSES, skip_methods=SKIP_METHODS, pattern=args.pattern)
 
