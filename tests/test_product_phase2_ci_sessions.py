@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,6 +228,83 @@ class TestSessionTerminalGatesAR13(unittest.TestCase):
                 self._advance(sdir, sid, receipt={"ok": False, "kind": "preflight"})
             state = OF["sessions"].load_session(sid, repo=ROOT, sessions_dir=sdir)
             self.assertEqual(state["receipts"], {})
+
+
+class TestPythonMCPBoundaryAR15(unittest.TestCase):
+    """The Python MCP server confines paths and refuses gate approval and nc_command by default (AR-15)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.ws = self.base / "ws"
+        (self.ws / ".git").mkdir(parents=True)
+        self.outside = self.base / "outside"
+        self.outside.mkdir()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE", None)
+        os.environ.pop("OPEN_FLEET_MCP_ALLOW_EXECUTE_NC", None)
+        self.srv = OF["mcp"].OpenFleetMCPServer(root=ROOT, repo=self.ws)
+        self.sdir = self.ws / ".orca" / "sessions"
+
+    def _session_at_freeze(self) -> str:
+        started = OF["sessions"].start_session("ship-it", "Add GET /healthz", root=ROOT, repo=self.ws)
+        sid = started["session"]["session_id"]
+        OF["sessions"].advance_session(sid, receipt={"ok": True}, root=ROOT, repo=self.ws)
+        return sid
+
+    def _approvals(self, sid: str) -> dict:
+        return json.loads((self.sdir / f"{sid}.json").read_text(encoding="utf-8"))["approvals"]
+
+    def test_gate_approval_is_refused_unless_the_operator_opts_in(self):
+        sid = self._session_at_freeze()
+        args = {"session_id": sid, "gate": "freeze", "actor": "Bob Human", "rationale": "Reviewed the frozen spec"}
+        out = self.srv.call_tool("fleet_session_approve_gate", args)
+        self.assertTrue(out["isError"], out)
+        self.assertIn("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1", out["structuredContent"]["error"])
+        self.assertEqual(self._approvals(sid), {})
+        os.environ["OPEN_FLEET_MCP_ALLOW_HUMAN_GATE"] = "1"
+        out = self.srv.call_tool("fleet_session_approve_gate", args)
+        self.assertFalse(out["isError"], out)
+        self.assertTrue(self._approvals(sid)["freeze"]["approved"])
+
+    def test_nc_command_is_refused_unless_the_operator_opts_in(self):
+        marker = self.outside / "ran"
+        out = self.srv.call_tool("fleet_solo_review", {
+            "base": "HEAD", "manifest": "m.json", "nc_command": f"touch {marker}",
+        })
+        self.assertTrue(out["isError"], out)
+        self.assertIn("OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1", out["structuredContent"]["error"])
+        self.assertFalse(marker.exists())
+
+    def test_paths_outside_the_workspace_are_refused(self):
+        (self.outside / "sessions").mkdir()
+        (self.outside / "contract.md").write_text("secret contract\n", encoding="utf-8")
+        (self.ws / "escape").symlink_to(self.outside, target_is_directory=True)
+        calls = (
+            ("fleet_decisions", {"repo": str(self.outside)}),
+            ("fleet_decisions", {"repo": "../outside"}),
+            ("fleet_status", {"db_path": str(self.outside / "contract.md")}),
+            ("fleet_session_list", {"sessions_dir": str(self.outside / "sessions")}),
+            ("fleet_session_start", {"mission": "ship-it", "goal": "x goal", "sessions_dir": "escape/sessions"}),
+            ("fleet_solo_review", {"base": "HEAD", "contract_path": str(self.outside / "contract.md")}),
+            ("fleet_verify_manifest", {"base": "HEAD", "manifest": "escape/m.json"}),
+            ("fleet_doctor", {"root": str(self.outside)}),
+        )
+        for tool, args in calls:
+            with self.subTest(tool=tool, args=args):
+                out = self.srv.call_tool(tool, args)
+                self.assertTrue(out["isError"], out)
+                self.assertNotIn("secret contract", json.dumps(out))
+        self.assertEqual(list((self.outside / "sessions").iterdir()), [])
+
+    def test_paths_inside_the_workspace_still_work(self):
+        out = self.srv.call_tool("fleet_session_list", {"repo": str(self.ws), "sessions_dir": ".orca/sessions"})
+        self.assertFalse(out["isError"], out)
+        out = self.srv.call_tool("fleet_doctor", {"root": str(ROOT)})
+        self.assertFalse(out["isError"], out)
 
 
 class TestSoloReviewAndCIAction(unittest.TestCase):
