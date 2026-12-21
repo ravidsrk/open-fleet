@@ -1977,6 +1977,7 @@ class TestPosixAdversarialRemediation750(PosixRealProcessBase):
         self.assertEqual(_open_fd_count(), fds_before)
 
     def test_c28_and_c40_terminal_send_run_isolation_and_strict_read_cursor_validation(self) -> None:
+        self.fake_agent("claude", "sleep 30")
         t_a = self.prov.task_create(spec="task a", run="run-a")["task"]["id"]
         ws_a = self.prov.worker_start(task_id=t_a, agent="claude", profile="rw", prompt="work a", run="run-a")
         term_a = ws_a["agentTerminalHandle"]
