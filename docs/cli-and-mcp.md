@@ -122,7 +122,7 @@ open-fleet mcp --print-config cursor
 
 ## Mission Control UI (`open-fleet ui`)
 
-Start locally with `open-fleet ui --port 8765` (binds to `127.0.0.1` by default for safety; pass `--host 0.0.0.0` only on trusted/proxied preview environments). It exposes six interactive tabs:
+Start locally with `open-fleet ui --port 8765` (binds to `127.0.0.1` by default for safety; pass `--host 0.0.0.0` only on trusted/proxied preview environments). Both the Python and the native server refuse a request whose `Host` is not a loopback name or the bound host on the bound port (403), and a `POST` without `Content-Type: application/json` (415), with a foreign `Origin` or a cross-site `Sec-Fetch-Site` (403), or without the per-process `X-Open-Fleet-Token` the served page carries in its `open-fleet-csrf` meta tag (403). It exposes six interactive tabs:
 
 1. **Control Room:** Live KPIs, Environment Doctor diagnostics, Proof Ladder, SQLite fleet state, Retained Run Archive, and Durable Decisions log.
 2. **Mission Router:** Natural-language goal router with quick presets, filterable catalog table, six-point identity inspector, and copy-ready prompts.

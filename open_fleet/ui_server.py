@@ -1,6 +1,8 @@
 """Zero-dependency HTTP + SSE server for open-fleet Mission Control UI."""
 
+import hmac
 import json
+import secrets
 import sys
 import threading
 import time
@@ -52,9 +54,17 @@ class MissionControlApp:
         self.mcp = OpenFleetMCPServer(root=self.root, repo=self.repo)
         self._demo_lock = threading.Lock()
         self._index_path = Path(__file__).resolve().parent / "ui_assets" / "index.html"
+        # Per-process CSRF token: the served page carries it in a meta tag and every POST must
+        # echo it in X-Open-Fleet-Token, so a cross-site page can never drive a write (AR-14).
+        self.csrf_token = secrets.token_hex(32)
 
     def index_html(self) -> bytes:
-        return self._index_path.read_bytes()
+        raw = self._index_path.read_bytes()
+        meta = f'  <meta name="open-fleet-csrf" content="{self.csrf_token}" />\n'.encode("ascii")
+        pos = raw.lower().find(b"</head>")
+        if pos < 0:
+            return meta + raw
+        return raw[:pos] + meta + raw[pos:]
 
     def handle_get(self, path: str, query: dict[str, list[str]]) -> tuple[int, str, bytes]:
         if path in ("/", "/index.html"):
@@ -301,9 +311,83 @@ class MissionControlApp:
 
 
 def make_handler(app: MissionControlApp) -> type[BaseHTTPRequestHandler]:
+    def allowed_authority(raw: str, bound_host: str, bound_port: int, *, default_port: int | None) -> bool:
+        # Loopback names or the bound host, on the bound port (the native ui.rs rule, AR-14).
+        text = raw.strip()
+        if not text or any(c.isspace() or c in "/@" for c in text):
+            return False
+        if text.startswith("["):
+            close = text.find("]")
+            if close < 0:
+                return False
+            hostname, rest = text[: close + 1].lower(), text[close + 1:]
+            if rest and not rest.startswith(":"):
+                return False
+            port_text = rest[1:] if rest else None
+        else:
+            hostname, sep, port_text = text.partition(":")
+            hostname = hostname.lower()
+            if not hostname or ":" in port_text:
+                return False
+            port_text = port_text if sep else None
+        port: int | None = default_port
+        if port_text is not None:
+            if not port_text.isdigit() or int(port_text) > 65535:
+                return False
+            port = int(port_text)
+        bound = bound_host.strip().lower()
+        bound = "[::1]" if bound == "::1" else bound
+        if hostname not in ("127.0.0.1", "localhost", "[::1]") and hostname != bound:
+            return False
+        return port is None or bound_port == 0 or port == bound_port
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def _refuse(self, status: int, message: str) -> None:
+            _, ctype, payload = app._json(status, {"error": message})
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _bound(self) -> tuple[str, int]:
+            addr = self.server.server_address
+            return str(addr[0]), int(addr[1])
+
+        def _host_refusal(self) -> tuple[int, str] | None:
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) > 1:
+                return HTTPStatus.BAD_REQUEST, "duplicate Host header"
+            bound_host, bound_port = self._bound()
+            if not hosts or not allowed_authority(hosts[0], bound_host, bound_port, default_port=None):
+                return HTTPStatus.FORBIDDEN, "missing or disallowed Host header"
+            return None
+
+        def _post_refusal(self) -> tuple[int, str] | None:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "POST requires Content-Type: application/json"
+            origins = self.headers.get_all("Origin")
+            if origins is not None:
+                origin = origins[0].strip() if len(origins) == 1 else ""
+                bound_host, bound_port = self._bound()
+                if origin[:7].lower() != "http://" or not allowed_authority(
+                    origin[7:], bound_host, bound_port, default_port=80
+                ):
+                    return HTTPStatus.FORBIDDEN, "foreign Origin header refused"
+            sites = self.headers.get_all("Sec-Fetch-Site")
+            if sites is not None and (len(sites) != 1 or sites[0].strip().lower() not in ("same-origin", "none")):
+                return HTTPStatus.FORBIDDEN, "cross-site Sec-Fetch-Site refused"
+            tokens = self.headers.get_all("X-Open-Fleet-Token") or []
+            if len(tokens) != 1 or not hmac.compare_digest(
+                tokens[0].encode("utf-8", "replace"), app.csrf_token.encode("ascii")
+            ):
+                return HTTPStatus.FORBIDDEN, "missing or invalid X-Open-Fleet-Token"
+            return None
 
         def _send_security_headers(self) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -312,6 +396,10 @@ def make_handler(app: MissionControlApp) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-store")
 
         def do_GET(self) -> None:
+            refusal = self._host_refusal()
+            if refusal is not None:
+                self._refuse(*refusal)
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/api/events/stream":
                 self.send_response(HTTPStatus.OK)
@@ -339,6 +427,10 @@ def make_handler(app: MissionControlApp) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(payload)
 
         def do_POST(self) -> None:
+            refusal = self._host_refusal() or self._post_refusal()
+            if refusal is not None:
+                self._refuse(*refusal)
+                return
             parsed = urlparse(self.path)
             try:
                 length = int(self.headers.get("Content-Length") or "0")
