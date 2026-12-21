@@ -429,14 +429,35 @@ def hidden_criterion_ids(content, counted):
     contract does count — a contract's criteria are numbered in one family by construction, so
     `AC-2` beside a counted `AC-1` is a criterion in the wrong shape, while `RFC-7519` is not.
     A contract that hides ALL of them extracts nothing and is already refused upstream.
+
+    #811 AR-31: the same holds for a counted family written with a letter or decimal suffix or in
+    another case — `AC-1a`, `AC-2.1`, `ac-3`. The extractor counts none of them (and reads
+    `- AC-2.1:` as AC-2), and a suffix ends no word, so CRIT_SHAPED_RE missed them as well. They are
+    flagged here, never counted: a `.` continues an id only when a digit follows it, and a
+    case-only spelling of a counted id (`ac-1` beside `AC-1`) hides nothing. A lower- or mixed-case
+    token is read as a criterion only where one is declared, first on its line after an optional
+    list marker or table pipe (`- ac-3: …`, `| ac-3 |`): in prose it is a slug or a run id
+    (`fr-747853`), and refusing those would be the false red #268 removed.
     """
     prefixes = {_criterion_family(cid) for cid in counted}
+    odd_shape = re.compile(
+        r"\b((?:[A-Za-z][A-Za-z0-9]*-\d+)|(?:[A-Za-z]{2,}\d+))((?:[A-Za-z][A-Za-z0-9]*|\.\d+)*)")
     hidden = {}
     for i, line in enumerate(content.splitlines(), 1):
         for token in CRIT_SHAPED_RE.findall(line):
             if token in counted:
                 continue
             if _criterion_family(token) in prefixes:
+                hidden.setdefault(token, i)
+        lead = re.match(r"[ \t]*(?:[-*|]|\d+\.)?[ \t]*", line).end()
+        for found in odd_shape.finditer(line):
+            base, suffix = found.groups()
+            token = base + suffix
+            if token in counted or (not suffix and base.upper() in counted):
+                continue
+            if base != base.upper() and found.start() != lead:
+                continue
+            if _criterion_family(base.upper()) in prefixes:
                 hidden.setdefault(token, i)
     return hidden
 

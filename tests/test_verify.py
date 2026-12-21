@@ -1470,6 +1470,59 @@ class HiddenCriteria(unittest.TestCase):
                          "an explicit criterion_ids array is unambiguous; nothing is hidden")
 
 
+class SuffixedAndLowerCaseCriterionIds(RepoCase):
+    """#811 AR-31: `AC-1a`, `AC-2.1` and `ac-3` are criteria a human reads, but the extractor
+    counted none of them and the hidden-id scan missed them too (a letter or decimal suffix ends no
+    word, and the scan was upper case only), so a six-criterion contract graded as two and
+    `verify: OK` followed. They are flagged, never silently counted. Driven through the CLI, so
+    the native engine is held to the same answer by the verify oracle."""
+
+    def _run_main(self, body):
+        rel = "contract.md"
+        self.write(rel, body)
+        m = {"unit": "slice-1", "base_sha": "HEAD", "head_sha": "HEAD",
+             "contract": {"source": rel, "digest": self.digest(rel),
+                          "criterion_ids": ["AC-1", "AC-2"]},
+             "criteria": _crit("AC-1", "AC-2")}
+        mp = Path("manifest.json")
+        mp.write_text(json.dumps(m), encoding="utf-8")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(["--manifest", str(mp), "--contract-source", rel,
+                              "--contract-digest", self.digest(rel),
+                              "--unit-class", "report-only"])
+        return rc, buf.getvalue() + errbuf.getvalue()
+
+    def test_suffixed_and_lower_case_ids_are_flagged_not_dropped(self):
+        rc, out = self._run_main("frozen\n- AC-1: sum\n- AC-1a: sum of two\n- AC-1b: sum of three\n"
+                            "- AC-2.1: rejects None\n- AC-2.2: rejects NaN\n- ac-3: total\n")
+        self.assertNotEqual(rc, 0, f"a contract hiding four criteria passed: {out}")
+        self.assertIn("in a form the extractor does not count", out)
+        for token in ("AC-1a", "AC-1b", "AC-2.1", "AC-2.2", "ac-3"):
+            self.assertIn(token, out, f"{token} was neither counted nor flagged: {out}")
+
+    def test_each_shape_alone_is_flagged(self):
+        for line in ("- AC-1a: sum of two\n", "- AC-2.1: rejects None\n", "- ac-3: total\n",
+                     "| Ac-4 | total |\n"):
+            with self.subTest(line=line):
+                rc, out = self._run_main("frozen\n- AC-1: sum\n- AC-2: rejects None\n" + line)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("in a form the extractor does not count", out)
+
+    def test_a_sentence_ending_after_an_id_is_not_a_suffix(self):
+        # A `.` ends an id when no digit follows it: `see AC-2.` is AC-2, already counted.
+        rc, out = self._run_main("frozen\n- AC-1: sum\n- AC-2: rejects None, unlike AC-1.\n"
+                            "Read AC-2. Then sha256 and utf-8 per RFC-7519.\n")
+        self.assertNotIn("in a form the extractor does not count", out)
+
+    def test_a_lower_case_slug_in_prose_is_not_a_criterion(self):
+        # In prose a lower-case token is a slug or run id (`# First-run contract fr-747853`, a
+        # branch `ac-12-fix`): only a declaring position (first on its line) reads as a criterion.
+        rc, out = self._run_main("# Contract ac-747853\n\nfrozen on branch ac-12-fix\n"
+                                 "- AC-1: sum\n- AC-2: rejects None (see .runs/ac-9/log)\n")
+        self.assertNotIn("in a form the extractor does not count", out)
+
+
 class MalformedManifest(unittest.TestCase):
     """#137: a malformed manifest must fail closed as an invariant failure, never crash the gate."""
 
