@@ -2694,5 +2694,43 @@ class TestSkipSpellingsAR43(FloorGuardBase):
         r = run_guard(self.repo, "--base", "main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+
+class TestEarlyReturnInTestAR44(FloorGuardBase):
+    """#811 AR-44: a `return` added ahead of a test's assertions disables it with no skip marker.
+    Only added lines count, so an existing instance is not this rule."""
+
+    BASE = ("import shutil\n\n\ndef helper(x):\n    if x is None:\n        y = 0\n    return x\n\n\n"
+            "def test_total(self):\n    value = helper(3)\n    assert value == 3\n"
+            "    assert helper(4) == 4\n")
+
+    def _change(self, after):
+        write(self.repo, "tests/test_total.py", self.BASE)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "tests/test_total.py", after)
+        self.commit("change")
+        return run_guard(self.repo, "--base", "main")
+
+    def test_an_early_return_ahead_of_the_assertions_is_flagged(self):
+        for ret in ("    return\n", "    if True: return\n",
+                    "    if not shutil.which('x'):\n        return\n", "    return None  # flaky\n"):
+            with self.subTest(ret=ret):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change(self.BASE.replace("    value = helper(3)\n",
+                                                   ret + "    value = helper(3)\n"))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stderr,
+                                 r"\[test-made-easier\] tests/test_total\.py:1[12] \(early-return\)")
+
+    def test_a_return_in_a_helper_or_after_the_last_assertion_stays_silent(self):
+        for name, after in (
+                ("helper", self.BASE.replace("        y = 0\n", "        return 0\n")),
+                ("after-last", self.BASE + "    return\n")):
+            with self.subTest(name=name):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change(after)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

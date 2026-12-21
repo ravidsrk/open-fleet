@@ -317,6 +317,20 @@ pub fn test_def_re() -> &'static Regex {
     })
 }
 
+/// A bare `return` (or `return None`), alone or after `if ...:` on the same line (#811 AR-44).
+pub fn early_return_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:if\b[^#]*:\s*)?return(?:\s+None)?\s*(?:#.*)?$").expect("regex")
+    })
+}
+
+/// A Python function definition and its name (#811 AR-44).
+pub fn func_def_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*(?:async\s+def|def)\s+([A-Za-z_]\w*)").expect("regex"))
+}
+
 /// A test file's basename as its runner collects it (#811 AR-42): pytest `test_*.py` and
 /// `*_test.py`, `go test` `*_test.go`, jest/vitest/mocha `*.test.*` and `*.spec.*`.
 pub fn discovery_file_re() -> &'static Regex {
