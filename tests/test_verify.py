@@ -1001,6 +1001,15 @@ class MetaChecks(unittest.TestCase):
             verify.check_intent({"intent": {"goal": "g", "ruled_out": "r", "why": "w"}}, True), [])
         self.assertEqual(verify.check_intent({}, False), [])  # report-only skips
 
+    def test_a_whitespace_only_intent_field_is_empty(self):
+        # #811 AR-34: `.strip()` decides emptiness, so blank, tab/newline and the information
+        # separators U+001C..U+001F (whitespace to str.isspace) count as empty; the Rust engine
+        # strips the same set.
+        for blank in ("   ", "\t\n", "\u001c", "\u001f"):
+            with self.subTest(blank=repr(blank)):
+                errs = verify.check_intent({"intent": {"goal": blank, "ruled_out": "r", "why": "w"}}, True)
+                self.assertTrue(errs and "'goal'" in errs[0], errs)
+
     def test_lighting_legal_for_mutation(self):
         self.assertTrue(verify.check_lighting({"lighting": "bright"}, True))
         self.assertTrue(verify.check_lighting({"lighting": "bogus"}, True))
@@ -1260,6 +1269,11 @@ class ShasBinding(unittest.TestCase):
     def test_symbolic_sha_fatal_for_mutation(self):
         errs = verify.check_real_commits({"base_sha": "HEAD", "head_sha": "HEAD"}, is_mutation=True)
         self.assertTrue(any("40-hex" in e and not e.startswith("NOTE:") for e in errs), errs)
+
+    def test_an_option_shaped_sha_is_refused_before_git_sees_it(self):
+        # #811 AR-34 (#382): on any lane, a SHA starting with `-` never reaches git as an option.
+        errs = verify.check_real_commits({"base_sha": "HEAD", "head_sha": "--output=x"}, is_mutation=False)
+        self.assertIn("head_sha '--output=x' is option-shaped — refusing before git sees it", errs)
 
     def test_symbolic_sha_advisory_for_report_only(self):
         errs = verify.check_real_commits({"base_sha": "HEAD", "head_sha": "HEAD"}, is_mutation=False)
@@ -3151,6 +3165,33 @@ class DispatchProvenance(RepoCase):
                                                "command": "pytest -k AC_1"}}
         res = verify.check_dispatch_provenance(m, "sha256:a", "mutation", None, rec, pk)
         self.assertTrue(res and all(e.startswith("NOTE:") for e in res), res)
+
+
+class AnIntentOfInformationSeparatorsIsEmpty(RepoCase):
+    """AR-34 (#811): Python's `.strip()` removes U+001C..U+001F, Rust's `trim()` did not, so a
+    mutation unit whose intent goal was only such a character was refused by one engine and passed
+    by the other. Driven through main() so both engines run it."""
+
+    def test_a_separator_only_goal_is_an_incomplete_intent(self):
+        contract = self.src(["AC-1"])
+        digest = self.digest(contract)
+        self.write("app.py", "x = 1\n")
+        base = self.commit("base")
+        self.write("app.py", "x = 2\n")
+        head = self.commit("change")
+        for blank in ("\u001c", "\u001f", "   "):
+            with self.subTest(blank=repr(blank)):
+                path = self.write("m.json", json.dumps({
+                    "unit": "u", "base_sha": base, "head_sha": head, "criteria": _crit("AC-1"),
+                    "contract": {"source": contract, "digest": digest, "criterion_ids": ["AC-1"]},
+                    "intent": {"goal": blank, "ruled_out": "r", "why": "w"}, "lighting": "lit"}))
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(["--manifest", path, "--contract-source", contract,
+                                      "--contract-digest", digest, "--unit-class", "mutation"])
+                err = errbuf.getvalue()
+                self.assertEqual(rc, 2, buf.getvalue())
+                self.assertIn("intent packet incomplete — non-empty ['goal'] required", err)
 
 
 class ReportOnlyCodeWearingATxtSuffix(RepoCase):
