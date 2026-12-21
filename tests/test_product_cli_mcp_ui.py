@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -246,6 +247,36 @@ class TestStateReader(unittest.TestCase):
         self.assertTrue(dec["exists"])
         self.assertGreater(dec["total"], 10)
         self.assertTrue(dec["entries"])
+
+
+_EDGE_SPEC = importlib.util.spec_from_file_location("mcp_stdio_edge_cases",
+                                                    ROOT / "tests" / "fixtures" / "mcp_stdio_edge_cases.py")
+MCP_EDGE = importlib.util.module_from_spec(_EDGE_SPEC)
+_EDGE_SPEC.loader.exec_module(MCP_EDGE)
+
+
+class TestMCPStdioMalformedInputNotificationsAndBatchesAR54(unittest.TestCase):
+    """AR-54 (#811): one line `[1,2]` or `123` ended the Python server with a traceback and `null`
+    ended it silently (exit 0): the client lost every tool. Both servers answered notifications,
+    which JSON-RPC forbids, and neither handled a batch although protocol 2025-03-26 has them."""
+
+    def test_the_python_server_survives_and_answers_by_the_rules(self):
+        proc = subprocess.run([sys.executable, "-m", "open_fleet.mcp_server", "--root", str(ROOT),
+                               "--repo", str(ROOT)], cwd=str(ROOT),
+                              input="\n".join(MCP_EDGE.MCP_STDIO_EDGE_LINES) + "\n", capture_output=True, text=True,
+                              timeout=60)
+        MCP_EDGE.check_mcp_stdio_edge_answers(self, proc)
+
+    def test_an_oversized_content_length_is_refused_not_read(self):
+        wire = "Content-Length: 16777217\r\n\r\n{}\n" + '{"jsonrpc":"2.0","id":31,"method":"ping"}\n'
+        proc = subprocess.run([sys.executable, "-m", "open_fleet.mcp_server", "--root", str(ROOT),
+                               "--repo", str(ROOT)], cwd=str(ROOT),
+                              input=wire, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        answers = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(answers[0]["error"]["code"], -32700, answers)
+        self.assertIn("exceeds", answers[0]["error"]["message"])
+        self.assertEqual(answers[-1], {"jsonrpc": "2.0", "id": 31, "result": {}})
 
 
 class TestMCPServer(unittest.TestCase):
