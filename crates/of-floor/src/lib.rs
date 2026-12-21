@@ -1282,6 +1282,29 @@ pub fn run_hook(cfg: &FloorConfig, stop_hook_active: bool) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ini_reader_refuses_what_strict_configparser_refuses() {
+        let base = "[metadata]\nname = x\n\n[flake8]\nmax-line-length = 100\n";
+        assert!(rules::ini_guarded_sections(Some(base)).is_ok());
+        for broken in [
+            format!("{base}\n[metadata]\nname = z\n"),
+            base.replace("name = x\n", "name = x\nName = y\n"),
+            format!("{base}max-line-length = 100\n"),
+        ] {
+            assert!(
+                rules::ini_guarded_sections(Some(&broken)).is_err(),
+                "{broken:?}"
+            );
+        }
+        // configparser keeps sections that differ in case apart, and merges a repeated DEFAULT.
+        for fine in [
+            format!("{base}\n[Metadata]\nname = z\n"),
+            "[DEFAULT]\na = 1\n\n[DEFAULT]\nb = 2\n".to_string(),
+        ] {
+            assert!(rules::ini_guarded_sections(Some(&fine)).is_ok(), "{fine:?}");
+        }
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         let nanos = std::time::SystemTime::now()
