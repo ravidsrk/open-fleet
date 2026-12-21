@@ -2882,10 +2882,11 @@ Keys:
 > irreversibility: a bad default-branch merge is reverted in public, spend leaves the
 > machine, a moved denominator makes every completion claim unfalsifiable, a live
 > credential in a worker's context (`runtime/one-way-doors.json:live-credentials`) is an
-> incident whether or not it is used. The keyword nets exist so an unregistered wording
-> can never be auto-decided — and rewording cannot reclassify, because decisions.py
-> refuses any line tripping a net without the class (`runtime/one-way-doors.json:freeze`
-> carries the same shape: title, why, keywords).
+> incident whether or not it is used. The keyword nets are lists of registered wordings:
+> decisions.py refuses any line tripping a net without the class, and folding catches the
+> common rewordings of a listed phrase, but a wording no net lists is not caught, so the
+> class of a recorded decision is still reviewed (#811 AR-48;
+> `runtime/one-way-doors.json:freeze` carries the same shape: title, why, keywords).
 
 ## `pins.json`
 
