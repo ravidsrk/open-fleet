@@ -120,16 +120,62 @@ def stub_survivors(build_suite, args):
     return sorted(passed[0] & passed[1])
 
 
-def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):
+# The fewest tests each oracle must select (#811 AR-68), keyed by oracle name, plus `:<suite>`
+# for a deny-hook suite run on its own. Measured at the commit that set them. RAISE-ONLY: a
+# selection that shrinks (a renamed test, a predicate that stops matching) fails the oracle
+# instead of passing with fewer checks; lower a number only in a commit that says why.
+# Not applied under `-k`, which narrows the selection on purpose.
+MIN_SELECTED = {
+    "rust_chain_check_oracle": 11,
+    "rust_decisions_oracle": 106,
+    "rust_deny_hook_oracle": 407,
+    "rust_deny_hook_oracle:conformance": 29,
+    "rust_deny_hook_oracle:deny_hook": 265,
+    "rust_deny_hook_oracle:multi": 52,
+    "rust_deny_hook_oracle:trajectory": 61,
+    "rust_diff_scope_oracle": 63,
+    "rust_dispatch_sign_oracle": 23,
+    "rust_egress_oracle": 60,
+    "rust_events_oracle": 100,
+    "rust_floor_oracle": 150,
+    "rust_inventory_oracle": 54,
+    "rust_preflight_oracle": 36,
+    "rust_product_oracle": 14,
+    "rust_proof_status_oracle": 8,
+    "rust_quarantine_oracle": 23,
+    "rust_run_report_oracle": 85,
+    "rust_verify_oracle": 40,
+}
+
+
+def _floor_key(name, args):
+    suites = getattr(args, "suite", None)
+    return f"{name}:{'+'.join(sorted(suites))}" if suites else name
+
+
+def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None,
+                expected_skips=()):
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--bin", dest="binary", default=str(default_binary()),
                     help="Path to the compiled open-fleet binary.")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-k", dest="pattern", default=None,
                     help="Only run tests whose Class.method contains this substring.")
+    ap.add_argument("--self-check", action="store_true",
+                    help="Run the selection against two do-nothing stub engines (exit 0, exit 2) "
+                         "and list the tests that pass under both: they never reach the engine. "
+                         "Exits 1 when there is any.")
     if extra_args is not None:
         extra_args(ap)
     args = ap.parse_args(argv)
+
+    if args.self_check:
+        survivors = stub_survivors(build_suite, args)
+        for qual in survivors:
+            print(f"  binary-independent: {qual}")
+        print(f"{name}: self-check: {len(survivors)} selected tests pass against a binary that "
+              "does nothing")
+        return 1 if survivors else 0
 
     binary = Path(args.binary).resolve()
     if not binary.is_file():
@@ -142,20 +188,30 @@ def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=T
         return 1
 
     print(f"{name}: running {selected} end-to-end CLI tests against {binary}")
+    floor = MIN_SELECTED.get(_floor_key(name, args))
+    if args.pattern is None and floor is not None and selected < floor:
+        print(f"{name}: selected {selected} tests, below the committed minimum {floor} "
+              "(MIN_SELECTED in scripts/_rust_oracle.py)")
+        return 1
     t0 = time.monotonic()
     runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
     result = runner.run(suite)
     dt = time.monotonic() - t0
+    unexpected = sorted(".".join(t.id().split(".")[-2:]) for t, _why in result.skipped
+                        if ".".join(t.id().split(".")[-2:]) not in expected_skips)
+    for qual in unexpected:
+        print(f"{name}: unexpected skip: {qual}")
     print(f"{name}: {result.testsRun} run, {len(result.failures)} failed, "
-          f"{len(result.errors)} errors in {dt:.2f}s")
-    if not result.wasSuccessful():
+          f"{len(result.errors)} errors, skipped={len(result.skipped)} in {dt:.2f}s")
+    if not result.wasSuccessful() or unexpected:
         return 1
     if require_nonempty and selected == 0:
         return 1
     return 0
 
 
-def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):
+def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None,
+               expected_skips=()):
     """Run one oracle and give the caller its own `subprocess` back.
 
     A build_suite points `subprocess.run` (and `Popen`) at the binary for the test modules it
@@ -165,6 +221,7 @@ def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=Tr
     saved_run, saved_popen = subprocess.run, subprocess.Popen
     try:
         return _run_oracle(name, description, build_suite, argv,
-                           require_nonempty=require_nonempty, extra_args=extra_args)
+                           require_nonempty=require_nonempty, extra_args=extra_args,
+                           expected_skips=frozenset(expected_skips))
     finally:
         subprocess.run, subprocess.Popen = saved_run, saved_popen
