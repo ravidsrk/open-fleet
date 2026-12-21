@@ -1921,6 +1921,17 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("1 waived", r.stdout)
 
+    def test_an_unpinned_unsourced_one_way_retirement_retires_the_grant(self):
+        # #811 AR-35: with no key pinned the reference engine keeps a one-way line that carries no
+        # signature, so a one-way `superseded` written without a human source retired the waiver
+        # there (exit 1) while the native engine dropped it and kept granting (exit 0).
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+            self.ID, answer="superseded", ts="2026-09-11T00:00:00Z", source="",
+            why="the parser landed") + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, f"a retired waiver granted again: {r.stdout}")
+        self.assertNotIn("waived", r.stdout)
+
     def test_a_pinned_base_key_requires_a_signature_that_verifies(self):
         seed = os.urandom(32)
         cases = (("unsigned", grant_row(self.ID), 1),
