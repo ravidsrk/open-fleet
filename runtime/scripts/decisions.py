@@ -112,7 +112,7 @@ import re
 import stat
 import subprocess
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 EXIT_OK = 0
@@ -868,19 +868,30 @@ def _instant(ts):
     `2026-09-10T20:00:00Z`, earlier than `2026-09-11T00:00:00Z`, and sorted as text it came out
     later and won (PR #308 review, P1). A naive stamp is read as UTC, which is what the format
     legend asks for and the only sensible reading of a bare local time. An unparseable stamp sorts
-    before everything, so a line whose time cannot be read never displaces one whose time can."""
+    before everything, so a line whose time cannot be read never displaces one whose time can.
+
+    One explicit grammar, the same regex as the native engine's `instant` (#811 AR-09): the two
+    engines read library parsers with different grammars (`2026-12-02T10:30Z` retired a waiver here
+    and was unreadable there). `YYYY-MM-DD`, optionally `T` or one space, `HH:MM`, optional `:SS`
+    (00-59) and `.fraction` (1-9 digits, read to the microsecond), then `Z`, `±HH:MM`, `±HHMM` or
+    nothing (UTC). Anything else is unreadable in both engines."""
     text = (ts or "").strip().strip("`")
-    # The format's own stamps end in `Z`, but fromisoformat learned to read that
-    # suffix only in 3.11 — on older interpreters every record sorted _UNDATED,
-    # ordering silently fell back to file position, and only this fix's own
-    # tests noticed (#320).
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
+    m = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2})"
+                     r"(?::([0-9]{2})(?:\.([0-9]{1,9}))?)?(?:([Zz])|([+-])([0-9]{2}):?([0-9]{2}))?)?",
+                     text)
+    if not m:
+        return _UNDATED
+    year, month, day, hour, minute, second, frac, _z, sign, off_h, off_m = m.groups()
     try:
-        moment = datetime.fromisoformat(text)
+        if off_h is not None and (int(off_h) > 23 or int(off_m) > 59):
+            return _UNDATED
+        offset = timedelta(hours=int(off_h or 0), minutes=int(off_m or 0))
+        moment = datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0),
+                          int(second or 0), int((frac or "0")[:6].ljust(6, "0")),
+                          tzinfo=timezone(-offset if sign == "-" else offset))
     except ValueError:
         return _UNDATED
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return moment
 
 
 def recency(record, position):

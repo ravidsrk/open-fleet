@@ -1,7 +1,7 @@
 //! DECISIONS ledger parsing, standing/active resolution, and native Ed25519 human-grant
 //! verification, mirroring `runtime/scripts/decisions.py`.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
 use regex::Regex;
 use std::collections::HashMap;
@@ -261,48 +261,55 @@ pub fn grant_payload(
     }
 }
 
+/// The UTC instant a DECISIONS timestamp names: one explicit grammar, the same regex as
+/// `decisions.py` `_instant` (#811 AR-09), applied instead of a library parser so the engines
+/// cannot disagree on which stamps are readable. `YYYY-MM-DD`, optionally `T` or one space,
+/// `HH:MM`, optional `:SS` (00-59) and `.fraction` (1-9 digits, read to the microsecond), then
+/// `Z`, `+HH:MM`, `+HHMM` (or `-`) or nothing (UTC). Anything else is unreadable.
 pub fn instant(ts: &str) -> Option<DateTime<Utc>> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,9}))?)?(?:([Zz])|([+-])([0-9]{2}):?([0-9]{2}))?)?$",
+        )
+        .expect("timestamp grammar")
+    });
     let clean = ts.trim().trim_matches('`');
-    if clean.is_empty() {
+    let caps = re.captures(clean)?;
+    let num = |i: usize| -> u32 {
+        caps.get(i)
+            .map_or(0, |m| m.as_str().parse::<u32>().unwrap_or(u32::MAX))
+    };
+    if num(1) == 0 {
+        return None; // Python's datetime has no year 0
+    }
+    let date = NaiveDate::from_ymd_opt(i32::try_from(num(1)).ok()?, num(2), num(3))?;
+    let micros = caps.get(7).map_or(0, |m| {
+        let mut digits: String = m.as_str().chars().take(6).collect();
+        while digits.len() < 6 {
+            digits.push('0');
+        }
+        digits.parse::<u32>().unwrap_or(u32::MAX)
+    });
+    if num(6) > 59 {
         return None;
     }
-    // RFC3339 / ISO-8601 with Z or numeric offset
-    let with_offset =
-        if let Some(stem) = clean.strip_suffix('Z').or_else(|| clean.strip_suffix('z')) {
-            format!("{stem}+00:00")
-        } else {
-            clean.to_string()
-        };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&with_offset) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    // Space separator with offset (Python fromisoformat accepts space between date and time)
-    if let Some(idx) = with_offset.find(' ') {
-        let t_form = format!("{}T{}", &with_offset[..idx], &with_offset[idx + 1..]);
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&t_form) {
-            return Some(dt.with_timezone(&Utc));
+    let naive = date.and_hms_micro_opt(num(4), num(5), num(6), micros)?;
+    let mut offset_secs: i64 = 0;
+    if let Some(sign) = caps.get(9) {
+        let (oh, om) = (num(10), num(11));
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        offset_secs = i64::from(oh * 3600 + om * 60);
+        if sign.as_str() == "-" {
+            offset_secs = -offset_secs;
         }
     }
-    // Naive datetime (treated as UTC)
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(clean, fmt) {
-            return Some(Utc.from_utc_datetime(&ndt));
-        }
-    }
-    // Date-only (YYYY-MM-DD -> 00:00:00 UTC)
-    if let Ok(nd) = NaiveDate::parse_from_str(clean, "%Y-%m-%d") {
-        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
-            return Some(Utc.from_utc_datetime(&ndt));
-        }
-    }
-    None
+    let utc = Utc.from_utc_datetime(&naive) - chrono::Duration::seconds(offset_secs);
+    // `decisions.py` reads the instant `datetime.min` (UTC) as its unreadable sentinel.
+    let py_min = NaiveDate::from_ymd_opt(1, 1, 1)?.and_hms_opt(0, 0, 0)?;
+    (utc != Utc.from_utc_datetime(&py_min)).then_some(utc)
 }
 
 fn undated_sentinel() -> DateTime<Utc> {
@@ -616,6 +623,46 @@ pub fn active(records: &[DecisionRecord]) -> Vec<DecisionRecord> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey, Verifier};
+
+    #[test]
+    fn instant_reads_exactly_the_shared_grammar() {
+        let at = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                .map(|n| Utc.from_utc_datetime(&n))
+                .unwrap()
+        };
+        for (ts, want) in [
+            ("2026-09-01T10:30Z", "2026-09-01 10:30:00"),
+            ("2026-09-01T10:30", "2026-09-01 10:30:00"),
+            ("2026-09-01 10:30:00z", "2026-09-01 10:30:00"),
+            ("2026-09-01T10:30:00.5+05:30", "2026-09-01 05:00:00.5"),
+            ("2026-09-01T10:30:00+0530", "2026-09-01 05:00:00"),
+            (
+                "2026-09-01T10:30:00.123456789-02:00",
+                "2026-09-01 12:30:00.123456",
+            ),
+            ("`2026-09-01`", "2026-09-01 00:00:00"),
+        ] {
+            assert_eq!(instant(ts), Some(at(want)), "{ts}");
+        }
+        for ts in [
+            "2026-09-01T10:30:60Z",
+            "2026-09-01  10:30Z",
+            "2026-09-01T10Z",
+            "2026-09-01T10:30:00+05",
+            "2026-09-01X10:30Z",
+            "2026-09-01t10:30Z",
+            "2026-02-30",
+            "2026-09-01T24:00Z",
+            "2026-09-01T10:30:00,5Z",
+            "2026-09-01T10:30+24:00",
+            "0000-01-01",
+            "0001-01-01T00:00:00Z",
+            "\u{0662}026-09-01",
+        ] {
+            assert_eq!(instant(ts), None, "{ts}");
+        }
+    }
 
     fn mk_record(id: &str, class: &str, answer: &str, why: &str) -> DecisionRecord {
         let line = format!("2026-09-01T00:00:00Z · {id} · {class} · {answer} · {why} · t-1");

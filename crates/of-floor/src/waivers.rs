@@ -34,6 +34,14 @@ fn waiver_records(
             }
         }
     }
+    // A waiver id with any record whose stamp cannot be read grants nothing: dropping only that
+    // record could drop the retirement and leave the grant standing (#811 AR-09, fail closed).
+    let unreadable: std::collections::HashSet<String> = records
+        .iter()
+        .filter(|r| decisions::instant(&r.ts).is_none())
+        .map(|r| r.id.trim().to_string())
+        .collect();
+    records.retain(|r| !unreadable.contains(r.id.trim()));
     let filtered = if verified_only {
         decisions::standing(&records, grant_pub)
     } else {
