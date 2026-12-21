@@ -4725,8 +4725,44 @@ def _guarded_exact(p, deleting, base=None):
     for me in _GSELF:
         if real == me or (deleting and me.startswith(real.rstrip("/") + "/")):
             return True
+    if _hard_link_to_guard(real):
+        return True
     # Deleting the unit worktree, or a directory holding it, deletes the guard with it.
     return bool(deleting and _GW and (_GROOT == real or _GROOT.startswith(real.rstrip("/") + "/")))
+
+
+def _hard_link_to_guard(real):
+    """True when real is an existing file with more than one link that shares (st_dev, st_ino)
+    with a guard file: it IS that guard file under another name (#811 AR-27)."""
+    import stat
+    try:
+        st = os.stat(real)
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink < 2 or os.name != "posix":
+        return False
+    roots = {_GROOT, os.path.normpath(_GW)} if _GW else {_GROOT}
+    cands = set(_GSELF)
+    dirs = []
+    for root in roots:
+        cands.update(os.path.join(root, g) for g in GUARD_SAMPLES)
+        # .orca/ holds only two guard files (the pubkeys, both samples), not a guard dir.
+        dirs += [os.path.join(root, d) for d in _GUARD_DIRS_REL if d != ".orca"]
+    dirs += [os.path.join(os.path.expanduser("~"), ".open-fleet", d) for d in ("hooks", "bridges", "bin")]
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        cands.update(os.path.join(d, n) for n in names)
+    for c in cands:
+        try:
+            cs = os.stat(c)
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISREG(cs.st_mode) and (cs.st_dev, cs.st_ino) == (st.st_dev, st.st_ino):
+            return True
+    return False
 
 
 def _operands(rest, opt_arg=()):
@@ -5053,6 +5089,22 @@ def _tar_info(rest):
     return letters, longs, file_t, dest
 
 
+def _makes_hard_link(head, rest):
+    """True when `ln` (no -s) or `cp -l`/`--link` makes a hard link (#811 AR-27). A hard link IS
+    its source under another name, so a later write to that name changes the source."""
+    symbolic = cp_link = False
+    for w in rest:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            symbolic = symbolic or _long_is(w, ("symbolic", "symbolic-link"))
+            cp_link = cp_link or _long_is(w, ("link",))
+        elif re.fullmatch(r"-[A-Za-z]+", w):
+            symbolic = symbolic or "s" in w
+            cp_link = cp_link or "l" in w
+    return (head == "ln" and not symbolic) or (head == "cp" and cp_link)
+
+
 def guard_targets(words, depth=0):
     """(path, deleting) pairs a shell command writes or removes, as far as text shows.
 
@@ -5143,6 +5195,11 @@ def guard_targets(words, depth=0):
                 for d_ in dests for s_ in srcs]
         if head == "mv":
             out += [(s_, True) for s_ in srcs]
+        elif _makes_hard_link(head, rest):
+            out += [(s_, False) for s_ in srcs]
+    elif head == "link":
+        # AR-27: `link SRC DST` hard-links SRC as DST; both names reach the same file.
+        out += [(w, False) for w in _operands(rest)]
     elif head in ("sed", "perl"):
         if any(w == "--in-place" or w.startswith("--in-place=")
                or re.fullmatch(r"-[A-Za-z]*i\S*", w) for w in rest):

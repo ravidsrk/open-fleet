@@ -40,7 +40,9 @@ an OS mount namespace. It is now probed as one (`tests/test_escape_probe.py`): t
 writes, absolute-path redirects, and absolute `tee` destinations outside the worktree
 are denied; relative redirects, `cp`/`mv`/`dd` and interpreter writes, credential
 reads, network egress, and nested agent spawns are measured open and pinned
-as known gaps. A slow hook exits 2 at 10 s; a failed one blocks only via `onFailure`
+as known gaps. A hard link to a guard file made by `ln`, `cp -l` or `link`, and a write to a name
+sharing a guard file's inode (unix), are refused; an interpreter that links and writes through
+names the hook cannot read stays a pinned gap. A slow hook exits 2 at 10 s; a failed one blocks only via `onFailure`
 (host 2.1.295+), so a moved hook binary blocks until `open-fleet init`. *Invariant we owe:* worker code runs
 only where it cannot reach the host or another task, and that isolation is probed, not
 asserted.
