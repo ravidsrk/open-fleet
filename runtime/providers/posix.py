@@ -674,16 +674,27 @@ def _pid_runs_monitor(pid: int, lane: Path) -> bool:
 KILL_CONFIRM_S = 10.0
 
 
+def _proc_pids() -> list[str] | None:
+    """The numeric entries of /proc. None when /proc is not this process's process table: there is
+    none (macOS), it is not mounted (an empty directory), or it lists another pid namespace
+    (`/proc/self` then names a pid that is not this process's own) (AR-125, #811)."""
+    try:
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return None
+        return [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return None
+
+
 def _group_live_pids(pgid: int) -> list[int] | None:
-    """Pids in process group `pgid` that have not exited. None: no /proc here, so unknown.
+    """Pids in process group `pgid` that have not exited. None: no process table here, so unknown.
 
     An exited process stays a zombie until its parent reaps it (for good where pid 1 does not
     reap): it runs nothing and holds no file, yet `killpg(pgid, 0)` keeps answering for it. A
     leader whose other threads still run reads `Z` too, so the thread count decides.
     """
-    try:
-        names = [n for n in os.listdir("/proc") if n.isdigit()]
-    except OSError:
+    names = _proc_pids()
+    if names is None:
         return None
     out: list[int] = []
     for name in names:
@@ -757,15 +768,14 @@ def _stop_confirmed(out: dict[str, Any]) -> bool:
 
 
 def _process_table() -> dict[int, tuple[int, int, str, str, int]] | None:
-    """{pid: (ppid, pgid, start, state, sid)} of every process that has not exited. None: no /proc.
+    """{pid: (ppid, pgid, start, state, sid)} of every process that has not exited. None: no table.
 
     `start` is the kernel's start time of the process: with the pid it names one process for good,
     so a pid the kernel has handed to someone else since it was read is told apart. Zombies are
     left out by the rule `_group_live_pids` uses.
     """
-    try:
-        names = [n for n in os.listdir("/proc") if n.isdigit()]
-    except OSError:
+    names = _proc_pids()
+    if names is None:
         return None
     table: dict[int, tuple[int, int, str, str, int]] = {}
     for name in names:
