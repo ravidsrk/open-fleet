@@ -8,6 +8,7 @@ running, Docker commits that never reached the host, cleanup that deleted unsave
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -699,18 +701,26 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
         self.assertEqual(report["pidGroup"], "kill_unconfirmed", report)
 
     def test_a_real_unreaped_group_is_gone_as_soon_as_it_exits(self):
-        # Reads /proc, so Linux, where this suite runs; without /proc the stop keeps the killpg-only
-        # judgement, covered with a fake in test_without_proc_the_group_check_falls_back_to_killpg.
-        # The child is this process's own: it stays a zombie until `wait()` below, whatever pid 1 does.
+        # With a process table (Linux) the child is this process's own: it stays a zombie until
+        # `wait()` below, whatever pid 1 does, and the stop must see past it. Without one (macOS)
+        # the stop keeps the killpg-only judgement, which answers for a zombie, so the child is
+        # reaped from a thread, as its real parent would (AR-122, #811).
         child = subprocess.Popen(["sleep", "60"], start_new_session=True)
         self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait()))
+        listed = self.posix._group_live_pids(os.getpgid(0)) is not None
+        if not listed:
+            self.assertFalse(_HAS_PROC, "this host has /proc: the stop must read the process table")
+            threading.Thread(target=child.wait, daemon=True).start()
         started = time.monotonic()
         report = self.prov._terminate_backend("setsid", None, child.pid, grace_s=30.0)
         took = time.monotonic() - started
         self.assertEqual(report["pidGroup"], "terminated")
         self.assertEqual(child.wait(), -signal.SIGTERM, "SIGTERM ended it; no SIGKILL was needed")
         self.assertLess(took, 15.0, "the stop waited out its grace on a group that held only a zombie")
-        self.assertEqual(self.posix._group_live_pids(os.getpgid(0)).count(os.getpid()), 1, "a live member is listed")
+        if listed:
+            self.assertEqual(self.posix._group_live_pids(os.getpgid(0)).count(os.getpid()), 1, "a live member is listed")
+        else:
+            self.assertIsNone(self.posix._group_live_pids(os.getpgid(0)), "nothing is listed without a process table")
 
 
 class TestAProcThatIsNotThisProcessesTableIsNoTable(unittest.TestCase):
@@ -781,12 +791,18 @@ _LEAVE = (
 )
 
 
+# Whether this host has a /proc that shows this process: where it does, the provider must read its
+# process table, and the tests below hold it to the Linux contract (AR-122, #811).
+_HAS_PROC = os.path.exists("/proc/self/stat")
+
+
 def _running(pid):
-    """Whether `pid` is a process that still runs (a zombie has exited)."""
+    """Whether `pid` is a process that still runs (a zombie has exited). Without /proc: whether a
+    signal-0 probe still finds it."""
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[0] not in ("Z", "X")
     except OSError:
-        return False
+        return False if _HAS_PROC else not _process_gone(pid)
 
 
 class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
@@ -797,7 +813,9 @@ class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
     review, F3; #811 AR-111). A stop now ends what still descends from the worker, or is still in
     its session, as well. A process that left the session AND whose parent exited (a daemon) is out
     of its reach: the stop names it when it still carries the dispatch id, and does not signal it.
-    These tests read the process tree from /proc, so they need Linux (where this suite runs).
+    Where the provider has a process table (Linux) each test asserts that contract; where it has
+    none (macOS) it asserts the documented fallback instead: only the group is signalled and nothing
+    is listed (docs/runtimes.md; AR-122, #811).
     """
 
     def launch(self, how, *, ignore_term, orphan=False, spec="do the thing"):
@@ -824,34 +842,68 @@ class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
         time.sleep(0.5)
         self.assertEqual(marker.stat().st_mtime_ns, stamp, "a process of the stopped worker kept writing")
 
+    def reaches(self):
+        """Whether the provider has a process table here; where it has none, the host must really
+        have no /proc that shows this process."""
+        if self.posix._process_table() is not None:
+            return True
+        self.assertFalse(_HAS_PROC, "this host has /proc: the stop must read the process table")
+        return False
+
+    def assert_only_the_group_is_reached(self, termination, marker, pid):
+        """The documented contract without a process table: only the group is signalled, nothing
+        is listed, and what left the group still writes. Ends the looper `pid` this test started."""
+        if termination is not None:
+            self.assertNotIn("descendants", termination)
+            self.assertNotIn("stillCarryingDispatchId", termination)
+        stamp = marker.stat().st_mtime_ns
+        self.assertTrue(_wait_for(lambda: marker.stat().st_mtime_ns != stamp, timeout=5),
+                        "without a process table a stop signals the group only: what left it still writes")
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        self.assertTrue(_wait_for(lambda: _process_gone(pid)), "the looper this test started did not end")
+
     def test_a_child_in_a_session_of_its_own_is_ended(self):
         # What `setsid cmd &` and a harness's detached tool command are. It ignores SIGTERM, so
         # this is the SIGKILL path: the stop waits out the grace, then stops and kills it.
         disp, marker, pid = self.launch("session", ignore_term=True)
+        reaches = self.reaches()
         out = self.prov.worker_fence("stop", disp)
-        self.assertEqual(out["termination"]["pidGroup"], "terminated", out)
-        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
-        self.assertIn(pid, out["termination"]["descendants"]["pids"])
-        self.assertFalse(_running(pid), "the looper outlived the stop")
-        self.assert_silent(marker)
-        self.assertNotIn("stillCarryingDispatchId", out["termination"])
+        if reaches:
+            self.assertEqual(out["termination"]["pidGroup"], "terminated", out)
+            self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+            self.assertIn(pid, out["termination"]["descendants"]["pids"])
+            self.assertFalse(_running(pid), "the looper outlived the stop")
+            self.assert_silent(marker)
+            self.assertNotIn("stillCarryingDispatchId", out["termination"])
+        else:
+            self.assertEqual(out["termination"]["pidGroup"], "terminated", out)
+            self.assert_only_the_group_is_reached(out["termination"], marker, pid)
 
     def test_a_child_in_a_group_of_its_own_is_ended(self):
         # What `timeout N cmd` is: a group of its own, in the worker's session. SIGTERM ends it.
         disp, marker, pid = self.launch("group", ignore_term=False)
+        reaches = self.reaches()
         out = self.prov.worker_fence("stop", disp)
-        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
-        self.assertFalse(_running(pid), "the looper outlived the stop")
-        self.assert_silent(marker)
+        if reaches:
+            self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+            self.assertFalse(_running(pid), "the looper outlived the stop")
+            self.assert_silent(marker)
+        else:
+            self.assert_only_the_group_is_reached(out["termination"], marker, pid)
 
     def test_an_orphan_still_in_the_workers_session_is_ended(self):
         # What `set -m; cmd & disown` leaves when its shell exits: no living parent of the
         # worker's, a group of its own, but still the session the monitor leads.
         disp, marker, pid = self.launch("group", ignore_term=False, orphan=True)
+        reaches = self.reaches()
         out = self.prov.worker_fence("stop", disp)
-        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
-        self.assertFalse(_running(pid), "the looper outlived the stop")
-        self.assert_silent(marker)
+        if reaches:
+            self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+            self.assertFalse(_running(pid), "the looper outlived the stop")
+            self.assert_silent(marker)
+        else:
+            self.assert_only_the_group_is_reached(out["termination"], marker, pid)
 
     def test_a_daemon_that_left_the_tree_is_named_not_signalled(self):
         """The marker of AR-111's DEFERRED remainder: a process that left the worker's session and
@@ -862,28 +914,40 @@ class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
         # its environment. PINNED as a gap: the stop does not end it (it may be a daemon others
         # have come to share, e.g. a tmux server the worker started); it says that it is there.
         disp, marker, pid = self.launch("daemon", ignore_term=False)
+        reaches = self.reaches()
         out = self.prov.worker_fence("stop", disp)
         self.assertEqual(out["state"], "stopped")
-        named = out["termination"].get("stillCarryingDispatchId")
-        self.assertTrue(named, f"a process still carrying the dispatch id was not reported: {out}")
-        self.assertIn(pid, [p["pid"] for p in named])  # and, at times, the `sleep` it is waiting for
-        self.assertNotIn("descendants", out["termination"])
-        self.assertTrue(_running(pid), "the gap closed: update this test and docs/runtimes.md on purpose")
-        with self.prov.state._connect() as conn:
-            lane = conn.execute("SELECT lane_dir FROM dispatches WHERE dispatch_id = ?", (disp,)).fetchone()[0]
-        events = [json.loads(line) for line in (Path(lane) / "events.jsonl").read_text().splitlines() if line.startswith("{")]
-        logged = [e for e in events if e.get("type") == "dispatch_id_still_carried"]
-        self.assertEqual([e["processes"] for e in logged], [named], "the lane's log records what the stop named")
+        if reaches:
+            named = out["termination"].get("stillCarryingDispatchId")
+            self.assertTrue(named, f"a process still carrying the dispatch id was not reported: {out}")
+            self.assertIn(pid, [p["pid"] for p in named])  # and, at times, the `sleep` it is waiting for
+            self.assertNotIn("descendants", out["termination"])
+            self.assertTrue(_running(pid), "the gap closed: update this test and docs/runtimes.md on purpose")
+            with self.prov.state._connect() as conn:
+                lane = conn.execute("SELECT lane_dir FROM dispatches WHERE dispatch_id = ?", (disp,)).fetchone()[0]
+            events = [json.loads(line) for line in (Path(lane) / "events.jsonl").read_text().splitlines() if line.startswith("{")]
+            logged = [e for e in events if e.get("type") == "dispatch_id_still_carried"]
+            self.assertEqual([e["processes"] for e in logged], [named], "the lane's log records what the stop named")
+        else:
+            self.assert_only_the_group_is_reached(out["termination"], marker, pid)
 
     def test_another_dispatch_is_untouched(self):
-        first, _, _ = self.launch("session", ignore_term=False, spec="FIRST")
+        first, marker1, pid1 = self.launch("session", ignore_term=False, spec="FIRST")
         second, marker2, pid2 = self.launch("session", ignore_term=False, spec="SECOND")
+        reaches = self.reaches()
         out = self.prov.worker_fence("stop", first)
-        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
-        self.assertTrue(_running(pid2), "stopping one dispatch ended another's process")
-        stamp = marker2.stat().st_mtime_ns
-        self.assertTrue(_wait_for(lambda: marker2.stat().st_mtime_ns != stamp, timeout=5), "the other worker stopped writing")
-        self.assertNotIn(self.prov.worker_show(second)["worker"]["state"], ("stopped", "died"))
+        if reaches:
+            self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+            self.assertTrue(_running(pid2), "stopping one dispatch ended another's process")
+            stamp = marker2.stat().st_mtime_ns
+            self.assertTrue(_wait_for(lambda: marker2.stat().st_mtime_ns != stamp, timeout=5), "the other worker stopped writing")
+            self.assertNotIn(self.prov.worker_show(second)["worker"]["state"], ("stopped", "died"))
+        else:
+            self.assert_only_the_group_is_reached(out["termination"], marker1, pid1)
+            self.assertTrue(_running(pid2), "stopping one dispatch ended another's process")
+            stamp = marker2.stat().st_mtime_ns
+            self.assertTrue(_wait_for(lambda: marker2.stat().st_mtime_ns != stamp, timeout=5), "the other worker stopped writing")
+            self.assertNotIn(self.prov.worker_show(second)["worker"]["state"], ("stopped", "died"))
 
     def test_a_vanished_monitors_agent_takes_its_detached_child_with_it(self):
         # `kill -9` of the monitor alone: the stop then ends the group it left (#597), and now
@@ -891,11 +955,19 @@ class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
         disp, marker, pid = self.launch("session", ignore_term=False)
         with self.prov.state._connect() as conn:
             monitor = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (disp,)).fetchone()[0]
+        reaches = self.reaches()
         os.kill(monitor, signal.SIGKILL)
         self.assertTrue(_wait_for(lambda: not _running(monitor)))
         self.prov.worker_list()  # the liveness sweep finds the vanished monitor and stops what it left
-        self.assertTrue(_wait_for(lambda: not _running(pid), timeout=10), "the detached child outlived the sweep")
-        self.assert_silent(marker)
+        if reaches:
+            self.assertTrue(_wait_for(lambda: not _running(pid), timeout=10), "the detached child outlived the sweep")
+            self.assert_silent(marker)
+        else:
+            self.assert_only_the_group_is_reached(None, marker, pid)
+            # Without /proc the sweep cannot prove the group is this worker's, so it signals
+            # nothing (docs/runtimes.md): end the agent this test started.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(monitor, signal.SIGKILL)
 
 
 class TestWhichProcessesAStopNames(unittest.TestCase):
