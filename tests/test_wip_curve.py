@@ -3601,5 +3601,69 @@ class TestWipCurveHardening766_778_788(unittest.TestCase):
                          "export-subst rewrote subst.txt")
 
 
+class TestAGroupOfZombiesIsGone(unittest.TestCase):
+    """AR-129 (#811): `group_alive` asked `killpg(pgid, 0)`, which keeps answering for a group whose
+    only members exited and are not reaped, so `kill_group` waited out its 10 s and kept the group
+    in LIVE_GROUPS wherever orphans are reaped late or never. Where /proc is this process's own
+    process table the members' states now decide, by the provider's rule: zombies are gone, a live
+    member (a leader whose main thread exited while another runs included) is not. Without that
+    table the probe alone decides, as before. Each test costs well under a second."""
+
+    @staticmethod
+    def proc_table_here():
+        try:
+            return os.readlink("/proc/self") == str(os.getpid())
+        except OSError:
+            return False
+
+    def child(self, argv):
+        p = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and (os.killpg(p.pid, signal.SIGKILL), p.wait()))
+        return p
+
+    def test_a_group_holding_one_zombie_is_gone_without_the_wait(self):
+        p = self.child([sys.executable, "-I", "-c", ""])
+        deadline = time.monotonic() + 15
+        while os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:  # exited, kept unreaped
+            self.assertLess(time.monotonic(), deadline, "the child never exited")
+            time.sleep(0.01)
+        if self.proc_table_here():
+            wip.LIVE_GROUPS.add(p.pid)
+            self.addCleanup(wip.LIVE_GROUPS.discard, p.pid)
+            started = time.monotonic()
+            self.assertTrue(wip.kill_group(p.pid), "a group holding only a zombie was waited on")
+            self.assertLess(time.monotonic() - started, 2.0, "the 10 s wait was waited out for a zombie")
+            self.assertNotIn(p.pid, wip.LIVE_GROUPS)
+            self.assertFalse(wip.group_alive(p.pid))
+        else:
+            self.assertFalse(sys.platform.startswith("linux") and os.path.isdir("/proc/self"),
+                             "a Linux host with /proc must judge the group by its members")
+            self.assertTrue(wip.group_alive(p.pid), "without a process table the probe alone decides")
+
+    def test_a_group_with_a_live_member_is_alive(self):
+        p = self.child(["sleep", "30"])
+        self.assertTrue(wip.group_alive(p.pid), "a running member was read as gone")
+
+    def test_a_leader_whose_main_thread_exited_is_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "tick"
+            p = self.child([sys.executable, str(ROOT / "tests" / "fixtures" / "main_thread_exits.py"), str(marker)])
+
+            def shaped():
+                if not self.proc_table_here():
+                    return marker.exists()
+                fields = Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[-1].split()
+                return marker.exists() and fields[0] == "Z" and int(fields[17]) > 1
+
+            deadline = time.monotonic() + 10
+            while not shaped():
+                self.assertLess(time.monotonic(), deadline, "the main thread never exited")
+                time.sleep(0.02)
+            self.assertTrue(wip.group_alive(p.pid), "a process still running a thread was read as gone")
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+
 if __name__ == "__main__":
     unittest.main()
