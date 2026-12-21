@@ -36,8 +36,13 @@ unfinished-work      ``TODO``/``FIXME``/``XXX``, ``NotImplementedError``,
                      -- an empty block may hold only comments or span consecutive
                      added lines
 assertion-removed    a REMOVED line carrying ``assert``, ``expect(``, ``should``,
-                     ``self.assert``, ``t.Error`` in a path that looks like a test
-                     and still exists at HEAD. A deleted test file is not this rule
+                     ``self.assert``, ``t.Error`` -- and ``assertEquals(``-style calls,
+                     ``t.Fatal``/``t.Fail``, ``require.``/``assert.`` calls,
+                     ``pytest.raises``/``warns``/``approx``, ``.assert_called...(`` --
+                     in a path that looks like a test
+                     and still exists at HEAD; in a ``.rs`` source file, an ``assert...!``
+                     macro below the base blob's first ``#[cfg(test)]`` line counts
+                     too. A deleted test file is not this rule
                      -- unless half its lines reappear elsewhere in the diff (a
                      rename or move under ``--no-renames``): then each assertion not
                      re-added in a test path is charged to the destination; the
@@ -181,8 +186,16 @@ STUBS = [
     ("pass-stub", re.compile(r"\bpass\s*(#|//)\s*stub")),
 ]
 
+# #811 AR-40: plus JUnit/xUnit `assertEquals(`, Go `t.Fatalf(`/`require.Equal(`, the pytest
+# helpers and mock `.assert_called...(`.
 ASSERTIONS = re.compile(r"(\b(?:debug_)?assert(?:_eq|_ne|_matches)?\s*!|\bassert\b|\bexpect\s*\(|"
-                        r"\bshould\b|self\.assert|\bt\.Error)")
+                        r"\bshould\b|self\.assert|\bt\.Error|\bassert[A-Z]\w*\s*\(|"
+                        r"\b[tb]\.(?:Error|Fatal|Fail)\w*\s*\(|\b(?:require|assert)\.\w+\s*\(|"
+                        r"\bpytest\.(?:raises|warns|approx)\b|\.assert_\w+\s*\()")
+# A Rust unit test lives in a `#[cfg(test)]` module of a source file no test path names: an
+# assertion macro removed below the first such line of the base blob counts (#811 AR-40).
+RUST_ASSERT_MACRO = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?\s*!")
+CFG_TEST = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\b")
 # Multi-line forms (native `multiline_empty_catch_re`, `except_header_re`, `pass_only_re`).
 _MULTILINE_EMPTY_CATCH = re.compile("cat" r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*\n\s*)*\}")
 _EXCEPT_HEADER = re.compile(r"^\s*exc" r"ept(?:\*|\b)[^#\n]*:\s*(?:#.*)?$")
@@ -1246,6 +1259,24 @@ def scan(added, removed, constraints_name, repo, base=None):
                           and not (repo / path).exists())
         return gone[path]
 
+    cfg_lines = {}
+
+    def cfg_test_line(path):
+        # The first `#[cfg(test)]` line of the base blob (lines split on LF only, as git numbers
+        # them), or past the end when there is none. A base blob that cannot be read counts
+        # every removed macro: fail closed.
+        if path not in cfg_lines:
+            ref = base if base is not None else ("HEAD" if (Path(repo) / ".git").exists() else None)
+            try:
+                text = read_at(repo, ref, path) if ref is not None else None
+            except GuardError:
+                cfg_lines[path] = 0
+                return 0
+            lines = (text or "").split("\n")
+            cfg_lines[path] = next((n for n, ln in enumerate(lines, 1) if CFG_TEST.match(ln)),
+                                   float("inf"))
+        return cfg_lines[path]
+
     in_deleted_files = {}
     for path, line, text in removed:
         surface = guard_surface_hit(path, text)
@@ -1253,7 +1284,13 @@ def scan(added, removed, constraints_name, repo, base=None):
             surface = ".coveragerc"
         if surface:
             flag("guard-surface", path, line, surface)
-        if media(path) or not TEST_PATH.search(path or ""):
+        if media(path):
+            continue
+        if not TEST_PATH.search(path or ""):
+            if (repo is not None and (path or "").endswith(".rs")
+                    and RUST_ASSERT_MACRO.search(text) and line > cfg_test_line(path)
+                    and not deleted(path)):
+                flag("assertion-removed", path, line, "assertion")
             continue
         if not ASSERTIONS.search(text):
             continue

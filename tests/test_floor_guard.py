@@ -2553,5 +2553,63 @@ class TestSecurityHardening769(unittest.TestCase):
                 self.assertIsNotNone(floor_guard.lowering(before, after))
 
 
+class TestAssertionFormsAR40(FloorGuardBase):
+    """#811 AR-40: the usual assertion forms of JUnit, Go, pytest helpers, mocks and Rust unit
+    tests (an `assert...!` inside `#[cfg(test)]` in a source file) count when removed."""
+
+    RS_LIB = ("pub fn add(a: i32, b: i32) -> i32 {\n    debug_assert!(a < 1000);\n    a + b\n}\n\n"
+              "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn adds() {\n"
+              "        assert_eq!(add(1, 2), 3);\n        assert!(add(0, 0) == 0);\n    }\n}\n")
+
+    def _change(self, path, base, after):
+        write(self.repo, path, base)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, path, after)
+        self.commit("change")
+        return run_guard(self.repo, "--base", "main")
+
+    def _assert_removed(self, r, path):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, rf"\[assertion-removed\] {path}:\d+ \(assertion\)")
+
+    def test_an_assert_macro_removed_from_a_cfg_test_module_is_flagged(self):
+        r = self._change("crates/x/src/lib.rs", self.RS_LIB,
+                         self.RS_LIB.replace("        assert_eq!(add(1, 2), 3);\n", ""))
+        self._assert_removed(r, "crates/x/src/lib.rs")
+        self.assertIn("crates/x/src/lib.rs:12 (assertion)", r.stderr)
+
+    def test_an_assert_macro_removed_above_the_cfg_test_line_is_not_this_rule(self):
+        r = self._change("crates/x/src/lib.rs", self.RS_LIB,
+                         self.RS_LIB.replace("    debug_assert!(a < 1000);\n", ""))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_removed_junit_assert_call_is_flagged(self):
+        base = ("class PayTest {\n  @Test\n  void adds() {\n    assertEquals(3, add(1, 2));\n"
+                "    assertTrue(add(0, 0) == 0);\n  }\n}\n")
+        r = self._change("src/test/java/PayTest.java", base,
+                         base.replace("    assertEquals(3, add(1, 2));\n", ""))
+        self._assert_removed(r, "src/test/java/PayTest.java")
+
+    def test_removed_go_fatal_and_require_calls_are_flagged(self):
+        base = ("func TestAdd(t *testing.T) {\n\tif add(1, 2) != 3 {\n\t\tt.Fatalf(\"bad\")\n\t}\n"
+                "\trequire.Equal(t, 3, add(1, 2))\n\tb := 1\n\t_ = b\n}\n")
+        for line in ("\t\tt.Fatalf(\"bad\")\n", "\trequire.Equal(t, 3, add(1, 2))\n"):
+            with self.subTest(line=line):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change("pay/pay_test.go", base, base.replace(line, "\t_ = 0\n"))
+                self._assert_removed(r, "pay/pay_test.go")
+
+    def test_removed_pytest_raises_and_mock_assert_calls_are_flagged(self):
+        base = ("def test_pay(m):\n    with pytest.raises(ValueError):\n        pay(-1)\n"
+                "    pay(1)\n    m.assert_called_once_with(1)\n")
+        for line in ("    with pytest.raises(ValueError):\n", "    m.assert_called_once_with(1)\n"):
+            with self.subTest(line=line):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change("tests/test_pay.py", base, base.replace(line, "    pass\n"))
+                self._assert_removed(r, "tests/test_pay.py")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -822,6 +822,35 @@ fn flag_multiline_stubs(added: &[DiffLine], findings: &mut Vec<Finding>) {
     }
 }
 
+/// The first `#[cfg(test)]` line of `path`'s base blob (lines split on LF, as git numbers
+/// them), or past the end when there is none. A blob that cannot be read counts every removed
+/// macro: fail closed (#811 AR-40).
+fn cfg_test_line(
+    cache: &mut HashMap<String, usize>,
+    repo: &Path,
+    base: Option<&str>,
+    path: &str,
+) -> usize {
+    if let Some(&n) = cache.get(path) {
+        return n;
+    }
+    let git_ref = match base {
+        Some(b) => Some(b),
+        None if repo.join(".git").exists() => Some("HEAD"),
+        None => None,
+    };
+    let n = match git_ref.map(|r| read_at(repo, r, path)) {
+        Some(Err(_)) => 0,
+        Some(Ok(Some(text))) => text
+            .split('\n')
+            .position(|ln| rules::cfg_test_re().is_match(ln))
+            .map_or(usize::MAX, |i| i + 1),
+        _ => usize::MAX,
+    };
+    cache.insert(path.to_string(), n);
+    n
+}
+
 pub fn scan(
     added: &[DiffLine],
     removed: &[DiffLine],
@@ -888,6 +917,7 @@ pub fn scan(
     }
 
     let mut gone_cache: HashMap<String, bool> = HashMap::new();
+    let mut cfg_lines: HashMap<String, usize> = HashMap::new();
     let mut in_deleted_files: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
 
     for (path, line, text) in removed {
@@ -898,19 +928,33 @@ pub fn scan(
         if let Some(surf) = surface {
             flag_finding(&mut findings, "guard-surface", path, *line, &surf);
         }
-        if rules::is_media(path) || !rules::test_path_re().is_match(path) {
+        if rules::is_media(path) {
+            continue;
+        }
+        let mut is_gone = |path: &String| {
+            *gone_cache.entry(path.clone()).or_insert_with(|| {
+                let spec = format!("HEAD:{path}");
+                let in_head = gitexec::run_git_repo(repo, &["cat-file", "-e", &spec], &[])
+                    .map(|o| o.code == 0)
+                    .unwrap_or(false);
+                !in_head && !repo.join(path).exists()
+            })
+        };
+        if !rules::test_path_re().is_match(path) {
+            // A Rust unit test in a `#[cfg(test)]` module of a source file (#811 AR-40).
+            if path.ends_with(".rs")
+                && rules::rust_assert_macro_re().is_match(text)
+                && *line > cfg_test_line(&mut cfg_lines, repo, base, path)
+                && !is_gone(path)
+            {
+                flag_finding(&mut findings, "assertion-removed", path, *line, "assertion");
+            }
             continue;
         }
         if !rules::assertions_re().is_match(text) {
             continue;
         }
-        let is_gone = *gone_cache.entry(path.clone()).or_insert_with(|| {
-            let spec = format!("HEAD:{path}");
-            let in_head = gitexec::run_git_repo(repo, &["cat-file", "-e", &spec], &[])
-                .map(|o| o.code == 0)
-                .unwrap_or(false);
-            !in_head && !repo.join(path).exists()
-        });
+        let is_gone = is_gone(path);
         if is_gone {
             in_deleted_files
                 .entry(path.clone())
