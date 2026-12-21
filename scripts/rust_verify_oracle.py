@@ -28,15 +28,15 @@ VFBENCH_CLASSES = [
     "TheRefusedControlClassesAreSampled",
 ]
 
-# Selected by the source predicate below, yet they pass against a binary that always exits 0
-# and against one that always exits 2: they never reach the engine (#811 AR-65). They stay in
-# the Python suite; here they are named with the reason and not run as parity evidence.
-# `_rust_oracle.stub_survivors` re-derives this list, and a test holds it at exactly that.
+# Selected by the source predicate below, they pass against a binary that always exits 0 and
+# against one that always exits 2 (#811 AR-65), and they never start the engine: no engine's
+# answer can reach them. They stay in the Python suite; here they are named with the reason and
+# not run. A selected test that passes against those stubs but DOES start the engine is not
+# here: it is in ONE_SIDED below and runs.
 _IN_PROCESS_CONTROL = ("drives the executed control through verify's helpers in process (`self._unit`); "
                        "`subprocess.run` appears only in the proof text it writes")
-_ABSENCE_ONLY = ("asserts that a note is ABSENT, which a do-nothing engine satisfies too; its "
-                 "positive twins in the class run as parity rows")
-_CORPUS_ONLY = "checks the vf-bench corpus and its scorer in Python; it runs no engine"
+_CORPUS_ONLY = ("checks the refused-control classes of the vf-bench corpus in Python; it never "
+                "starts the engine")
 BINARY_INDEPENDENT = {
     "ControlPhasesAreIndistinguishable.test_a_marker_in_the_phase_git_dir_is_not_a_kill":
         _IN_PROCESS_CONTROL,
@@ -54,10 +54,6 @@ BINARY_INDEPENDENT = {
         _IN_PROCESS_CONTROL,
     "ControlPhasesAreIndistinguishable.test_an_annotated_tag_of_head_stays_a_tag_in_every_phase":
         _IN_PROCESS_CONTROL,
-    "SuffixedAndLowerCaseCriterionIds.test_a_lower_case_slug_in_prose_is_not_a_criterion":
-        _ABSENCE_ONLY,
-    "SuffixedAndLowerCaseCriterionIds.test_a_sentence_ending_after_an_id_is_not_a_suffix":
-        _ABSENCE_ONLY,
     "TheRefusedControlClassesAreSampled.test_each_is_expected_to_be_refused":
         _CORPUS_ONLY,
     "TheRefusedControlClassesAreSampled.test_every_refused_class_has_a_trap":
@@ -66,10 +62,25 @@ BINARY_INDEPENDENT = {
         _CORPUS_ONLY,
     "TheRefusedControlClassesAreSampled.test_the_stillborn_trap_quotes_a_real_diff_in_its_artifact":
         _CORPUS_ONLY,
+}
+
+# Selected tests that pass against both do-nothing engines although they start the engine
+# (#811 AR-65): run here like every other test and counted, and named with the reason, so the
+# self-check can tell them from a test nobody examined.
+_ABSENCE_ONLY = ("one-way check: runs the engine once and asserts that a note is ABSENT, which a "
+                 "silent engine satisfies and an engine that prints the note does not; its "
+                 "positive twins in the class are two-sided parity rows")
+_CORPUS_HARNESS = ("harness property: scores the whole vf-bench corpus through the engine (72 runs) "
+                   "and asserts what the corpus and its scorer guarantee, whatever the engine answers")
+ONE_SIDED = {
+    "SuffixedAndLowerCaseCriterionIds.test_a_lower_case_slug_in_prose_is_not_a_criterion":
+        _ABSENCE_ONLY,
+    "SuffixedAndLowerCaseCriterionIds.test_a_sentence_ending_after_an_id_is_not_a_suffix":
+        _ABSENCE_ONLY,
     "VFBenchSoundness.test_every_corpus_case_is_scored_or_skipped_by_name":
-        _CORPUS_ONLY,
+        _CORPUS_HARNESS,
     "VFBenchSoundness.test_naive_self_scorer_is_fooled":
-        _CORPUS_ONLY,
+        _CORPUS_HARNESS,
 }
 
 # The table of CLI parity rows in tests/test_verify.py (`VerifyCliParityRows.ROWS`): each row is
@@ -120,7 +131,7 @@ def _build_suite(binary, suite, args):
     vfb_mod = _oracle.load_module("test_vfbench_oracle", VFBENCH_TEST_PATH)
     added += _oracle.add_module_tests(
         suite, vfb_mod, only_classes=VFBENCH_CLASSES, pattern=args.pattern,
-        skip_methods=tuple(BINARY_INDEPENDENT),
+        skip_methods=tuple(BINARY_INDEPENDENT), one_sided=ONE_SIDED,
     )
 
     def _is_cli_verify_test(cls, meth, qual, seg):
@@ -161,10 +172,11 @@ def _build_suite(binary, suite, args):
     rows = {qual for _item, qual in getattr(ver_mod, ROWS_CLASS).ROWS}
     added += _oracle.add_module_tests(
         suite, ver_mod, allowed_methods=verify_allowed | rows, pattern=args.pattern,
-        skip_methods=tuple(BINARY_INDEPENDENT),
+        skip_methods=tuple(BINARY_INDEPENDENT), one_sided=ONE_SIDED,
     )
-    print(f"rust_verify_oracle: {len(BINARY_INDEPENDENT)} binary-independent tests named, not run "
-          f"(BINARY_INDEPENDENT); {len(rows)} CLI parity rows ({ROWS_CLASS})")
+    print(f"rust_verify_oracle: {len(BINARY_INDEPENDENT)} tests that never start the engine named, "
+          f"not run (BINARY_INDEPENDENT); {len(ONE_SIDED)} one-sided checks named and run "
+          f"(ONE_SIDED); {len(rows)} CLI parity rows ({ROWS_CLASS})")
     return added
 
 

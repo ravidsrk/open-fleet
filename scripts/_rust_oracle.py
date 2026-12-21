@@ -31,6 +31,13 @@ def default_binary():
     return ROOT / "target" / "release" / f"open-fleet{ext}"
 
 
+def declared_one_sided(suite):
+    """The `ONE_SIDED` ids the oracle's build declared on this suite (#811 AR-65)."""
+    if not hasattr(suite, "of_one_sided"):
+        suite.of_one_sided = {}
+    return suite.of_one_sided
+
+
 def collect_ast_methods(test_path, *, skip_classes=(), only_classes=None, predicate=None):
     source = Path(test_path).read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -61,8 +68,15 @@ def add_module_tests(
     allowed_methods=None,
     skip_methods=(),
     pattern=None,
+    one_sided=None,
 ):
+    """Add the selected tests of `mod` to `suite`. `one_sided` ({"Class.method": reason}) names
+    selected tests that pass against do-nothing engines although they start the engine: one-way
+    checks (something must be ABSENT or ALLOWED, which a silent engine satisfies and a wrong one
+    does not). They are added and run like the rest; the declaration is kept on the suite so the
+    self-check can tell them from a test nobody looked at."""
     loader = unittest.TestLoader()
+    declared_one_sided(suite).update(one_sided or {})
     added = 0
     names = only_classes if only_classes is not None else dir(mod)
     for attr_name in names:
@@ -98,7 +112,9 @@ class _PassRecorder(unittest.TestResult):
 
 def stub_survivors(build_suite, args):
     """The selected tests that pass against a binary that always exits 0 AND against one that
-    always exits 2 (#811 AR-65). Such a test never reached the engine: it is no parity evidence.
+    always exits 2 (#811 AR-65), less those the oracle declared `ONE_SIDED`. Such a test is no
+    parity evidence unless someone named why it passes: a one-way check is, an unexamined one
+    is not.
 
     Each stub run builds the oracle's suite afresh and gives the process its `subprocess` back."""
     passed = []
@@ -116,7 +132,7 @@ def stub_survivors(build_suite, args):
                     suite.run(result)
             finally:
                 subprocess.run, subprocess.Popen = saved_run, saved_popen
-            passed.append(result.passed)
+            passed.append(result.passed - set(declared_one_sided(suite)))
     return sorted(passed[0] & passed[1])
 
 
@@ -144,7 +160,7 @@ MIN_SELECTED = {
     "rust_proof_status_oracle": 8,
     "rust_quarantine_oracle": 23,
     "rust_run_report_oracle": 85,
-    "rust_verify_oracle": 45,
+    "rust_verify_oracle": 49,
 }
 
 
