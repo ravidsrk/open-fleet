@@ -619,3 +619,98 @@ class TheDownloadChecksumIsEnforcedAR66(unittest.TestCase):
         # Without Node.js on the host only the next-strongest fact holds: the comparison itself.
         js = (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8")
         self.assertTrue("if (!expected || expected !== actual) {" in js, "the digest comparison is gone")
+
+
+class TheOracleHarnessHasAFloorAndShowsSkipsAR68(unittest.TestCase):
+    """#811 AR-68: `run_oracle` failed only on a failing test or an empty selection, so a
+    selection that shrank or tests that skipped left an oracle green with fewer checks. It now
+    prints `skipped=N` and fails on a skip the oracle did not declare, fails below the committed
+    minimum selection, and `--self-check` lists the tests that pass with a do-nothing engine."""
+
+    class Synthetic(unittest.TestCase):
+        binary = None
+
+        def test_runs_the_engine(self):
+            r = subprocess.run([str(self.binary)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0)
+
+        def test_never_runs_the_engine(self):
+            self.assertTrue(True)
+
+    class Skipped(unittest.TestCase):
+        """Reports itself skipped, as a test whose host lacks a tool does."""
+
+        def runTest(self):
+            pass
+
+        def run(self, result=None):
+            result.startTest(self)
+            result.addSkip(self, "host lacks a tool")
+            result.stopTest(self)
+
+    @staticmethod
+    def _load(path):
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def setUp(self):
+        self.helper = self._load(ROOT / "scripts" / "_rust_oracle.py")
+        td = tempfile.TemporaryDirectory(prefix="of-ar68-")
+        self.addCleanup(td.cleanup)
+        self.stub = Path(td.name) / "open-fleet"
+        self.stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.stub.chmod(0o755)
+
+    def build(self, *names):
+        def _build(binary, suite, args):
+            self.Synthetic.binary = binary
+            for n in names:
+                suite.addTest(self.Skipped() if n == "skipped" else self.Synthetic(n))
+            return len(names)
+        return _build
+
+    def run_oracle(self, build, argv, **kw):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = self.helper.run_oracle("ar68_oracle", "desc", build, argv, **kw)
+        return rc, buf.getvalue()
+
+    def test_an_undeclared_skip_fails_and_is_counted(self):
+        rc, out = self.run_oracle(self.build("test_runs_the_engine", "skipped"), ["--bin", str(self.stub)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("unexpected skip: Skipped.runTest", out)
+        self.assertIn("skipped=1", out.splitlines()[-1])
+        rc, out = self.run_oracle(self.build("test_runs_the_engine", "skipped"), ["--bin", str(self.stub)],
+                                  expected_skips={"Skipped.runTest"})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_selection_below_the_committed_minimum_fails(self):
+        build = self.build("test_runs_the_engine")
+        with mock.patch.dict(self.helper.MIN_SELECTED, {"ar68_oracle": 2}):
+            rc, out = self.run_oracle(build, ["--bin", str(self.stub)])
+            self.assertEqual(rc, 1, out)
+            self.assertIn("below the committed minimum 2", out)
+            rc, out = self.run_oracle(build, ["--bin", str(self.stub), "-k", "runs_the"])
+            self.assertEqual(rc, 0, out)
+        with mock.patch.dict(self.helper.MIN_SELECTED, {"ar68_oracle": 1}):
+            self.assertEqual(self.run_oracle(build, ["--bin", str(self.stub)])[0], 0)
+
+    def test_self_check_lists_a_test_that_never_reaches_the_engine(self):
+        rc, out = self.run_oracle(self.build("test_runs_the_engine", "test_never_runs_the_engine"),
+                                  ["--self-check"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("binary-independent: Synthetic.test_never_runs_the_engine", out)
+        self.assertNotIn("binary-independent: Synthetic.test_runs_the_engine", out)
+        rc, out = self.run_oracle(self.build("test_runs_the_engine"), ["--self-check"])
+        self.assertEqual(rc, 0, out)
+
+    def test_every_oracle_has_a_committed_minimum(self):
+        names = set()
+        for path in sorted((ROOT / "scripts").glob("rust_*_oracle.py")):
+            names.add(path.stem)
+        names |= {f"rust_deny_hook_oracle:{s}" for s in ("conformance", "deny_hook", "multi", "trajectory")}
+        self.assertEqual(set(self.helper.MIN_SELECTED), names)
+        for key, floor in self.helper.MIN_SELECTED.items():
+            self.assertTrue(isinstance(floor, int) and floor > 0, key)
