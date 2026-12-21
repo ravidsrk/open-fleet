@@ -252,5 +252,78 @@ class RustOracleHarnesses(unittest.TestCase):
                     self.assertIn("running 0 end-to-end CLI tests", buf.getvalue())
 
 
+
+class TheReleasedEngineLacksTheNewFlagsAR55(unittest.TestCase):
+    """AR-55 (#811): `floor --sarif`, `ci-check --sarif-out`, `verify --auto-nc --test-cmd` and
+    `init --floor-only` exist only in source builds newer than the one release, 1.1.1, which
+    rejects them ("unexpected argument", exit 2), and the Action downloads 1.1.1 by default."""
+
+    ACTION = ROOT / ".github" / "actions" / "open-fleet-verify" / "action.yml"
+
+    def _run_action(self, help_text, **inputs):
+        script = self.ACTION.read_text(encoding="utf-8").split("run: |\n", 1)[1]
+        script = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in script.splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            fake = Path(tmp) / "open-fleet"
+            fake.write_text("#!/bin/sh\n"
+                            f"echo \"$*\" >> '{calls}'\n"
+                            "if [ \"$2\" = --help ]; then cat <<'EOF'\n" + help_text + "\nEOF\nfi\nexit 0\n",
+                            encoding="utf-8")
+            fake.chmod(0o755)
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "OPEN_FLEET_BIN": str(fake),
+                   "OF_ACTION_PATH": str(self.ACTION.parent), "OF_ROOT_INPUT": "", "OF_REPO": ".",
+                   "OF_BASE_REF": "origin/main", "OF_SARIF_FILE": "", "OF_TEST_CMD": "", "OF_AUTO_NC": "false",
+                   "OF_AUTO_DOWNLOAD": "false", "OF_ENGINE_VERSION": "1.1.1", "OF_MANIFEST": "",
+                   "OF_CONTRACT_SOURCE": "", "OF_CONTRACT_DIGEST": "", "OF_NC_COMMAND": "", "OF_UNIT_CLASS": "",
+                   "OF_LIGHTING": "", "OF_LANE": "", "OF_PROVENANCE": "", "OF_GITHUB_REPO": "",
+                   "OF_RUN_FLOOR_GUARD": "true", "OF_RUN_DIFF_SCOPE": "true", "OF_STRICT_SCOPE": "false",
+                   "OF_FAIL_ON_RISK_LENSES": "false", "OF_EXECUTE_NC": "false", "OF_ALLOW_STATIC_NC": "false",
+                   "OF_NO_GH": "false", **inputs}
+            proc = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True, text=True,
+                                  timeout=60)
+            ran = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+            return proc, ran
+
+    def test_the_action_asks_the_engine_before_it_passes_a_flag_it_may_not_have(self):
+        old_help = "Usage: open-fleet ci-check [OPTIONS]\n      --base <BASE>\n      --skip-floor"
+        for inputs, name in (({"OF_SARIF_FILE": "x.sarif"}, "sarif-file"), ({"OF_AUTO_NC": "true"}, "auto-nc"),
+                             ({"OF_TEST_CMD": "pytest -q"}, "test-cmd")):
+            with self.subTest(input=name):
+                proc, ran = self._run_action(old_help, **inputs)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(f"::error::open-fleet-verify: input(s) {name} need an open-fleet engine newer",
+                              proc.stdout)
+                self.assertEqual(ran, ["ci-check --help"], "the gate ran on an engine that lacks the flag")
+        new_help = old_help + "\n      --sarif-out <SARIF_OUT>\n      --auto-nc\n      --test-cmd <TEST_CMD>"
+        proc, ran = self._run_action(new_help, OF_SARIF_FILE="x.sarif", OF_AUTO_NC="true", OF_TEST_CMD="pytest -q")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(ran[0], "ci-check --help")
+        self.assertIn("--sarif-out x.sarif", ran[1])
+        proc, ran = self._run_action(old_help)  # none of the three: no probe, the gate runs
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(ran), 1)
+        self.assertTrue(ran[0].startswith("ci-check --base origin/main"), ran)
+
+    def test_the_docs_say_the_new_flags_need_an_engine_newer_than_the_release(self):
+        released = (ROOT / "ENGINE_VERSION").read_text(encoding="utf-8").strip()
+        note = f"need an engine newer than {released}"
+        lines = [ln for ln in (ROOT / "docs" / "cli-and-mcp.md").read_text(encoding="utf-8").splitlines()
+                 if any(flag in ln for flag in ("--sarif", "--auto-nc", "--floor-only"))
+                 and not ln.startswith("    ")]  # the YAML example's own lines
+        self.assertTrue(lines)
+        for line in lines:
+            with self.subTest(line=line[:60]):
+                # Holds while ENGINE_VERSION names the release that lacks them (1.1.1); the release
+                # that ships them bumps ENGINE_VERSION, and these notes go with it.
+                if released == "1.1.1":
+                    self.assertIn(note, line)
+        text = self.ACTION.read_text(encoding="utf-8")
+        for name in ("sarif-file", "auto-nc", "test-cmd"):
+            described = text.split(f"  {name}:", 1)[1].split("required:", 1)[0]
+            if released == "1.1.1":
+                self.assertIn("needs an engine newer than 1.1.1", described.lower(), name)
+
+
 if __name__ == "__main__":
     unittest.main()

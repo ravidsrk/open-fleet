@@ -33,15 +33,15 @@ inputs:
     required: false
     default: "false"
   sarif-file:
-    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set
+    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet: build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: ""
   auto-nc:
-    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set
+    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet: build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: "false"
   test-cmd:
-    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set
+    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet: build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: ""
   auto-download:
@@ -217,6 +217,25 @@ runs:
           fi
         fi
         if [ -n "$OF_BIN" ]; then
+          # AR-55 (#811): sarif-file, auto-nc and test-cmd need an engine newer than the only
+          # release, 1.1.1, which rejects their flags. Ask the engine in use before passing them.
+          if [ -n "$OF_SARIF_FILE" ] || [ -n "$OF_TEST_CMD" ] || case "$OF_AUTO_NC" in 1|true|yes|on) true ;; *) false ;; esac; then
+            of_help="$("$OF_BIN" ci-check --help 2>&1 || true)"
+            missing=""
+            if [ -n "$OF_SARIF_FILE" ]; then
+              case "$of_help" in *--sarif-out*) ;; *) missing="sarif-file" ;; esac
+            fi
+            case "$OF_AUTO_NC" in
+              1|true|yes|on) case "$of_help" in *--auto-nc*) ;; *) missing="${missing:+$missing, }auto-nc" ;; esac ;;
+            esac
+            if [ -n "$OF_TEST_CMD" ]; then
+              case "$of_help" in *--test-cmd*) ;; *) missing="${missing:+$missing, }test-cmd" ;; esac
+            fi
+            if [ -n "$missing" ]; then
+              echo "::error::open-fleet-verify: input(s) $missing need an open-fleet engine newer than 1.1.1, and the engine in use does not offer them (1.1.1 is the only release so far): build the engine from source and set OPEN_FLEET_BIN, or remove the input(s)"
+              exit 2
+            fi
+          fi
           args=(ci-check --base "$OF_BASE_REF" --repo "$OF_REPO")
           case "$(_lc "$OF_RUN_FLOOR_GUARD")" in 0|false|no|off) args+=(--skip-floor) ;; esac
           case "$(_lc "$OF_RUN_DIFF_SCOPE")" in 0|false|no|off) args+=(--skip-scope) ;; esac
