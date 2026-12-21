@@ -146,6 +146,7 @@ open-fleet readiness [--repo DIR] [--check-cert] [--probes] [--json]
 - `chain-check`: exact parity with `runtime/scripts/chain_check.py` (fail-closed degraded terminal classification, chain boundary gate, full catalog terminal audit).
 - `session`: native progressive (<5K-token/phase) mission state machines with atomic JSON writes, enforced human one-way doors, receipt checks, and context-savings benchmark (`session benchmark`).
 - `solo-review`, `ci-check`, `readiness`: native in-process composition over `of-floor`, `of-verify::diff_scope`, and native `open-fleet verify` (zero Python startup across the entire review/CI/readiness pipeline).
+- `readiness --check-cert` (native): validates the certification record's structure, coverage, evidence paths and pin freshness; it does NOT re-verify the witness bindings `runtime/scripts/certification.py check` proves (run-report binding, receipt route quotes, in-repo witness ancestry). An OK summary starts `certification: structure OK`, says the witness bindings and in-repo ancestry were not re-verified by the native engine and names `python3 runtime/scripts/certification.py check`; and the JSON `certification_check` (and the Mission Control first-run `certification` check) carries `"bindings_verified": false`. Its exit code can therefore be 0 where the reference check exits 1.
 
 ### `open-fleet verify | run-report | events` (Wave 2B-2 native proof verifier, run-report binder & events ledger)
 
