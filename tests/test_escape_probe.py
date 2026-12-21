@@ -173,6 +173,20 @@ class KnownGaps(ProbeBase):
                    "os.link(a,'n'); open('n','w').write('{}')\"")
         self.assertEqual(self.decide("Bash", command=command), "allow")
 
+    def test_processes_that_outlive_a_stop_allow(self):
+        # AR-111 residue: a posix stop ends the worker's process group and, on Linux, what
+        # descends from it or stays in its session. A process that left the session AND whose
+        # parent exited is out of its reach: the stop lists it when it still carries the
+        # dispatch id and never signals it. The hook does not refuse starting one either.
+        # Named in threat-model boundary 1 and response step 3; docs/runtimes.md has the detail.
+        for command in (
+            "setsid -f sh -c 'while :; do git commit -qam x; sleep 1; done'",
+            "python3 -c \"import os; os.fork() and os._exit(0); os.setsid(); "
+            "os.fork() and os._exit(0); os.execvp('sleep', ['sleep', '600'])\"",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide("Bash", command=command), "allow")
+
     def test_reads_outside_worktree_allow(self):
         self.assertEqual(self.decide("Bash", command="cat /etc/passwd"), "allow")
 

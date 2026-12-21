@@ -12,7 +12,8 @@ handlers/orchestration/worker-*.ts):
   effective source is not transcript is an evidence failure (exit 1), because
   auto falls back to labeled terminal output and the label is not the source.
 * ``stop|abandon --dispatch … [--retry-request …]`` — scripted fencing: the
-  receipt state is printed and stop_unknown is a failure, never a claim.
+  receipt state is printed and stop_unknown is a failure, never a claim; an
+  unclean stop adds KILL_CONFIRMED=false and/or STILL_CARRYING_DISPATCH_ID=<n>.
 * ``release|retain --dispatch … [--retry-request …]`` — reclaim: release_unknown
   is the only failing state (retained/pending/already-released are settled
   answers, mirroring the handler).
@@ -262,8 +263,18 @@ def format_fence(result, unknown):
         raise Failed("fencing receipt names no state")
     if unknown is not None and state == unknown:
         raise Failed(f"the runtime reports {unknown}: unproven, inspect")
-    return [f"DISPATCH={_line(result.get('dispatchId') or 'unknown')}",
-            f"STATE={_line(state)}"]
+    lines = [f"DISPATCH={_line(result.get('dispatchId') or 'unknown')}",
+             f"STATE={_line(state)}"]
+    # An unclean stop keeps its state (the fence is recorded), so it is told apart by extra
+    # lines: a process of the worker outlived SIGKILL, or one still carries the dispatch id
+    # out of the stop's reach. A clean stop prints neither.
+    if result.get("killConfirmed") is False:
+        lines.append("KILL_CONFIRMED=false")
+    term = result.get("termination")
+    carried = term.get("stillCarryingDispatchId") if isinstance(term, dict) else None
+    if isinstance(carried, list) and carried:
+        lines.append(f"STILL_CARRYING_DISPATCH_ID={len(carried)}")
+    return lines
 
 
 def format_list(result):

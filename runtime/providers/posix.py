@@ -707,16 +707,21 @@ def _group_gone(pgid: int) -> bool:
     return live is not None and not live
 
 
-def _wait_group_gone(pgid: int, timeout_s: float) -> bool:
-    """Poll until `_group_gone(pgid)` or `timeout_s` passed; the answer at the end."""
+def _wait_until(done: Callable[[], bool], timeout_s: float) -> bool:
+    """Poll `done()` until it is true or `timeout_s` passed; the answer at the end."""
     deadline = time.time() + timeout_s
     step = 0.002
-    while not _group_gone(pgid):
+    while not done():
         if time.time() >= deadline:
             return False
         time.sleep(step)
         step = min(step * 2, 0.05)
     return True
+
+
+def _wait_group_gone(pgid: int, timeout_s: float) -> bool:
+    """Poll until `_group_gone(pgid)` or `timeout_s` passed; the answer at the end."""
+    return _wait_until(lambda: _group_gone(pgid), timeout_s)
 
 
 def _kill_group(pgid: int, grace_s: float) -> str:
@@ -744,7 +749,206 @@ def _stop_confirmed(out: dict[str, Any]) -> bool:
     """Whether a fence's teardown confirmed every signalled group gone (AR-109). An unconfirmed
     kill keeps the fence's `stopped` state, but the caller is told at the top level."""
     term = out.get("termination") or {}
-    return term.get("pidGroup") != "kill_unconfirmed" and (term.get("orphans") or {}).get("action") != "kill_unconfirmed"
+    orphans = term.get("orphans") or {}
+    return "kill_unconfirmed" not in (
+        term.get("pidGroup"), orphans.get("action"),
+        (term.get("descendants") or {}).get("action"), (orphans.get("descendants") or {}).get("action"),
+    )
+
+
+def _process_table() -> dict[int, tuple[int, int, str, str, int]] | None:
+    """{pid: (ppid, pgid, start, state, sid)} of every process that has not exited. None: no /proc.
+
+    `start` is the kernel's start time of the process: with the pid it names one process for good,
+    so a pid the kernel has handed to someone else since it was read is told apart. Zombies are
+    left out by the rule `_group_live_pids` uses.
+    """
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return None
+    table: dict[int, tuple[int, int, str, str, int]] = {}
+    for name in names:
+        try:
+            fields = Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[-1].split()
+            if fields[0] in ("Z", "X") and int(fields[17]) <= 1:
+                continue
+            table[int(name)] = (int(fields[1]), int(fields[2]), fields[19], fields[0], int(fields[3]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def _with_descendants(roots: Any, table: dict[int, tuple[int, int, str, str, int]]) -> set[int]:
+    """The pids of `roots` that are in `table`, and every process of `table` descending from one."""
+    children: dict[int, list[int]] = {}
+    for pid, row in table.items():
+        children.setdefault(row[0], []).append(pid)
+    seen: set[int] = set()
+    stack = [pid for pid in roots if pid in table]
+    while stack:
+        pid = stack.pop()
+        if pid not in seen:
+            seen.add(pid)
+            stack.extend(children.get(pid, ()))
+    return seen
+
+
+def _left_group(
+    pgid: int, roots: tuple[Path, ...], table: dict[int, tuple[int, int, str, str, int]] | None = None
+) -> dict[int, str]:
+    """{pid: start} of the running processes that are the worker's but not in its group `pgid`, so
+    `killpg` never reaches them.
+
+    `timeout` puts its command in a group of its own, `setsid` and a job-control shell start a new
+    session or group, and a harness may start every tool command in a session of its own: each
+    kept writing after the stop said `terminated`. Two things make a process the worker's here:
+    it descends from a member of the group, or it is still in the session the group's members are
+    in (the monitor leads a session of its own, so nothing else is ever in it). The members are
+    the ones proven to be this worker's (cwd under `roots`, the dispatch's worktree or lane, as
+    `_group_members_under` reads it), so a group id the kernel handed to someone else names
+    nothing. This process and its own children are never named. Empty without /proc. A process
+    that left the session AND whose parent exited (a daemon, `setsid -f`) is not found: it
+    descends from pid 1 now.
+    """
+    table = _process_table() if table is None else table
+    members = _group_members_under(pgid, roots) if table and roots else None
+    members = [pid for pid in members or () if pid in table]
+    if not table or not members:
+        return {}
+    # The session counts only when it is the one this group's leader leads (the monitor's own).
+    led = any(table[pid][4] == pgid for pid in members)
+    own = [pid for pid, row in table.items() if led and row[4] == pgid]
+    mine = _with_descendants([os.getpid()], table)
+    return {
+        pid: table[pid][2]
+        for pid in _with_descendants([*members, *own], table)
+        if table[pid][1] != pgid and pid not in mine
+    }
+
+
+def _signal_process(pid: int, start: str, sig: int) -> bool:
+    """Send `sig` to `pid` if it is still the process that started at `start`. Whether it was sent."""
+    try:
+        same = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[19] == start
+    except (OSError, IndexError):
+        return False
+    if not same:
+        return False
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        return False
+    return True
+
+
+def _end_processes(found: dict[int, str], term_deadline: float) -> dict[str, Any]:
+    """End `found` ({pid: start}, already sent SIGTERM) and whatever descends from them.
+
+    They get until `term_deadline` to exit; what is left is then stopped (SIGSTOP), SIGKILLed and
+    waited for, for at most `KILL_CONFIRM_S`, through the same `_wait_until` the group's stop uses.
+    A process is known by pid and start time, and a child is recorded while its parent still
+    lives, so one whose parent has exited since is still ended. Stopping first matters: a stopped
+    process forks nothing, so once a scan finds nobody new, nobody is missed. A process that was
+    stopped but could not be sent SIGKILL is continued (SIGCONT), so no stop is left behind.
+    `action` is `terminated` when none is left running, `kill_unconfirmed` with the `survivors`
+    otherwise.
+    """
+    first = sorted(found)
+
+    def left() -> dict[int, str]:
+        table = _process_table() or {}
+        same = [pid for pid, start in found.items() if pid in table and table[pid][2] == start]
+        mine = _with_descendants([os.getpid()], table)
+        now = {pid: table[pid][2] for pid in _with_descendants(same, table) if pid not in mine}
+        found.update(now)
+        return now
+
+    def stopped(pids: list[int]) -> bool:
+        table = _process_table() or {}
+        return all(table.get(pid, (0, 0, "", "T"))[3] in ("T", "t") for pid in pids)
+
+    _wait_until(lambda: not left(), max(0.0, term_deadline - time.time()))
+    live = left()
+    if live:
+        tried: set[int] = set()
+        frozen: dict[int, str] = {}
+        killed: set[int] = set()
+        while fresh := [pid for pid in live if pid not in tried]:
+            tried.update(fresh)
+            sent = {pid: live[pid] for pid in fresh if _signal_process(pid, live[pid], signal.SIGSTOP)}
+            frozen.update(sent)
+            _wait_until(lambda pids=list(sent): stopped(pids), 0.5)
+            live = left()
+
+        def kill_left() -> bool:
+            nonlocal live
+            live = left()
+            killed.update(pid for pid, start in live.items() if _signal_process(pid, start, signal.SIGKILL))
+            return not live
+
+        _wait_until(kill_left, KILL_CONFIRM_S)
+        for pid, start in frozen.items():
+            if pid not in killed:
+                _signal_process(pid, start, signal.SIGCONT)
+    out: dict[str, Any] = {"pids": first, "action": "kill_unconfirmed" if live else "terminated"}
+    if live:
+        out["survivors"] = sorted(live)
+    return out
+
+
+def _stop_group_and_descendants(pgid: int, grace_s: float, roots: tuple[Path, ...]) -> dict[str, Any]:
+    """`_kill_group(pgid)`, and the same end for the worker's descendants that left the group.
+
+    `{"pidGroup": ...}` as `_kill_group` reports it, plus `descendants` (`_end_processes`) when any
+    were found. They are read BEFORE the group is signalled, while the worker's own processes
+    still parent them, and get SIGTERM with the group and the same grace.
+    """
+    strays = _left_group(pgid, roots)
+    for pid, start in strays.items():
+        _signal_process(pid, start, signal.SIGTERM)
+    term_deadline = time.time() + grace_s
+    out: dict[str, Any] = {"pidGroup": _kill_group(pgid, grace_s)}
+    if strays:
+        out["descendants"] = _end_processes(strays, term_deadline)
+    return out
+
+
+# The names under which a worker's environment carries its dispatch id (worker_start sets all four).
+DISPATCH_ID_ENV = ("OPEN_FLEET_DISPATCH_ID", "ORCA_DISPATCH_ID", "OPEN_FLEET_WORKER_ID", "ORCA_WORKER_ID")
+
+
+def _dispatch_processes(dispatch_id: str) -> list[dict[str, Any]] | None:
+    """Running processes whose environment names `dispatch_id` as their own. None: no /proc.
+
+    Every process a worker starts inherits its dispatch id, wherever it goes afterwards: a daemon
+    that left the worker's group, session and process tree still carries it. This only FINDS them
+    (a stop reports them, it does not signal them: such a process may be a daemon others have come
+    to share, e.g. a tmux server the worker started). It cannot see a process that emptied its
+    environment, one that is not this user's, or one whose environment the kernel will not show.
+    This process, its ancestors and its children are never listed.
+    """
+    table = _process_table()
+    if table is None:
+        return None
+    skip = _with_descendants([os.getpid()], table)
+    pid = os.getpid()
+    while pid in table and pid > 1:
+        skip.add(pid)
+        pid = table[pid][0]
+    wanted = {f"{name}={dispatch_id}".encode() for name in DISPATCH_ID_ENV}
+    out: list[dict[str, Any]] = []
+    for pid in sorted(table):
+        if pid in skip:
+            continue
+        try:
+            if not wanted.intersection(Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")):
+                continue
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            continue
+        out.append({"pid": pid, "pgid": table[pid][1], "command": command[:120]})
+    return out
 
 
 def _cwd_under(cwd: str, wanted: list[str]) -> bool:
@@ -3287,8 +3491,12 @@ if {repr(self.backend)} == "cmux":
         container: str | None = None,
         lane_dir: str | None = None,
         grace_s: float = 3.0,
+        roots: tuple[str | None, ...] = (),
     ) -> dict[str, Any]:
         """Stop a worker for real: container, process group (SIGTERM → SIGKILL), mux session.
+
+        With `roots` (the dispatch's worktree and lane) the worker's descendants that left its
+        group are ended too (`_left_group`); without them only the group is signalled.
 
         A sandboxed worker's commits exist only in its private git dir until the host-side
         monitor runs `sync_sandbox_git` after `docker run` returns. So the agent (container)
@@ -3321,7 +3529,7 @@ if {repr(self.backend)} == "cmux":
                 except (OSError, ValueError):
                     report["sandboxSync"] = {"error": "monitor did not report a finished sync"}
         if pid and pid > 0:
-            report["pidGroup"] = _kill_group(int(pid), grace_s)
+            report.update(_stop_group_and_descendants(int(pid), grace_s, tuple(Path(p) for p in roots if p)))
             if report["pidGroup"] == "kill_unconfirmed":
                 report["survivors"] = _group_live_pids(int(pid)) or []
         if backend == "tmux" and handle:
@@ -3415,10 +3623,12 @@ if {repr(self.backend)} == "cmux":
             return None  # gone, or not ours to signal
         # None (no /proc, ps or lsof) or [] (no member works in this worktree or lane): not provably this
         # worker's group, so it is left alone and nothing is reported.
-        members = _group_members_under(pgid, tuple(Path(p) for p in (r["worktree"], r["lane_dir"]) if p))
+        roots = tuple(Path(p) for p in (r["worktree"], r["lane_dir"]) if p)
+        members = _group_members_under(pgid, roots)
         if not members:
             return None
-        out: dict[str, Any] = {"pgid": pgid, "members": members, "action": _kill_group(pgid, grace_s)}
+        stopped = _stop_group_and_descendants(pgid, grace_s, roots)
+        out: dict[str, Any] = {"pgid": pgid, "members": members, "action": stopped.pop("pidGroup"), **stopped}
         if out["action"] == "kill_unconfirmed":
             out["survivors"] = _group_live_pids(pgid) or []
         if r["lane_dir"]:
@@ -3718,17 +3928,27 @@ if {repr(self.backend)} == "cmux":
                     container=container,
                     # A gate closed before any claim: no monitor ran or can, so no sync is coming (#597).
                     lane_dir=None if never_ran else r["lane_dir"],
+                    roots=(r["worktree"], r["lane_dir"]),
                 )
                 if never_ran:
                     out["termination"]["gate"] = "closed"
+            if verb != "retain" and self.runner is None:
+                # What left the worker's process tree is out of the stop's reach: name what still
+                # carries its id (reported, never signalled: see _dispatch_processes).
+                left = _dispatch_processes(dispatch_id)
+                if left:
+                    out["termination"]["stillCarryingDispatchId"] = left
+                    if r["lane_dir"]:
+                        with contextlib.suppress(OSError), open(Path(r["lane_dir"]) / "events.jsonl", "a", encoding="utf-8") as fh:
+                            fh.write(json.dumps({"type": "dispatch_id_still_carried", "dispatchId": dispatch_id, "processes": left}) + "\n")
             if verb != "retain" and not _stop_confirmed(out):
                 # AR-109: the state stays `stopped` (the fence is recorded and the gate closed),
                 # but a member of the killed group was still alive at the confirmation bound, so
                 # nothing may read this as a clean stop or reuse the worktree on it.
                 out["killConfirmed"] = False
                 out["warning"] = (
-                    f"a member of the stopped worker's process group was still alive {KILL_CONFIRM_S:g} s "
-                    "after SIGKILL (termination.survivors): the worker may still change its worktree; "
+                    f"a process of the stopped worker was still alive {KILL_CONFIRM_S:g} s after SIGKILL "
+                    "(the `survivors` under termination): the worker may still change its worktree; "
                     "do not salvage, remove or respawn into it until those pids are gone"
                 )
             self.state.save_request(retry_request, method, "completed", out, payload_sha)

@@ -239,6 +239,25 @@ class TestFencing(unittest.TestCase):
             self.m.format_fence({"dispatchId": "d", "state": "stop_unknown"},
                                 unknown="stop_unknown")
 
+    def test_an_unclean_stop_is_told_apart_from_a_clean_one(self):
+        clean = self.m.format_fence({"dispatchId": "d", "state": "stopped",
+                                     "termination": {"pidGroup": "terminated"}},
+                                    unknown="stop_unknown")
+        self.assertEqual(clean, ["DISPATCH=d", "STATE=stopped"])
+        unconfirmed = self.m.format_fence(
+            {"dispatchId": "d", "state": "stopped", "killConfirmed": False,
+             "termination": {"pidGroup": "kill_unconfirmed", "survivors": [7]}},
+            unknown="stop_unknown")
+        self.assertIn("KILL_CONFIRMED=false", unconfirmed)
+        self.assertIn("STATE=stopped", unconfirmed)
+        carried = self.m.format_fence(
+            {"dispatchId": "d", "state": "stopped",
+             "termination": {"pidGroup": "terminated",
+                             "stillCarryingDispatchId": [{"pid": 9}, {"pid": 10}]}},
+            unknown="stop_unknown")
+        self.assertIn("STILL_CARRYING_DISPATCH_ID=2", carried)
+        self.assertNotIn("KILL_CONFIRMED=false", carried)
+
     def test_release_unknown_is_a_failure(self):
         with self.assertRaises(self.m.Failed):
             self.m.format_fence({"dispatchId": "d", "state": "release_unknown"},
