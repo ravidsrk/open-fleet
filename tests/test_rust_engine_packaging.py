@@ -741,3 +741,31 @@ class TheOracleHarnessHasAFloorAndShowsSkipsAR68(unittest.TestCase):
         self.assertEqual(set(self.helper.MIN_SELECTED), names)
         for key, floor in self.helper.MIN_SELECTED.items():
             self.assertTrue(isinstance(floor, int) and floor > 0, key)
+
+    def test_a_self_check_that_built_no_test_fails(self):
+        """#811 AR-68 follow-up: a build that returned nothing, or an empty suite, left
+        `--self-check` printing "0 selected tests pass" and exiting 0, having examined nothing."""
+        rc, out = self.run_oracle(lambda binary, suite, args: None, ["--self-check"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("built no test against a stub engine", out)
+        rc, out = self.run_oracle(self.build(), ["--self-check"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("built no test against a stub engine", out)
+        with self.assertRaises(self.helper.SelfCheckBuiltNothing):
+            self.helper.stub_survivors(lambda binary, suite, args: None, argparse.Namespace(pattern=None))
+
+    def test_the_floor_oracle_builds_its_selection_against_a_stub_under_self_check(self):
+        """#811 AR-68 follow-up: the floor oracle's build answered a failed `floor --help` probe
+        with None, which every stub engine fails, so its self-check examined 0 of its tests."""
+        oracle = self._load(ROOT / "scripts" / "rust_floor_oracle.py")
+        self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+        self.addCleanup(setattr, subprocess, "run", subprocess.run)
+        suite = unittest.TestSuite()
+        with contextlib.redirect_stderr(io.StringIO()):
+            built = oracle._build(self.stub, suite, argparse.Namespace(pattern=None, self_check=True))
+        self.assertIsNotNone(built)
+        self.assertGreaterEqual(built, self.helper.MIN_SELECTED["rust_floor_oracle"])
+        self.assertEqual(suite.countTestCases(), built)
+        suite = unittest.TestSuite()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(oracle._build(self.stub, suite, argparse.Namespace(pattern=None, self_check=False)))

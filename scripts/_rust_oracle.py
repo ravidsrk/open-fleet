@@ -110,6 +110,11 @@ class _PassRecorder(unittest.TestResult):
         self.passed.add(".".join(test.id().split(".")[-2:]))
 
 
+class SelfCheckBuiltNothing(RuntimeError):
+    """The oracle's build returned no suite, or an empty one, against a stub engine (#811 AR-68):
+    a self-check that examined no test has nothing to report and is not a pass."""
+
+
 def stub_survivors(build_suite, args):
     """The selected tests that pass against a binary that always exits 0 AND against one that
     always exits 2 (#811 AR-65), less those the oracle declared `ONE_SIDED`. Such a test is no
@@ -128,7 +133,10 @@ def stub_survivors(build_suite, args):
                 result = _PassRecorder()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     suite = unittest.TestSuite()
-                    build_suite(stub, suite, args)
+                    if build_suite(stub, suite, args) is None or suite.countTestCases() == 0:
+                        raise SelfCheckBuiltNothing(
+                            "the oracle built no test against a stub engine: a self-check that "
+                            "examined nothing is not a pass")
                     suite.run(result)
             finally:
                 subprocess.run, subprocess.Popen = saved_run, saved_popen
@@ -186,7 +194,11 @@ def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=T
     args = ap.parse_args(argv)
 
     if args.self_check:
-        survivors = stub_survivors(build_suite, args)
+        try:
+            survivors = stub_survivors(build_suite, args)
+        except SelfCheckBuiltNothing as exc:
+            print(f"{name}: self-check: {exc}")
+            return 2
         for qual in survivors:
             print(f"  binary-independent: {qual}")
         print(f"{name}: self-check: {len(survivors)} selected tests pass against a binary that "
