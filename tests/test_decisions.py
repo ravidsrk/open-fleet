@@ -705,6 +705,50 @@ class TestCheckSinceIsACalendarDateAR78(DecisionsBase):
         self.assertIn("1 record(s) valid", r.stdout)
 
 
+class TestLedgerOptionsAfterTheSubcommandAR79(DecisionsBase):
+    """#811 AR-79: `--file`, `--doors` and `--pin-ref` were read only before the subcommand, so
+    `decisions.py append --file X ...` exited 2 ("unrecognized arguments") where the native engine
+    appended. Both orders are read now; given in both places, the one after the subcommand wins.
+    Each call is a `subprocess.run` of the script, so the decisions parity oracle runs these
+    against the native engine too."""
+
+    def test_the_file_option_is_read_after_the_subcommand(self):
+        def run(*args):
+            return subprocess.run([sys.executable, str(DECISIONS), *args],
+                                  capture_output=True, text=True)
+
+        r = run("append", "--file", str(self.log), "--id", "lens-tally:security",
+                "--class", "mechanical", "--answer", "0", "--why", "no findings")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(" · lens-tally:security · mechanical · 0 · no findings", self.log.read_text())
+        r = run("active", "--file", str(self.log), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["id"] for d in json.loads(r.stdout)], ["lens-tally:security"])
+        r = run("check", "--file", str(self.log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 record(s) valid", r.stdout)
+        decoy = Path(self.tmp) / "other" / "DECISIONS.md"
+        r = run("--file", str(decoy), "active", "--file", str(self.log), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["id"] for d in json.loads(r.stdout)], ["lens-tally:security"])
+        self.assertFalse(decoy.exists())
+
+    def test_the_doors_and_pin_ref_options_are_read_after_the_subcommand(self):
+        def run(*args):
+            return subprocess.run([sys.executable, str(DECISIONS), *args],
+                                  capture_output=True, text=True)
+
+        doors = Path(self.tmp) / "doors.json"
+        doors.write_text(json.dumps({"doors": [{"id": "deploy", "keywords": ["frobnicate widgets"]}]}),
+                         encoding="utf-8")
+        r = run("append", "--file", str(self.log), "--doors", str(doors), "--id", "g-1",
+                "--class", "taste", "--answer", "yes", "--why", "frobnicate widgets today")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(self.log.exists())
+        r = run("check", "--file", str(self.log), "--pin-ref", "refs/remotes/origin/none")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+
 class TestScriptShape(unittest.TestCase):
     def test_executable_and_shebanged(self):
         self.assertTrue(os.access(DECISIONS, os.X_OK))
