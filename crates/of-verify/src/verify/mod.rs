@@ -3603,10 +3603,16 @@ pub struct AutoNcArgs {
 
 fn is_doc_only_path(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    // `.txt` is also worn by dependency and build manifests (requirements*.txt, constraints*.txt,
+    // CMakeLists.txt): it is doc-only on the report-only rule's terms (AR-06), so a PR that edits
+    // one is not skipped as docs (AR-30, #811). Test paths never reach here.
+    if fname.ends_with(".txt") && fname != "license.txt" {
+        return is_report_prose(path);
+    }
     if low.starts_with("docs/") || low.starts_with("changelog.d/") {
         return true;
     }
-    let fname = low.rsplit('/').next().unwrap_or(&low);
     if matches!(
         fname,
         "license"
@@ -3957,6 +3963,25 @@ pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
     (code, payload)
 }
 
+/// The last line `verify --auto-nc` prints. A `skipped_*` status exits 0 but ran no control, so
+/// it says SKIPPED with its reason, never OK (AR-30, #811).
+fn auto_nc_verdict(code: i32, payload: &Value) -> String {
+    if code != 0 {
+        return "verify --auto-nc: FAILED — negative control did not prove the change".to_string();
+    }
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ok");
+    match status.strip_prefix("skipped_") {
+        Some(reason) => format!(
+            "verify --auto-nc: SKIPPED ({}): no control was executed",
+            reason.replace('_', " ")
+        ),
+        None => format!("verify --auto-nc: OK ({status})"),
+    }
+}
+
 fn run_auto_nc_cli(raw: &[OsString]) -> i32 {
     let mut args = AutoNcArgs {
         head: "HEAD".to_string(),
@@ -4044,13 +4069,9 @@ fn run_auto_nc_cli(raw: &[OsString]) -> i32 {
         }
     }
     if code == 0 {
-        let status = payload
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("ok");
-        println!("verify --auto-nc: OK ({status})");
+        println!("{}", auto_nc_verdict(code, &payload));
     } else {
-        eprintln!("verify --auto-nc: FAILED — negative control did not prove the change");
+        eprintln!("{}", auto_nc_verdict(code, &payload));
     }
     code
 }
@@ -4110,6 +4131,45 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar30_auto_nc_counts_txt_manifests_as_production() {
+        for code in [
+            "requirements.txt",
+            "requirements-dev.txt",
+            "constraints.txt",
+            "CMakeLists.txt",
+            "src/CMakeLists.txt",
+            "docs/requirements.txt",
+            "notes.txt",
+        ] {
+            assert!(!is_doc_only_path(code), "{code} must count as production");
+        }
+        for doc in [
+            "docs/notes.txt",
+            "LICENSE.txt",
+            "README.md",
+            "docs/guide.md",
+            "logo.png",
+        ] {
+            assert!(is_doc_only_path(doc), "{doc} stays doc-only");
+        }
+    }
+
+    #[test]
+    fn ar30_a_skipped_auto_nc_says_no_control_ran() {
+        let skipped = json!({"ok": true, "status": "skipped_no_production_diff"});
+        assert_eq!(
+            auto_nc_verdict(0, &skipped),
+            "verify --auto-nc: SKIPPED (no production diff): no control was executed"
+        );
+        let killed = json!({"ok": true, "status": "ok"});
+        assert_eq!(auto_nc_verdict(0, &killed), "verify --auto-nc: OK (ok)");
+        assert_eq!(
+            auto_nc_verdict(2, &json!({"ok": false, "status": "failed"})),
+            "verify --auto-nc: FAILED — negative control did not prove the change"
+        );
+    }
 
     #[test]
     fn ar06_report_prose_excludes_code_wearing_a_txt_suffix() {
