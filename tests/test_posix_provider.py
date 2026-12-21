@@ -1158,12 +1158,19 @@ class TestTmuxWorkerLifecycle(PosixRealProcessBase):
         if not self.has_tmux:
             return
         got = Path(self.tmp.name) / "got.txt"
-        reader = f"IFS= read -r line; printf '%s' \"$line\" > {shlex.quote(str(got))}"
+        # The reader writes a side file and renames it: `got` appears only once it holds the line,
+        # so a poll can never read it between the redirection's open and the write (AR-128).
+        q = shlex.quote(str(got))
+        reader = f"IFS= read -r line; printf '%s' \"$line\" > {q}.part && mv {q}.part {q}"
         handle = self.prov.terminal_create(worktree="current", title="reader", command=reader)["terminal"]["handle"]
         sent = self.prov.dispatch(["terminal", "send", "--terminal", handle, "--text=-R"])
         self.assertTrue(sent["send"]["accepted"])
         self.assertTrue(_wait_for(got.is_file), "the reader never got a line")
         self.assertEqual(got.read_text(encoding="utf-8"), "-R", "the payload was eaten as a tmux flag")
+        # The terminal's monitor writes its final state after the reader exits: wait for it, so the
+        # temporary directory is not removed under it (AR-128).
+        self.assertTrue(_wait_for(lambda: self.prov.terminal_show(handle)["terminal"]["state"] == "exited"),
+                        "the reader's terminal never exited")
 
     def test_a_server_the_spawn_starts_never_hands_one_workers_launch_env_to_the_next(self):
         """The first spawn into NO server starts one, and that client's env becomes the server's
