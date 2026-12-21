@@ -38,6 +38,9 @@ assertion-removed    a REMOVED line carrying ``assert``, ``expect(``, ``should``
                      rename or move under ``--no-renames``): then each assertion not
                      re-added in a test path is charged to the destination
 threshold-lowered    a numbered row of the constraints file whose number went DOWN,
+                     or loosened without going down: a number that was exactly 0
+                     and is not now (outside a floor cue), or a number under a
+                     ceiling cue (``<=``, ``at most``, ``max``) that went UP,
                      matched in order by the row/bullet key left of the first ``|``
                      or ``:`` -- a numbered row deleted, re-keyed (``D1`` -> ``D1b``)
                      or with its number worded away is the same move
@@ -635,6 +638,94 @@ def shape_key(text):
 
 
 def lowering(before_text, after_text):
+    """How `after_text` lowers `before_text` (same-key constraints lines), or None: a number that
+    went down (`_value_lowering`), else a tolerance or ceiling that went up (`_loosening`)."""
+    return _value_lowering(before_text, after_text) or _loosening(before_text, after_text)
+
+
+# A floor cue (the number is a minimum; the native engine's `floor_cue_re`), and the direction
+# cues the native engine reads a ceiling from (`dir_cue_re`, `label_dir_re`) (#811 AR-10).
+_FLOOR_CUE = re.compile(r">=|≥|\b(?:min|minimum|at\s+least|floor|lower\s+bound|"
+                        r"no\s+(?:less|lower|fewer)\s+than)\b", re.IGNORECASE)
+_DIR_CUE = re.compile(r"(<=|≤|<|>=|≥|>|\b(?:max|maximum|at\s+most|under|below|ceiling|upper\s+bound|"
+                      r"no\s+(?:more|greater|higher)\s+than|min|minimum|at\s+least|above|over|floor|"
+                      r"lower\s+bound|no\s+(?:less|lower|fewer)\s+than)\b)", re.IGNORECASE)
+_LABEL_DIR = re.compile(r"(<=|≤|<|>=|≥|>|\b(?:max|maximum|at\s+most|ceiling|upper\s+bound|min|minimum|"
+                        r"at\s+least|floor|lower\s+bound)\b)", re.IGNORECASE)
+
+
+def _last_direction(text, cue_re):
+    """True (ceiling), False (floor) or None: the direction of the last cue in `text`, an arrow
+    (`->`, `<-`) not counted -- the native engine's `last_direction_in`."""
+    found = None
+    for m in cue_re.finditer(text):
+        tok = m.group(0)
+        if (tok == ">" and text[:m.start()].endswith("-")) or (
+                tok == "<" and text[m.end():].startswith("-")):
+            continue
+        low = tok.lower()
+        found = low in ("<=", "≤", "<", "max", "maximum", "ceiling", "under", "below") or (
+            low.startswith(("at most", "upper", "no more", "no greater", "no higher")))
+    return found
+
+
+def _directed_numbers(cell, ceiling_default):
+    """[(value, unit, is_ceiling)] for the numbers of `cell`: a number is under a ceiling when the
+    last direction cue before it is a ceiling cue, else the row's default (native parity)."""
+    folded = _NOT_A_THRESHOLD.sub(" ", unicodedata.normalize("NFKC", cell))
+    out, prev_end, ceiling = [], 0, ceiling_default
+    for m in _NUMBER_UNIT.finditer(folded):
+        direction = _last_direction(folded[prev_end:m.start()], _DIR_CUE)
+        if direction is not None:
+            ceiling = direction
+        out.append((float(m.group(1)), (m.group(2) or "").lower(), ceiling))
+        prev_end = m.end()
+    return out
+
+
+def _loosening(before_text, after_text):
+    """A loosening `_value_lowering` cannot see, since no number went down (#811 AR-10): a number
+    that was exactly 0 and is now not (`0 failures` -> `9 failures`), outside a floor cue; or a
+    number under a ceiling cue (`at most 3` -> `at most 30`) that went up. Cell by cell."""
+    b_cells, a_cells = cells(before_text), cells(after_text)
+    for i, bcell in enumerate(b_cells):
+        acell = a_cells[i] if i < len(a_cells) else ""
+        if not (_FLOOR_CUE.search(bcell) or _FLOOR_CUE.search(acell)):
+            before, after = numbers(bcell), numbers(acell)
+            fresh = list(after)
+            for value in before:
+                if value in fresh:
+                    fresh.remove(value)
+            if after.count(0.0) < before.count(0.0):
+                raised = [v for v in fresh if v != 0]
+                if raised:
+                    return f"0 -> {raised[0]:g}"
+        default = bool(_last_direction(" ".join(b_cells[:i]), _LABEL_DIR)) if len(b_cells) > 1 else False
+        b_dir, a_dir = _directed_numbers(bcell, default), _directed_numbers(acell, default)
+        if len(b_dir) == len(a_dir):
+            for (old, _u, ceiling), (new, _v, _c) in zip(b_dir, a_dir, strict=True):
+                if ceiling and new > old:
+                    return f"{old:g} -> {new:g}"
+            continue
+        a_units = [(v, u) for v, u, _c in a_dir]
+        fresh = list(a_units)
+        gone = []
+        for old, unit, ceiling in b_dir:
+            if (old, unit) in fresh:
+                fresh.remove((old, unit))
+            else:
+                gone.append((old, unit, ceiling))
+        for old, unit, ceiling in gone:
+            if not ceiling:
+                continue
+            candidates = [v for v, u in fresh if u == unit] or [v for v, _ in fresh]
+            raised = [v for v in candidates if v > old]
+            if raised:
+                return f"{old:g} -> {min(raised):g}"
+    return None
+
+
+def _value_lowering(before_text, after_text):
     """How `after_text` lowers `before_text` (same-key constraints lines), or None.
 
     Cell by cell for table rows (2026-10-26 review): compared as one flat list of numbers, a
