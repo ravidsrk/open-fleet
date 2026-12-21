@@ -1211,6 +1211,16 @@ class TestRecordIntegrity(Base):
                 self.assertNotIn("Traceback", proc.stderr)
                 self.assertEqual(self.log.read_text(encoding="utf-8"), text)
 
+    def test_a_leap_second_or_year_zero_observed_at_is_refused(self):
+        # AR-50 (#811): the shared timestamp rule now refuses second 60 and year 0000 in both
+        # engines; the native one read both, and the reference one refused them.
+        for ts in ("2026-06-30T23:59:60Z", "0000-01-01T00:00:00Z"):
+            with self.subTest(ts=ts):
+                proc = self.cli("emit", "--kind", "run.start", *self.BIND, "--source-ref", "x",
+                                "--observed-at", ts, "--data", '{"coordinator": "c1"}')
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse(self.log.exists())
+
 
 class TestCheckAgainstARunReport(Base):
     def report_file(self, rows):

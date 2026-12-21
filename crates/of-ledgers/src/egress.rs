@@ -397,6 +397,14 @@ pub fn valid_ts(value: &str) -> Result<(), String> {
     }
     DateTime::parse_from_rfc3339(value)
         .map_err(|_| format!("ts must be ISO-8601 like 2026-01-02T03:04:05Z, got {value:?}"))?;
+    // chrono reads second 60 (a leap second) and year 0000; Python's `datetime.fromisoformat`
+    // refuses both, so the reference engine would call such a receipt TAMPER (AR-50, #811).
+    // The pattern above fixes the layout, so the year is bytes 0..4 and the second 17..19.
+    if value.get(0..4) == Some("0000") || value.get(17..19) == Some("60") {
+        return Err(format!(
+            "ts must be ISO-8601 like 2026-01-02T03:04:05Z, got {value:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -1830,5 +1838,26 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&ledger).expect("read"), bad);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_ts_refuses_a_leap_second_and_year_zero_like_python() {
+        // AR-50 (#811): chrono reads both; Python's fromisoformat refuses both.
+        for ts in [
+            "2026-06-30T23:59:60Z",
+            "2026-06-30T23:59:60+00:00",
+            "2026-01-01T00:00:60.5Z",
+            "0000-01-01T00:00:00Z",
+            "0000-12-31T23:59:59+05:00",
+        ] {
+            assert!(valid_ts(ts).is_err(), "{ts} must be refused");
+        }
+        for ts in [
+            "2026-06-30T23:59:59Z",
+            "0001-01-01T00:00:00Z",
+            "9999-12-31T23:59:59.999999999+00:00",
+        ] {
+            assert!(valid_ts(ts).is_ok(), "{ts} must be accepted");
+        }
     }
 }
