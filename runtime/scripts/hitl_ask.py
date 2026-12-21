@@ -17,7 +17,9 @@ to ORCA_TERMINAL_HANDLE and refuses a disagreement (identity claim).
 
 Answers print VERBATIM on stdout (the template captures them); timeouts exit
 1 with HITL_RESUME=<id> and the rerun command on stderr, so a timed-out
-question is resumed, never lost or re-asked. Argv is a list, never shell.
+question is resumed, never lost or re-asked; a cancelled or connection-lost ask
+that names its message id prints the same HITL_RESUME=<id> line (with
+HITL_ASK_TIMEOUT=no and the reason) before its FAILED line. Argv is a list, never shell.
 
 Exit: 0 answered · 1 timeout/runtime/receipt failure · 2 usage.
 """
@@ -165,7 +167,18 @@ def main(argv=None, env=None):
                   + (f": hitl_ask.py --resume {mid}" if mid != "none" else ""),
                   file=sys.stderr)
             return EXIT_FAILED
-        raise Failed("ask answered null without timing out")
+        mid = result.get("messageId")
+        reason = ("the connection was lost" if result.get("connectionLost") is True
+                  else "it was cancelled" if result.get("cancelled") is True
+                  else "it answered null without timing out")
+        if isinstance(mid, str) and mid.strip():
+            # A cancelled or connection-lost ask is still addressable: the resume id keeps it from
+            # being lost or re-asked. No answer is printed: nothing here stands in for the human
+            # (AR-119, #811).
+            print(f"hitl_ask: HITL_ASK_TIMEOUT=no HITL_RESUME={mid} — the ask ended without an "
+                  f"answer because {reason}; resume it, do not re-ask it: hitl_ask.py --resume {mid}",
+                  file=sys.stderr)
+        raise Failed(f"ask ended without an answer because {reason}")
     except Refused as exc:
         print(f"hitl_ask: REFUSED: {exc}", file=sys.stderr)
         return EXIT_REFUSED

@@ -1700,7 +1700,7 @@ Exits: 0 done · 1 durable ask failed or timed out, or an answer held a line bre
 ## `hitl_ask.py`
 
 Durable `orchestration ask` for the hitl loop: ask once, resume by id, never
-re-ask. Source `runtime/scripts/hitl_ask.py:1-23`; behavior pinned by
+re-ask. Source `runtime/scripts/hitl_ask.py:1-25`; behavior pinned by
 `tests/test_hitl_ask.py`.
 
 Usage: `hitl_ask.py (--question TEXT | --resume MSG_ID) [--to RUN] [--run RUN] [--options CSV] [--timeout-ms MS] [--from SENDER] [--retry-request ID]`
@@ -1713,7 +1713,10 @@ an env fallback (`HITL_RESUME`, `HITL_ASK_TIMEOUT_MS`, `HITL_ASK_OPTIONS`,
 `ORCA_TERMINAL_HANDLE` and refuses disagreement.
 
 Answers print verbatim on stdout for the template to capture; a timeout exits 1 with
-`HITL_RESUME=<id>` and the rerun command on stderr.
+`HITL_RESUME=<id>` and the rerun command on stderr. A cancelled or connection-lost ask that names its message
+id exits 1 the same way: `HITL_ASK_TIMEOUT=no HITL_RESUME=<id>`, the reason and the rerun command,
+then its `FAILED` line; only a receipt with no id prints `FAILED` alone. No answer is ever printed
+for it.
 
 Exits: 0 answered · 1 timeout/runtime/receipt failure · 2 usage.
 
