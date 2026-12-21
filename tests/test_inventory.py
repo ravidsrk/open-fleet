@@ -7,6 +7,7 @@ silently skip the next report. The exit-2 case matters most: an inventory whose
 paths have all moved verified nothing, and "nothing verified" must not read as
 "all verified".
 """
+import errno
 import hashlib
 import os
 import shutil
@@ -810,6 +811,72 @@ class InventoryFenceAndSymlinkHardening(unittest.TestCase):
             self.assertIsNone(self.inv.resolve("escape.txt", report, repo))
             self.assertIsNone(self.inv.resolve("alias.txt", report, repo))
             self.assertIsNone(self.inv.resolve("symdir/secret.txt", report, repo))
+
+
+class GitThatWouldBlockIsBounded(InventoryBase):
+    """#811 AR-75: a FIFO where git reads its config blocked every git call `check --at` made, so
+    the check never returned. It is now refused before git runs (exit 2, could-not-run), and a
+    FIFO the up-front check cannot see is bounded by GIT_TIMEOUT: the pin reads as absent."""
+
+    def _repo(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("commit", "-q", "--allow-empty", "-m", "x")):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c",
+                            "user.email=t@example.invalid", *args], check=True,
+                           capture_output=True)
+        return repo
+
+    def setUp(self):
+        super().setUp()
+        self.fifos = []
+
+    def tearDown(self):
+        # A git still blocked opening a FIFO (the defect) is let go before the tree goes, so no
+        # process outlives the test.
+        for path in self.fifos:
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as err:
+                if err.errno not in (errno.ENXIO, errno.ENOENT):  # no reader left, or no FIFO
+                    raise
+        super().tearDown()
+
+    def _fifo(self, path):
+        path.unlink()
+        os.mkfifo(path)
+        self.fifos.append(path)
+
+    @staticmethod
+    def _in_process(code, repo):
+        # The reference module's own functions, in a child bounded from outside: a regression
+        # that hangs fails the test instead of hanging the suite.
+        return subprocess.run([sys.executable, "-c", code, str(INVENTORY), str(repo)],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_fifo_config_is_refused_before_git_runs(self):
+        repo = self._repo()
+        (repo / "a.txt").write_text("a\n", encoding="utf-8")
+        report = repo / "report.md"
+        report.write_text("# Run\n\n## Run-close integrity inventory (sha256)\n\n```\n"
+                          f"{sha('a' + chr(10))}  a.txt\n```\n", encoding="utf-8")
+        self._fifo(repo / ".git" / "config")
+        r = subprocess.run([sys.executable, str(INVENTORY), "check", str(report), "--at", "HEAD"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_a_fifo_the_up_front_check_cannot_see_is_bounded_by_the_timeout(self):
+        repo = self._repo()
+        self._fifo(repo / ".git" / "HEAD")
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('inv_bounded', sys.argv[1])\n"
+                "inv = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(inv)\n"
+                "inv.GIT_TIMEOUT = 2\n"
+                "print(inv.rev_exists('HEAD', sys.argv[2]), inv.sha256_at('HEAD', 'a', sys.argv[2]))\n")
+        r = self._in_process(code, repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "False None")
 
 
 if __name__ == "__main__":

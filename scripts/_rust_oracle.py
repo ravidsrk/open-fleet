@@ -138,7 +138,7 @@ MIN_SELECTED = {
     "rust_egress_oracle": 60,
     "rust_events_oracle": 100,
     "rust_floor_oracle": 150,
-    "rust_inventory_oracle": 54,
+    "rust_inventory_oracle": 55,
     "rust_preflight_oracle": 36,
     "rust_product_oracle": 14,
     "rust_proof_status_oracle": 8,
