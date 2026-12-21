@@ -678,6 +678,54 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
         self.assertEqual(self.posix._group_live_pids(os.getpgid(0)).count(os.getpid()), 1, "a live member is listed")
 
 
+class TestAProcThatIsNotThisProcessesTableIsNoTable(unittest.TestCase):
+    """AR-125 (#811): a /proc that is not THIS process's table is no process table. An empty
+    directory (procfs not mounted) and the /proc of another pid namespace both read as "nothing is
+    running", and a stop then never escalated to SIGKILL. /proc is this process's table only when
+    `/proc/self` names this process's own pid; otherwise the stop falls back to `killpg`."""
+
+    def setUp(self):
+        self.posix = _posix()
+
+    @staticmethod
+    def no_such(path, *a, **k):
+        raise FileNotFoundError(2, "No such file or directory", path)
+
+    def test_an_unmounted_proc_is_no_process_table(self):
+        with mock.patch.object(self.posix, "os", _Stub(os, listdir=lambda p: [], readlink=self.no_such)):
+            self.assertIsNone(self.posix._group_live_pids(4242))
+            self.assertIsNone(self.posix._process_table())
+
+    def test_the_proc_of_another_pid_namespace_is_no_process_table(self):
+        # A pid namespace entered without remounting /proc: the listing is the OUTER namespace's
+        # (this process's own pid number exists there, as someone else), /proc/self names the outer pid.
+        outer = [str(os.getpid()), "1", "2"]
+        with mock.patch.object(self.posix, "os",
+                               _Stub(os, listdir=lambda p: outer, readlink=lambda p: str(os.getpid() + 1))):
+            self.assertIsNone(self.posix._group_live_pids(4242))
+            self.assertIsNone(self.posix._process_table())
+
+    def test_a_stop_still_escalates_where_proc_is_not_mounted(self):
+        clock = [1000.0]
+        sent: list[int] = []
+        killed = {"at": None}
+
+        def killpg(pgid, sig):  # a group that ignores SIGTERM and dies on SIGKILL
+            sent.append(sig)
+            if sig == signal.SIGKILL:
+                killed["at"] = clock[0]
+            elif sig == 0 and killed["at"] is not None:
+                raise ProcessLookupError(3, "No such process")
+
+        fake_time = _Stub(time, time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        with mock.patch.object(self.posix, "os",
+                               _Stub(os, killpg=killpg, listdir=lambda p: [], readlink=self.no_such)), \
+                mock.patch.object(self.posix, "time", fake_time):
+            result = self.posix._kill_group(4242, 0.2)
+        self.assertIn(signal.SIGKILL, sent, "an empty /proc was read as an empty group: no escalation")
+        self.assertEqual(result, "terminated")
+
+
 # A looper the tests below start in different places: it rewrites its marker every 0.05 s.
 _LEAVE = (
     "import os, sys\n"
