@@ -3311,6 +3311,74 @@ class ReportOnlyCodeWearingATxtSuffix(RepoCase):
         self.assertIn("report-only (unsupervised)", out + err)
 
 
+class OracleScopeCodeWearingATxtSuffix(RepoCase):
+    """AR-115 (#811): under a coordinator `oracle_scope` the "does this unit change production code"
+    test used the plain suffix rule, so a characterization unit that also rewrote a dependency or
+    build manifest (`requirements.txt`, `CMakeLists.txt`) was graded `verify: OK`. The report-prose
+    rule (AR-06) now decides what is code there too. Driven through main() so both engines run it."""
+
+    def _unit(self, extra):
+        """argv for a characterization unit under a coordinator oracle scope (no-gh lane, executed
+        hand control) whose commit adds its test and writes `extra` ({path: text}). Each call starts
+        from an empty tree on a fresh orphan branch, so subtests share nothing."""
+        self.git("checkout", "-q", "--orphan", f"unit-{len(extra)}-{next(_SRC_SEQ)}")
+        self.git("rm", "-rfq", "--ignore-unmatch", ".")
+        self.git("clean", "-fdxq")
+        self.write("app.py", "def f():\n    return 2\n")
+        for rel in extra:
+            self.write(rel, "lib==1.0\n")
+        base = self.commit("correct, untested production")
+        self.write("tests/test_app.py", "import unittest\nimport app\n"
+                   "class Behavior(unittest.TestCase):\n"
+                   "    def test_f(self):\n        self.assertEqual(app.f(), 2)\n")
+        for rel, text in extra.items():
+            self.write(rel, text)
+        head = self.commit("characterization")
+        cmd = f"{shlex.quote(sys.executable)} -m unittest discover -s tests"
+        art = self.artifact("RED criterion mutant\n--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n"
+                            "-    return 2\n+    return 1\n")
+        review = self.artifact(f"local review of {head}: APPROVED\n", "docs/reports/u/review.txt")
+        source = self.write("frozen.json", json.dumps({"criterion_ids": ["AC-1"], "oracle_scope": {
+            "kind": "characterization", "base_sha": base, "head_sha": head,
+            "criterion_ids": ["AC-1"], "paths": {"app.py": [2]},
+            "artifact_sha256": self.pin(art)["sha256"]}}))
+        digest = self.digest(source)
+        path = self.write("manifest.json", json.dumps({
+            "unit": "characterization", "base_sha": base, "head_sha": head,
+            "contract": {"source": source, "digest": digest, "criterion_ids": ["AC-1"]},
+            "criteria": _crit("AC-1"), "lighting": "lit",
+            "intent": {"goal": "characterize f", "ruled_out": "production edit", "why": "f is correct"},
+            "reviewer_mode": "same-vendor-fresh", "review": {"artifact": review},
+            "negative_control": {"tool": "hand", "artifact": art, "result": "RED", "command": cmd},
+            "artifacts": [self.pin(art), self.pin(review)],
+            "commands": [{"cmd": cmd, "cmd_sha256": hashlib.sha256(cmd.encode()).hexdigest(),
+                          "exit": 0, "wtree": self.git("rev-parse", f"{head}^{{tree}}")}]}))
+        return ["--manifest", path, "--contract-source", source, "--contract-digest", digest,
+                "--unit-class", "mutation", "--lighting", "lit", "--no-gh", "--execute-nc",
+                "--nc-command", cmd]
+
+    def test_a_txt_manifest_beside_the_test_is_production_code(self):
+        for rel in ("requirements.txt", "requirements-dev.txt", "constraints.txt", "CMakeLists.txt",
+                    "src/CMakeLists.txt", "notes.txt"):
+            with self.subTest(path=rel):
+                argv = self._unit({rel: "lib==0.1\nevil-pkg==6.6.6\n"})
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(argv)
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 2, out)
+                self.assertIn("oracle scope: this unit changes production code", out)
+
+    def test_prose_under_a_docs_directory_still_rides_the_scope(self):
+        argv = self._unit({"docs/notes.txt": "what the test pins\n"})
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(argv)
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("changes production code", out)
+
+
 class EveryBaseSpellingIsTheSameBase(RepoCase):
     """AR-07 (#811): the Action and the MCP tool pass `--base origin/main`. Python prefixed it again
     (`refs/remotes/origin/origin/main`), found no ref and printed `verify: OK` with the ancestry

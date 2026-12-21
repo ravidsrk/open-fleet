@@ -3140,8 +3140,12 @@ def check_oracle_scope(m, source, digest):
     prod, tests, err = _changed_paths(m.get("base_sha"), m.get("head_sha"))
     if err:
         return [f"oracle scope: {err}"]
-    if any(_is_test_path(p) is not True and Path(p).suffix.lower() not in _PROSE_SUFFIXES
-           for p in prod + tests):
+    # The report-prose rule decides what is code (AR-06, AR-115): `.txt` is prose only under
+    # docs/, never a requirements/constraints/CMakeLists manifest. A test path is the lane's own.
+    code, err = _production_changes(m.get("base_sha"), m.get("head_sha"))
+    if err:
+        return [f"oracle scope: {err}"]
+    if any(_is_test_path(p) is not True for p in code):
         return ["oracle scope: this unit changes production code; default mutation binding required"]
     if scope["kind"] == "characterization" and not tests:
         return ["oracle scope: characterization must change a test"]
