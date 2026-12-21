@@ -170,6 +170,16 @@ class TheSecretWaiverCarriesIdentityNotContent(unittest.TestCase):
         "f0c83cb1f1aa099206058f15570706f90482414e:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:10",
         "f0c83cb1f1aa099206058f15570706f90482414e:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:29",
         "f0c83cb1f1aa099206058f15570706f90482414e:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:30",
+        # The same nine fixtures at the post-rewrite commit ids (AR-23, #811).
+        "89d4fd2bd6569310550ac5f5f320d80bdf7ff032:tests/test_decisions.py:generic-api-key:111",
+        "89d4fd2bd6569310550ac5f5f320d80bdf7ff032:tests/test_decisions.py:aws-access-token:102",
+        "89d4fd2bd6569310550ac5f5f320d80bdf7ff032:tests/test_decisions.py:aws-access-token:115",
+        "d15dbb6d7b4c31c276b4293bcd78d98227db8a6e:docs/runs/campaign-2026-09-16-harden-it/ADDENDUM-gitleaks-waiver.md:generic-api-key:17",
+        "b0f22859a46384240c5bf2ed3ead4bd710823951:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:generic-api-key:50",
+        "b0f22859a46384240c5bf2ed3ead4bd710823951:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:9",
+        "b0f22859a46384240c5bf2ed3ead4bd710823951:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:10",
+        "b0f22859a46384240c5bf2ed3ead4bd710823951:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:29",
+        "b0f22859a46384240c5bf2ed3ead4bd710823951:docs/runs/campaign-2026-09-16-harden-it/receipts/gitleaks-audit.json:aws-access-token:30",
     }
 
     def test_every_waived_entry_is_a_bare_fingerprint(self):
