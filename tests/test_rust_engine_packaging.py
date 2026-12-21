@@ -325,5 +325,28 @@ class TheReleasedEngineLacksTheNewFlagsAR55(unittest.TestCase):
                 self.assertIn("needs an engine newer than 1.1.1", described.lower(), name)
 
 
+class TheNpmWrapperIsNamedHonestlyAR58(unittest.TestCase):
+    """AR-58: the docs name only the npm package this repo owns, and say it is not on npm yet."""
+
+    def test_no_doc_tells_a_reader_to_run_an_unscoped_npx_open_fleet(self):
+        docs = [ROOT / "README.md", ROOT / "CLI-CONTRACT.md", *sorted((ROOT / "docs").glob("*.md"))]
+        for doc in docs:
+            with self.subTest(doc=doc.name):
+                # The unscoped name is not this project's; anyone may register it.
+                self.assertNotIn("npx open-fleet", doc.read_text(encoding="utf-8"))
+
+    def test_the_engine_doc_names_the_wrapper_package_and_says_it_is_not_published(self):
+        pkg = json.loads((ROOT / "cli" / "package.json").read_text(encoding="utf-8"))["name"]
+        self.assertEqual(pkg, "@open-fleet/cli")
+        lines = (ROOT / "docs" / "ENGINE.md").read_text(encoding="utf-8").splitlines()
+        layout = [ln for ln in lines if ln.startswith("cli/ ")]
+        self.assertEqual(len(layout), 1)
+        self.assertIn(f"npx {pkg}", layout[0])
+        npm = [ln for ln in lines if ln.startswith("- **npm (`cli/`):**")]
+        self.assertEqual(len(npm), 1)
+        # Remove with the doc note once the release workflow has published the package.
+        self.assertIn("not published to npm yet", npm[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ Cargo.toml                    Cargo workspace root (fat LTO, stripped release bi
 ENGINE_VERSION                Pinned engine release version (read by launchers and CI)
 CLI-CONTRACT.md               Byte-for-byte CLI behavior and exit-code contract
 scripts/open-fleet            Thin POSIX launcher (local target -> cache -> verified release)
-cli/                          npm wrapper (`npx open-fleet`) + per-platform optional packages
+cli/                          npm wrapper (`npx @open-fleet/cli`) + per-platform optional packages
 crates/
   of-common/                  Shared git custody (`gitexec`), hunk-counted `diffparse`,
                               DECISIONS ledger parser + native Ed25519 grant verification
@@ -96,5 +96,5 @@ The frozen `CONSTRAINTS.md` D1/D8/D9 contract pins `unittest` and `.coveragerc` 
 
 - **Curl-pipe zero-Python installer (`scripts/install-engine.sh`):** `curl -fsSL https://raw.githubusercontent.com/ravidsrk/open-fleet/main/scripts/install-engine.sh | sh` downloads the platform binary + `.sha256` checksum, verifies SHA-256 fail-closed, and installs `~/.local/bin/open-fleet` (no git clone, no Python, no Rust required).
 - **GitHub Releases (`engine-v*`) & Homebrew formula (`open-fleet.rb`):** Pre-built stripped static binaries + `.sha256` checksums for `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, and `windows-x64`, plus a generated `open-fleet.rb` Homebrew formula attached to every release (`.github/workflows/release-engine.yml`).
-- **npm (`cli/`):** `npx @open-fleet/cli` resolves the matching `@open-fleet/cli-<os>-<arch>` optional package or falls back to a SHA-256-verified download cached in `~/.open-fleet/bin/<version>/` (auto-published when `NPM_TOKEN` is configured).
+- **npm (`cli/`):** not published to npm yet: `npx @open-fleet/cli` returns E404 until the release workflow publishes it, so install with the curl-pipe installer or a GitHub Release above. Once published, `npx @open-fleet/cli` resolves the matching `@open-fleet/cli-<os>-<arch>` optional package or falls back to a SHA-256-verified download cached in `~/.open-fleet/bin/<version>/` (the release job publishes only when `NPM_TOKEN` is configured). The unscoped `open-fleet` npm name is not this project's; do not install it.
 - **Thin shell launcher (`scripts/open-fleet`):** Zero-dependency POSIX launcher usable directly inside skill scripts and CI without Python or Rust installed.
