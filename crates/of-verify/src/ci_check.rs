@@ -174,13 +174,24 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         });
         let mut ok = fg.exit_code == 0;
         let mut sarif_err: Option<String> = None;
+        let mut sarif_written = false;
         let sarif_path = args.sarif_out.trim();
-        if !sarif_path.is_empty() {
-            if let Err(err) =
-                write_sarif_file(Path::new(sarif_path), &fg, env!("CARGO_PKG_VERSION"))
-            {
-                ok = false;
-                sarif_err = Some(err);
+        if !sarif_path.is_empty() && fg.exit_code == of_floor::EXIT_CANNOT_RUN {
+            // A floor that could not run has no findings to report: a zero-result log would read
+            // as a clean scan to an `always()` upload and close open alerts. Write none, as
+            // `floor --sarif-out` writes none, and remove one an earlier run left (AR-52, #811).
+            match std::fs::remove_file(sarif_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => sarif_err = Some(format!("remove stale SARIF {sarif_path}: {err}")),
+            }
+        } else if !sarif_path.is_empty() {
+            match write_sarif_file(Path::new(sarif_path), &fg, env!("CARGO_PKG_VERSION")) {
+                Ok(()) => sarif_written = true,
+                Err(err) => {
+                    ok = false;
+                    sarif_err = Some(err);
+                }
             }
         }
         let mut output = if fg.findings.is_empty() {
@@ -198,6 +209,8 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         };
         if let Some(ref serr) = sarif_err {
             output = format!("{output}\nsarif error: {serr}");
+        } else if !sarif_path.is_empty() && !sarif_written {
+            output = format!("{output}\nsarif: not written, the floor guard could not run");
         }
         (
             ok,
@@ -208,6 +221,7 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "status": if ok { "pass" } else { "fail" },
                 "output": output,
                 "sarif_out": if sarif_path.is_empty() { Value::Null } else { Value::String(sarif_path.to_string()) },
+                "sarif_written": sarif_written,
             }),
         )
     } else {
@@ -677,6 +691,67 @@ mod tests {
         assert_eq!(sarif["version"], json!("2.1.0"));
         assert_eq!(sarif["runs"][0]["results"], json!([]));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar52_no_sarif_is_written_when_the_floor_could_not_run() {
+        // AR-52 (#811): an unresolvable base left a valid SARIF log with zero results, which an
+        // `always()` upload reads as a clean scan and uses to close open alerts.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "of-ci-sarif-cannot-run-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+
+        let sarif_path = dir.join("floor.sarif");
+        for stale in [false, true] {
+            if stale {
+                // A log left by an earlier run must not survive to be uploaded as this one.
+                std::fs::write(&sarif_path, "{\"version\":\"2.1.0\",\"runs\":[]}\n")
+                    .expect("write stale sarif");
+            }
+            let args = CiCheckArgs {
+                base: "origin/no-such-branch".to_string(),
+                repo: dir.clone(),
+                run_floor_guard: true,
+                run_diff_scope: false,
+                sarif_out: sarif_path.display().to_string(),
+                ..CiCheckArgs::default()
+            };
+            let res = run_ci_verify(&args).expect("ci_verify");
+            assert_eq!(res["ok"], json!(false), "{res}");
+            assert_eq!(res["floor_guard"]["returncode"], json!(2), "{res}");
+            assert_eq!(res["floor_guard"]["sarif_written"], json!(false), "{res}");
+            assert!(
+                !sarif_path.exists(),
+                "a SARIF log was left although the floor could not run (stale={stale})"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
