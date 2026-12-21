@@ -307,6 +307,72 @@ class TestPythonMCPBoundaryAR15(unittest.TestCase):
         self.assertFalse(out["isError"], out)
 
 
+class TestASessionIsBoundToItsWorkspaceAR116(unittest.TestCase):
+    """A session is used only from the workspace that started it, even in the shared store (AR-116)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.home = base / "home"
+        self.home.mkdir()
+        self.ws_a = base / "projA"
+        self.ws_b = base / "projB"
+        self.ws_a.mkdir()
+        self.ws_b.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE", None)
+        self.srv_a = OF["mcp"].OpenFleetMCPServer(root=ROOT, repo=self.ws_a)
+        self.srv_b = OF["mcp"].OpenFleetMCPServer(root=ROOT, repo=self.ws_b)
+
+    def _start_in_a(self) -> tuple[str, Path]:
+        out = self.srv_a.call_tool("fleet_session_start", {"mission": "ship-it", "goal": "projA private goal"})
+        self.assertFalse(out["isError"], out)
+        sid = out["structuredContent"]["session"]["session_id"]
+        path = self.home / ".open-fleet" / "sessions" / f"{sid}.json"
+        self.assertTrue(path.is_file(), "both workspaces have no .git, so the session sits in the shared store")
+        return sid, path
+
+    def test_another_workspace_neither_lists_nor_reads_nor_advances_it(self):
+        sid, path = self._start_in_a()
+        before = path.read_text(encoding="utf-8")
+        listed = self.srv_b.call_tool("fleet_session_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual(listed["structuredContent"]["sessions"], [])
+        self.assertNotIn("projA private goal", json.dumps(listed))
+        for tool, args in (
+            ("fleet_session_packet", {"session_id": sid}),
+            ("fleet_session_advance", {"session_id": sid, "receipt": {"ok": True}}),
+        ):
+            with self.subTest(tool=tool):
+                out = self.srv_b.call_tool(tool, args)
+                self.assertTrue(out["isError"], out)
+                self.assertIn("not started in this workspace", out["structuredContent"]["error"])
+                self.assertNotIn("projA private goal", json.dumps(out))
+        self.assertEqual(path.read_text(encoding="utf-8"), before, "a refused advance writes nothing")
+        with self.assertRaises(ValueError):
+            OF["sessions"].load_session(sid, repo=self.ws_b)
+
+    def test_the_workspace_that_started_it_still_uses_it(self):
+        sid, _ = self._start_in_a()
+        listed = self.srv_a.call_tool("fleet_session_list", {})
+        self.assertEqual([s["session_id"] for s in listed["structuredContent"]["sessions"]], [sid])
+        out = self.srv_a.call_tool("fleet_session_advance", {"session_id": sid, "receipt": {"ok": True}})
+        self.assertFalse(out["isError"], out)
+        self.assertEqual(OF["sessions"].load_session(sid, repo=self.ws_a)["current_phase"], "freeze")
+
+    def test_a_session_file_that_records_no_workspace_is_refused(self):
+        sid, path = self._start_in_a()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["repo"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "records no workspace"):
+            OF["sessions"].load_session(sid, repo=self.ws_a)
+        self.assertEqual(OF["sessions"].list_sessions(repo=self.ws_a), [])
+
+
 class TestSoloReviewAndCIAction(unittest.TestCase):
     def _make_temp_repo(self, tmp: Path) -> tuple[Path, str]:
         repo = tmp / "repo"
