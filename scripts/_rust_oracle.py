@@ -4,6 +4,7 @@ import argparse
 import ast
 import importlib.util
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -80,7 +81,7 @@ def add_module_tests(
     return added
 
 
-def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):
+def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--bin", dest="binary", default=str(default_binary()),
                     help="Path to the compiled open-fleet binary.")
@@ -113,3 +114,18 @@ def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=Tr
     if require_nonempty and selected == 0:
         return 1
     return 0
+
+
+def run_oracle(name, description, build_suite, argv=None, *, require_nonempty=True, extra_args=None):
+    """Run one oracle and give the caller its own `subprocess` back.
+
+    A build_suite points `subprocess.run` (and `Popen`) at the binary for the test modules it
+    loads. `subprocess` is one module for the whole process, so that patch ends with this call:
+    an in-process caller (tests/test_rust_engine_packaging.py) must never keep an oracle's
+    rewrite, least of all one that names a binary which is gone by then."""
+    saved_run, saved_popen = subprocess.run, subprocess.Popen
+    try:
+        return _run_oracle(name, description, build_suite, argv,
+                           require_nonempty=require_nonempty, extra_args=extra_args)
+    finally:
+        subprocess.run, subprocess.Popen = saved_run, saved_popen

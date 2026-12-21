@@ -211,6 +211,11 @@ class RustOracleHarnesses(unittest.TestCase):
         oracles = sorted((ROOT / "scripts").glob("rust_*_oracle.py"))
         self.assertGreaterEqual(len(oracles), 11)
         self.assertGreaterEqual(len(oracles), 15)
+        # An oracle's main() must hand back the process's own subprocess (the leak made every
+        # later `[python, dispatch-sign.py, ...]` in this worker run a deleted stub). Restored
+        # here whatever an oracle does, so a regression is reported by THIS test only.
+        self.addCleanup(setattr, subprocess, "Popen", subprocess.Popen)
+        self.addCleanup(setattr, subprocess, "run", subprocess.run)
         with tempfile.TemporaryDirectory(prefix="of-oracle-stub-") as tmp:
             stub = Path(tmp) / "open-fleet"
             stub.write_text("#!/bin/sh\necho 'Usage: open-fleet floor --base REF'\n", encoding="utf-8")
@@ -219,6 +224,7 @@ class RustOracleHarnesses(unittest.TestCase):
             for oracle_path in oracles:
                 with self.subTest(oracle=oracle_path.name):
                     mod = self._load(oracle_path)
+                    patched_before = (subprocess.run, subprocess.Popen)
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                         rc_missing = mod.main(["--bin", str(missing)])
@@ -226,6 +232,8 @@ class RustOracleHarnesses(unittest.TestCase):
                     self.assertEqual(rc_missing, 2)
                     self.assertEqual(rc_dry, 1)
                     self.assertIn("running 0 end-to-end CLI tests", buf.getvalue())
+                    self.assertEqual((subprocess.run, subprocess.Popen), patched_before,
+                                     f"{oracle_path.name} main() left subprocess patched")
 
     def test_deny_hook_oracle_supports_suite_selection(self):
         mod = self._load(ROOT / "scripts" / "rust_deny_hook_oracle.py")
