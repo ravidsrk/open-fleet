@@ -1088,6 +1088,19 @@ action = plan[attempt - 1] if attempt <= len(plan) else ("solve" if role == "bui
 (here / f"{dispatch or 'unknown'}.pid").write_text(str(os.getpid()), encoding="utf-8")
 pause = cfg["script"].get("_sleep", {}).get(role, 0)  # a call still running (tests); per task below
 time.sleep(float(cfg["script"].get("_sleep_task", {}).get(task, {}).get(role, pause)))
+# A call that outlasts other units' reviews (tests): {"review_started": n, "cap": s} keeps it running
+# until the run's own record holds n review.started events, and for s seconds at the most. An event
+# ends it, never a wall-clock margin: a slow host changes how long it runs, not what came first.
+hold = cfg["script"].get("_hold_task", {}).get(task, {}).get(role)
+until = time.monotonic() + float(hold["cap"]) if hold else 0.0
+while hold and time.monotonic() < until:
+    try:
+        lines = Path(cfg["events"]).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:  # the record is not there yet
+        lines = []
+    if sum('"kind":"review.started"' in ln for ln in lines) >= int(hold["review_started"]):
+        break
+    time.sleep(0.2)
 cost = cfg["script"].get("_cost", {}).get(role, cfg["cost_usd"])  # a fake harness that reports costs
 
 
@@ -3505,7 +3518,8 @@ def _run_locked(args, prereg, taskset, path, prereg_sha, taskset_path, results, 
             Path(tempfile.mkdtemp(prefix=f"wip-curve-{entry['run_id']}-"))
         workdir.mkdir(parents=True, exist_ok=True)
         config = {"taskset": str(taskset_path), "runner": str(Path(__file__).resolve()), "script": script,
-                  "cost_usd": str(args.inert_cost_usd)}
+                  "cost_usd": str(args.inert_cost_usd),
+                  "events": str((results / "runs" / entry["run_id"] / "events.jsonl").resolve())}  # _hold_task
         sb = Sandbox(workdir, args.worker, args.agent, config)
         for var in MODEL_ENV.values():  # only the pin, and only for a live run, chooses the model
             sb.env.pop(var, None)

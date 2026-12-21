@@ -986,9 +986,13 @@ _PLANT_MARKER = Path(tempfile.gettempdir()) / f"wip-curve-plant-{os.getpid()}.lo
 B1_GATE = ("wip1-b1r1-rep1", ("--cost-cap-usd", "0", "--inert-script", json.dumps(
     {"T5": {"builder": ["plant"]}, "_plant": str(_PLANT_MARKER), "T3": {"builder": ["regress"]}, "_regress": {"T3": [
         {"file": "stocklib/ledger.py", "replace": "        return list(self._history)", "with": ["        return []"]}]}})))
-# b3r1-rep1's first wave is T5, T2, T6: T6's builder takes 20 s longer, each review 3 s.
+# b3r1-rep1's first wave is T5, T2, T6: each review takes 3 s, and T6's builder runs on until the
+# run has recorded two reviews started (T5's, then T2's). An event ends it, so no wall-clock margin
+# decides TestReviewsStartAsBuildersFinish: a fixed 20 s lost to three worker launches on a slow CI
+# host. A scheduler that kept those reviews for T6's builder leaves it running to its 120 s cap,
+# and the reviews then start after it is done.
 B3_STAGGERED = ("wip1-b3r1-rep1", ("--cost-cap-usd", "0", "--inert-script", json.dumps(
-    {"_sleep_task": {"T6": {"builder": 20}}, "_sleep": {"reviewer": 3}})))
+    {"_hold_task": {"T6": {"builder": {"review_started": 2, "cap": 120}}}, "_sleep": {"reviewer": 3}})))
 # b1r1-rep1: T5's review asks for changes on all three attempts; T3's builder reports failure, and
 # T4's dies without reporting. None of them has a failing oracle verdict.
 B1_REJECTED = ("wip1-b1r1-rep1", ("--cost-cap-usd", "0", "--inert-script", json.dumps(
