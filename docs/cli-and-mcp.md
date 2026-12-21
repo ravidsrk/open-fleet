@@ -118,6 +118,10 @@ open-fleet mcp --print-config cursor
 - **10 Resources:** `open-fleet://catalog/overview`, `open-fleet://catalog/missions`, `open-fleet://runtime/capabilities`, `open-fleet://runtime/certification`, `open-fleet://runtime/pins`, `open-fleet://runtime/quarantine`, `open-fleet://state/status`, `open-fleet://governance/decisions`, `open-fleet://sessions/list`, `open-fleet://readiness/report` (plus `open-fleet://catalog/mission/<name>`).
 - **Prompts:** `mission/<name>` for every catalog mission with a structured `goal` argument.
 
+### MCP security boundary
+
+Both servers (`open-fleet mcp` and the Python `python -m open_fleet.mcp_server` that `open-fleet setup --wire-mcp` registers from a checkout) apply the same boundary for an agent that only has MCP: every path argument (`repo`, `sessions_dir`, `db_path`, `contract_path`, `contract_source`, `manifest`, and the native server's other file arguments) must resolve inside the server's workspace root (`..`, outside paths and escaping symlinks are refused), a `root` override that is not the trusted catalog root is refused, `fleet_session_approve_gate` is refused unless the operator sets `OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1`, and `nc_command` execution is refused unless the operator sets `OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1`. The CLI `open-fleet session approve` stays open to any local process with a shell, by design (`CLI-CONTRACT.md`): the MCP refusal is the boundary for MCP-only agents, not for a shell.
+
 ---
 
 ## Mission Control UI (`open-fleet ui`)
