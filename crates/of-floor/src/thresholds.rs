@@ -680,7 +680,115 @@ fn compare_single_cell(bcell: &str, acell: &str, default_dir: Direction) -> Opti
 /// How `after_text` lowers `before_text` (same-key constraints lines), or None: a measure that
 /// got weaker, else a tolerance that was exactly 0 and is now not (#811 AR-10).
 pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
-    value_lowering(before_text, after_text).or_else(|| zero_raised(before_text, after_text))
+    let (detail, before, after) = version_lowering(before_text, after_text);
+    if detail.is_some() {
+        return detail;
+    }
+    value_lowering(&before, &after).or_else(|| zero_raised(&before, &after))
+}
+
+/// A dotted token: `3.11`, `8.30.1`. Read as a decimal, `8.30.1` was 8.3 (#811 AR-36).
+fn dotted_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[0-9]+(?:\.[0-9]+)+").expect("regex"))
+}
+
+/// The dotted tokens of a folded line, outside dates, issue refs and upper-case row ids.
+fn dotted_tokens(folded: &str) -> Vec<(usize, usize, &str)> {
+    let skip: Vec<(usize, usize)> = not_a_threshold_re()
+        .find_iter(folded)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    dotted_re()
+        .find_iter(folded)
+        .filter(|m| !skip.iter().any(|&(s, e)| s < m.end() && m.start() < e))
+        .map(|m| (m.start(), m.end(), m.as_str()))
+        .collect()
+}
+
+/// Two runs of ASCII digits compared as unbounded integers.
+fn cmp_digits(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Two dotted tokens compared component by component (`8.10.0` > `8.9.1`).
+fn cmp_parts(a: &str, b: &str) -> std::cmp::Ordering {
+    let (pa, pb): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
+    for (x, y) in pa.iter().zip(pb.iter()) {
+        let ord = cmp_digits(x, y);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    pa.len().cmp(&pb.len())
+}
+
+/// `(detail, before, after)` for dotted versions, as `floor_guard.py` `_version_lowering`
+/// (#811 AR-36): three or more components is a version, compared component-wise, and blanked out
+/// of the returned texts when none went down; a two-component token whose decimal and component
+/// orders disagree (`3.9` against `3.11`) is flagged as ambiguous rather than guessed.
+fn version_lowering(before_text: &str, after_text: &str) -> (Option<String>, String, String) {
+    let (b_fold, a_fold) = (normalize_text(before_text), normalize_text(after_text));
+    let (b_tok, a_tok) = (dotted_tokens(&b_fold), dotted_tokens(&a_fold));
+    let b_ver: Vec<_> = b_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() >= 2)
+        .collect();
+    let a_ver: Vec<_> = a_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() >= 2)
+        .collect();
+    let unchanged = (before_text.to_string(), after_text.to_string());
+    if b_ver.len() == a_ver.len() {
+        for (old, new) in b_ver.iter().zip(a_ver.iter()) {
+            if cmp_parts(new.2, old.2) == std::cmp::Ordering::Less {
+                return (
+                    Some(format!("{} -> {}", old.2, new.2)),
+                    unchanged.0,
+                    unchanged.1,
+                );
+            }
+        }
+    }
+    let b_dec: Vec<&str> = b_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() == 1)
+        .map(|t| t.2)
+        .collect();
+    let a_dec: Vec<&str> = a_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() == 1)
+        .map(|t| t.2)
+        .collect();
+    if b_dec.len() == a_dec.len() {
+        for (old, new) in b_dec.iter().zip(a_dec.iter()) {
+            let (Ok(ov), Ok(nv)) = (old.parse::<f64>(), new.parse::<f64>()) else {
+                continue;
+            };
+            let by_value = nv.partial_cmp(&ov).unwrap_or(std::cmp::Ordering::Equal);
+            if by_value != cmp_parts(new, old) {
+                return (
+                    Some(format!(
+                        "{old} -> {new}: a version or a decimal, the order is ambiguous"
+                    )),
+                    unchanged.0,
+                    unchanged.1,
+                );
+            }
+        }
+    }
+    if !b_ver.is_empty() && b_ver.len() == a_ver.len() {
+        let blank = |folded: &str, spans: &[&(usize, usize, &str)]| {
+            let mut out = folded.to_string();
+            for &&(start, end, _) in spans.iter().rev() {
+                out.replace_range(start..end, " ");
+            }
+            out
+        };
+        return (None, blank(&b_fold, &b_ver), blank(&a_fold, &a_ver));
+    }
+    (None, unchanged.0, unchanged.1)
 }
 
 /// A floor cue: the number is a minimum. The same pattern as `floor_guard.py` `_FLOOR_CUE`.
@@ -777,6 +885,38 @@ fn value_lowering(before_text: &str, after_text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar36_dotted_versions_compare_by_component() {
+        let low = |b: &str, a: &str| lowering(b, a);
+        assert_eq!(
+            low("- S1: pinned 8.30.1", "- S1: pinned 8.4.0").as_deref(),
+            Some("8.30.1 -> 8.4.0")
+        );
+        assert_eq!(
+            low("- S1: pinned 8.30.1", "- S1: pinned 8.9.1").as_deref(),
+            Some("8.30.1 -> 8.9.1")
+        );
+        assert_eq!(low("- S2: pinned 8.9.1", "- S2: pinned 8.10.0"), None);
+        assert_eq!(low("- S2: pinned 8.9.1", "- S2: pinned 9.0.0"), None);
+        assert_eq!(
+            low("- S3: python >= 3.11", "- S3: python >= 3.9").as_deref(),
+            Some("3.11 -> 3.9: a version or a decimal, the order is ambiguous")
+        );
+        assert_eq!(
+            low("- S4: python >= 3.9", "- S4: python >= 3.10").as_deref(),
+            Some("3.9 -> 3.10: a version or a decimal, the order is ambiguous")
+        );
+        assert_eq!(
+            low("- S5: score >= 1.0", "- S5: score >= 0.9").as_deref(),
+            Some("1 -> 0.9")
+        );
+        assert_eq!(low("- S5: score >= 1.0", "- S5: score >= 1.5"), None);
+        assert_eq!(
+            cmp_digits("00099999999999999999999", "100000000000000000000"),
+            std::cmp::Ordering::Less
+        );
+    }
 
     #[test]
     fn fullwidth_pipes_normalize_across_cells_row_key_and_shape_key() {

@@ -1106,7 +1106,9 @@ Rules (stable ids): `silenced-checker`, `test-made-easier`, `unfinished-work`,
 `assertion-removed` (removed lines in test paths that still exist, or that moved: a deleted
 test file whose lines reappear elsewhere is attributed to its destination),
 `threshold-lowered` (a number in the constraints file that went down, or a row removed,
-re-keyed, or with its number replaced by a word), `new-exception`,
+re-keyed, or with its number replaced by a word; a dotted version of three or more parts is
+compared part by part, and a two-part `3.9` -> `3.10` whose decimal and part orders disagree is
+flagged as ambiguous), `new-exception`,
 `guard-surface` (CONSTRAINTS.md's frozen tool-config: whole files trip on any line,
 keyed files on the key's assignment only).
 Reporting is redaction-first: rule id, file:line, pattern name — never the matched text.
