@@ -97,15 +97,9 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
     LIST.get_or_init(|| {
         vec![
             (
+                // `mark.` alone too: `from pytest import mark` (#811 AR-43).
                 "pytest-skip",
-                Regex::new(concat!(
-                    r"@?pyt",
-                    r"est\.mark\.(sk",
-                    "ip|sk",
-                    "ipif|xf",
-                    "ail)"
-                ))
-                .expect("regex"),
+                Regex::new(concat!(r"\bmark\.(sk", "ip|sk", "ipif|xf", "ail)")).expect("regex"),
             ),
             (
                 "unittest-skip",
@@ -125,11 +119,15 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
             ),
             (
                 "decorator-skip",
+                // The bare imported unittest decorators too (#811 AR-43).
                 Regex::new(concat!(
                     r"^\s*@(sk",
                     "ip|Sk",
                     "ip|Ig",
-                    "nore|Disabled)",
+                    "nore|Disabled|sk",
+                    "ipIf|sk",
+                    "ipUnless|expected",
+                    "Failure)",
                     r"\b"
                 ))
                 .expect("regex"),
@@ -155,7 +153,32 @@ pub fn skips() -> &'static [(&'static str, Regex)] {
                 "junit-ignore",
                 Regex::new(concat!(r"@(Ig", r"nore|Disabled)\b")).expect("regex"),
             ),
+            // A module skipped at import, and conftest's collection deny-lists (#811 AR-43).
+            (
+                "importorskip",
+                Regex::new(concat!(r"\bimportor", r"skip\s*\(")).expect("regex"),
+            ),
+            (
+                "collect-ignore",
+                Regex::new(concat!(r"\bcollect_", r"ignore(?:_glob)?\b")).expect("regex"),
+            ),
         ]
+    })
+}
+
+/// Pytest config files, where a deselect or ignore option drops tests (#811 AR-43).
+pub const PYTEST_CONFIG_FILES: &[&str] = &[
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+];
+
+pub fn pytest_deselect_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(r"--de", r"select\b|--ig", r"nore(?:-glob)?=")).expect("regex")
     })
 }
 

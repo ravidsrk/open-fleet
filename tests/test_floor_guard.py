@@ -2651,5 +2651,48 @@ class TestOutOfDiscoveryAR42(ReviewRepo):
                 self.assertEqual(code, 0, err)
 
 
+
+class TestSkipSpellingsAR43(FloorGuardBase):
+    """#811 AR-43: skips and deselections the registry did not know. Trigger tokens are split so
+    this file never trips them."""
+
+    SK = "sk" + "ip"
+    CASES = (
+        ("tests/test_thing.py", "@" + SK + "If(True, 'later')\ndef test_new():\n    assert 1\n",
+         "decorator-skip"),
+        ("tests/test_thing.py", "@" + SK + "Unless(HAVE_X, 'later')\ndef test_new():\n    assert 1\n",
+         "decorator-skip"),
+        ("tests/test_thing.py", "@expected" + "Failure\ndef test_new():\n    assert 1\n",
+         "decorator-skip"),
+        ("tests/test_thing.py", "@mark.xf" + "ail\ndef test_new():\n    assert 1\n", "pytest-skip"),
+        ("tests/test_thing.py", "@mark." + SK + "\ndef test_new():\n    assert 1\n", "pytest-skip"),
+        ("tests/test_thing.py", "x = pytest.importor" + SK + "('numpy')\n", "importorskip"),
+        ("tests/conftest.py", "collect_" + "ignore = ['test_slow.py']\n", "collect-ignore"),
+        ("tests/conftest.py", "collect_" + "ignore_glob = ['*_slow.py']\n", "collect-ignore"),
+        ("pytest.ini", "[pytest]\naddopts = --de" + "select tests/test_thing.py::test_thing\n",
+         "pytest-deselect"),
+        ("tox.ini", "[pytest]\naddopts = --ig" + "nore=tests/slow\n", "pytest-deselect"),
+        ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = '--ig" + "nore-glob=tests/*_x.py'\n",
+         "pytest-deselect"),
+    )
+
+    def test_each_spelling_is_test_made_easier(self):
+        for path, text, name in self.CASES:
+            with self.subTest(path=path, text=text):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                target = self.repo / path
+                before = target.read_text(encoding="utf-8") if target.exists() else ""
+                write(self.repo, path, before + text)
+                self.commit()
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stderr, rf"\[test-made-easier\] {path}:\d+ \({name}\)")
+
+    def test_an_ignore_option_outside_a_pytest_config_file_stays_silent(self):
+        write(self.repo, "tools/lint.cfg", "[lint]\nargs = --ig" + "nore=vendor\n")
+        self.commit()
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
