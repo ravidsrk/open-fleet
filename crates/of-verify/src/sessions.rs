@@ -675,6 +675,34 @@ pub fn start_session(args: &StartSessionArgs<'_>) -> Result<Value, String> {
     }))
 }
 
+/// Why a session may not be used from `workspace`, or None when it was started there.
+///
+/// A session is bound to the workspace that created it: workspaces with no `.git` share one
+/// store under the home directory, so the stored `repo` is the only thing that keeps one
+/// workspace from reading or advancing another's session (AR-116, #811). A file that records
+/// no workspace cannot show it belongs here and is refused too.
+fn workspace_refusal(data: &Map<String, Value>, sid: &str, workspace: &Path) -> Option<String> {
+    let here = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let stored = data
+        .get("repo")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let Some(stored) = stored else {
+        return Some(format!(
+            "session {sid} records no workspace, so it cannot be bound to {}; refused",
+            here.display()
+        ));
+    };
+    let stored = Path::new(stored);
+    if fs::canonicalize(stored).unwrap_or_else(|_| stored.to_path_buf()) != here {
+        return Some(format!(
+            "session {sid} was not started in this workspace ({}); refused",
+            here.display()
+        ));
+    }
+    None
+}
+
 pub fn load_session(
     session_id: &str,
     repo: &Path,
@@ -711,6 +739,9 @@ pub fn load_session(
             map.get("session_id")
         ));
     }
+    if let Some(refusal) = workspace_refusal(map, &sid, repo) {
+        return Err(refusal);
+    }
     validate_session_playbooks(map)?;
     Ok(map.clone())
 }
@@ -738,6 +769,13 @@ pub fn list_sessions(repo: &Path, sessions_dir: Option<&Path>) -> Vec<Value> {
             continue;
         };
         if data.get("schema_version").and_then(|v| v.as_str()) != Some(SCHEMA_VERSION) {
+            continue;
+        }
+        let sid = data
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if workspace_refusal(&data, sid, repo).is_some() {
             continue;
         }
         let mut approvals: Vec<String> = data
@@ -1447,5 +1485,40 @@ mod tests {
         assert!(ar13_advance(&root, tmp.path(), &sdir, &sid, failing, "").is_err());
         let state = load_session(&sid, tmp.path(), Some(&sdir)).expect("load");
         assert_eq!(state["receipts"], json!({}));
+    }
+
+    #[test]
+    fn ar116_a_session_is_used_only_from_the_workspace_that_started_it() {
+        let root = ar13_catalog_root();
+        let tmp = TempDir::new().expect("tmp");
+        let (ws_a, ws_b) = (tmp.path().join("projA"), tmp.path().join("projB"));
+        fs::create_dir_all(&ws_a).expect("a");
+        fs::create_dir_all(&ws_b).expect("b");
+        // One store for both, as the home-directory store is for workspaces with no `.git`.
+        let sdir = tmp.path().join("shared-sessions");
+        let sid = ar13_start(&root, &ws_a, &sdir, "ship-it");
+        let path = sdir.join(format!("{sid}.json"));
+        let before = fs::read_to_string(&path).expect("read");
+
+        assert!(list_sessions(&ws_b, Some(&sdir)).is_empty());
+        let err = load_session(&sid, &ws_b, Some(&sdir)).expect_err("foreign load");
+        assert!(err.contains("not started in this workspace"), "{err}");
+        let ok = Some(json!({"ok": true}));
+        assert!(ar13_advance(&root, &ws_b, &sdir, &sid, ok.clone(), "").is_err());
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+
+        assert_eq!(list_sessions(&ws_a, Some(&sdir)).len(), 1);
+        ar13_advance(&root, &ws_a, &sdir, &sid, ok, "").expect("own advance");
+        assert_eq!(
+            load_session(&sid, &ws_a, Some(&sdir)).expect("own load")["current_phase"],
+            json!("freeze")
+        );
+
+        let mut data: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        data.as_object_mut().unwrap().remove("repo");
+        fs::write(&path, data.to_string()).expect("write");
+        let err = load_session(&sid, &ws_a, Some(&sdir)).expect_err("no workspace");
+        assert!(err.contains("records no workspace"), "{err}");
+        assert!(list_sessions(&ws_a, Some(&sdir)).is_empty());
     }
 }
