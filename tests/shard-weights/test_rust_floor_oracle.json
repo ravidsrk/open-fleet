@@ -1,0 +1,8 @@
+{
+  "seconds": 0.1,
+  "measured": "2026-12-21: one local run of tests.test_rust_floor_oracle (2 tests, Python 3.13.18), x2 to the CI lane",
+  "classes": {
+    "TestEveryHelperRunsTheBinary": 0.1
+  },
+  "fixture_seconds": 0.0
+}
