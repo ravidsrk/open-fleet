@@ -487,6 +487,9 @@ class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
             thread.start()
             try:
                 base = f"http://127.0.0.1:{port}"
+                with urlopen(f"{base}/") as resp:
+                    page = resp.read().decode("utf-8")
+                token = page.split('name="open-fleet-csrf" content="', 1)[1].split('"', 1)[0]
                 with urlopen(f"{base}/api/readiness") as resp:
                     rdy = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(rdy["proven_count"], 8)
@@ -500,7 +503,7 @@ class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
                 req_fg = Request(
                     f"{base}/api/floor-check",
                     data=json.dumps({"base": "origin/main"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Open-Fleet-Token": token},
                     method="POST",
                 )
                 with urlopen(req_fg) as resp:
@@ -510,7 +513,7 @@ class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
                 req_solo = Request(
                     f"{base}/api/solo-review",
                     data=json.dumps({"base": "origin/main", "builder": "claude"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Open-Fleet-Token": token},
                     method="POST",
                 )
                 with urlopen(req_solo) as resp:

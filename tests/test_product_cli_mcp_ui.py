@@ -6,12 +6,14 @@ import importlib
 import importlib.util
 import io
 import json
+import re
 import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -369,6 +371,7 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 html = resp.read().decode("utf-8")
                 self.assertIn("open-fleet Mission Control", html)
+            token = re.search(r'name="open-fleet-csrf" content="([0-9a-f]+)"', html).group(1)
 
             with urlopen(f"{base}/api/overview") as resp:
                 ov = json.loads(resp.read().decode("utf-8"))
@@ -383,7 +386,7 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
             req = Request(
                 f"{base}/api/route",
                 data=json.dumps({"goal": "review PR #99"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Open-Fleet-Token": token},
                 method="POST",
             )
             with urlopen(req) as resp:
@@ -393,7 +396,7 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
             req_nc = Request(
                 f"{base}/api/demo/negative-control",
                 data=b"{}",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Open-Fleet-Token": token},
                 method="POST",
             )
             with urlopen(req_nc) as resp:
@@ -403,6 +406,103 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+class TestMissionControlRefusesCrossSiteRequests(unittest.TestCase):
+    """The Python UI server applies the native Host / Origin / CSRF rules (AR-14)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.sdir = Path(self.tmp.name) / ".orca" / "sessions"
+        repo = Path(self.tmp.name)
+        (repo / ".git").mkdir()
+        self.server = OF["ui"].create_server(root=ROOT, repo=repo, host="127.0.0.1", port=0)
+        self.port = self.server.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            self.server.shutdown()
+            self.server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        with urlopen(f"{self.base}/") as resp:
+            html = resp.read().decode("utf-8")
+        found = re.search(r'name="open-fleet-csrf" content="([0-9a-f]{64})"', html)
+        self.token = found.group(1) if found else ""
+
+    def test_page_carries_a_per_process_token(self):
+        self.assertEqual(len(self.token), 64)
+
+    def _status(self, req: Request) -> tuple[int, dict]:
+        try:
+            with urlopen(req) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def _post(self, path: str, payload: dict, headers: dict) -> tuple[int, dict]:
+        req = Request(f"{self.base}{path}", data=json.dumps(payload).encode("utf-8"),
+                      headers=headers, method="POST")
+        return self._status(req)
+
+    def _session_at_freeze(self) -> str:
+        ok_headers = {"Content-Type": "application/json", "X-Open-Fleet-Token": self.token}
+        code, started = self._post("/api/sessions", {"mission": "ship-it", "goal": "Add GET /healthz"}, ok_headers)
+        self.assertEqual(code, 200, started)
+        sid = started["session"]["session_id"]
+        code, adv = self._post("/api/sessions/advance", {"session_id": sid, "receipt": {"ok": True}}, ok_headers)
+        self.assertEqual(code, 200, adv)
+        return sid
+
+    def _approvals(self, sid: str) -> dict:
+        data = json.loads((self.sdir / f"{sid}.json").read_text(encoding="utf-8"))
+        return data["approvals"]
+
+    def test_foreign_host_is_refused_on_get(self):
+        code, body = self._status(Request(f"{self.base}/api/sessions", headers={"Host": "evil.example"}))
+        self.assertEqual(code, 403, body)
+        code, body = self._status(Request(f"{self.base}/", headers={"Host": f"evil.example:{self.port}"}))
+        self.assertEqual(code, 403, body)
+        code, body = self._status(Request(f"{self.base}/api/health", headers={"Host": f"localhost:{self.port}"}))
+        self.assertEqual(code, 200, body)
+
+    def test_gate_approval_needs_json_same_origin_and_the_token(self):
+        sid = self._session_at_freeze()
+        approval = {"session_id": sid, "gate": "freeze", "actor": "Alice Human", "rationale": "Reviewed the spec"}
+        refused = (
+            (415, {"Content-Type": "text/plain", "X-Open-Fleet-Token": self.token}),
+            (403, {"Content-Type": "application/json", "X-Open-Fleet-Token": self.token,
+                   "Origin": "https://evil.example"}),
+            (403, {"Content-Type": "application/json", "X-Open-Fleet-Token": self.token,
+                   "Origin": f"http://127.0.0.1:{self.port + 1 if self.port < 65535 else 1}"}),
+            (403, {"Content-Type": "application/json", "X-Open-Fleet-Token": self.token,
+                   "Sec-Fetch-Site": "cross-site"}),
+            (403, {"Content-Type": "application/json"}),
+            (403, {"Content-Type": "application/json", "X-Open-Fleet-Token": "0" * 64}),
+            (403, {"Content-Type": "application/json", "X-Open-Fleet-Token": self.token,
+                   "Host": "evil.example"}),
+        )
+        for expected, headers in refused:
+            with self.subTest(headers=headers):
+                code, body = self._post("/api/sessions/approve", approval, headers)
+                self.assertEqual(code, expected, body)
+                self.assertNotIn("freeze", self._approvals(sid))
+
+        good = {"Content-Type": "application/json", "X-Open-Fleet-Token": self.token,
+                "Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"}
+        code, body = self._post("/api/sessions/approve", approval, good)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(self._approvals(sid)["freeze"]["approved"])
+
+    def test_session_start_without_the_token_writes_nothing(self):
+        code, body = self._post("/api/sessions", {"mission": "ship-it", "goal": "Add GET /healthz"},
+                                {"Content-Type": "application/json"})
+        self.assertEqual(code, 403, body)
+        self.assertFalse(self.sdir.exists())
 
 
 if __name__ == "__main__":
