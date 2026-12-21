@@ -336,6 +336,41 @@ class TestVerify(EgressBase):
         self.write_one(sink="comment")
         self.assertEqual(self.run_egress("verify").returncode, 0)
 
+    LEAP_OR_YEAR_ZERO = ("2026-06-30T23:59:60Z", "2026-06-30T23:59:60+00:00",
+                         "2026-01-01T00:00:60Z", "0000-01-01T00:00:00Z")
+
+    def test_a_leap_second_or_year_zero_ts_is_refused_on_write(self):
+        # AR-50 (#811): the native writer accepted second 60 and year 0000, which the reference
+        # verifier calls TAMPER, so one native write locked the reference engine out of the
+        # ledger. Both engines now refuse them on write (exit 2) and write nothing.
+        for ts in self.LEAP_OR_YEAR_ZERO:
+            with self.subTest(ts=ts):
+                r = self.write_one(extra=("--ts", ts))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertFalse(self.ledger.exists())
+
+    def test_a_ledger_carrying_a_leap_second_or_year_zero_ts_fails_verify(self):
+        # AR-50 (#811): the same receipt written by hand, its id recomputed, is refused by verify
+        # (exit 3) and nothing is chained onto it, in both engines.
+        self.assertEqual(self.write_one(extra=("--ts", "2026-01-01T00:00:00Z")).returncode, 0)
+        good = self.ledger.read_text(encoding="utf-8")
+        for ts in ("2026-06-30T23:59:59Z", *self.LEAP_OR_YEAR_ZERO):
+            with self.subTest(ts=ts):
+                record = json.loads(good)
+                record["ts"] = ts
+                body = {k: v for k, v in record.items() if k != "id"}  # "v" and the fields
+                record["id"] = hashlib.sha256(json.dumps(
+                    body, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+                self.ledger.write_text(json.dumps(record, separators=(",", ":"), ensure_ascii=True)
+                                       + "\n", encoding="utf-8")
+                r = self.run_egress("verify")
+                if ts not in self.LEAP_OR_YEAR_ZERO:  # the control: a real instant verifies
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    continue
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertEqual(self.write_one(sink="comment").returncode, 3)
+                self.assertEqual(len(self.lines()), 1)
+
 
 class TestAnchoredHead(EgressBase):
     """#312: a hash chain is tamper-evident against EDITS to a known chain. It says nothing about a

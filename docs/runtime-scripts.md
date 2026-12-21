@@ -1106,7 +1106,9 @@ absent remote-tracking ref; unnamed, an `origin/HEAD` that points at a local bra
 
 Rules (stable ids): `silenced-checker`, `test-made-easier`, `unfinished-work`,
 `assertion-removed` (removed lines in test paths that still exist, or that moved: a deleted
-test file whose lines reappear elsewhere is attributed to its destination),
+test file whose lines reappear elsewhere is attributed to its destination; the JUnit, Go,
+pytest-helper and mock assertion calls count, and so does an `assert...!` macro removed below
+the base blob's first `#[cfg(test)]` line of a `.rs` source file),
 `threshold-lowered` (a number in the constraints file that went down, or a row removed,
 re-keyed, or with its number replaced by a word; a dotted version of three or more parts is
 compared part by part, and a two-part `3.9` -> `3.10` whose decimal and part orders disagree is
@@ -2880,10 +2882,11 @@ Keys:
 > irreversibility: a bad default-branch merge is reverted in public, spend leaves the
 > machine, a moved denominator makes every completion claim unfalsifiable, a live
 > credential in a worker's context (`runtime/one-way-doors.json:live-credentials`) is an
-> incident whether or not it is used. The keyword nets exist so an unregistered wording
-> can never be auto-decided — and rewording cannot reclassify, because decisions.py
-> refuses any line tripping a net without the class (`runtime/one-way-doors.json:freeze`
-> carries the same shape: title, why, keywords).
+> incident whether or not it is used. The keyword nets are lists of registered wordings:
+> decisions.py refuses any line tripping a net without the class, and folding catches the
+> common rewordings of a listed phrase, but a wording no net lists is not caught, so the
+> class of a recorded decision is still reviewed (#811 AR-48;
+> `runtime/one-way-doors.json:freeze` carries the same shape: title, why, keywords).
 
 ## `pins.json`
 

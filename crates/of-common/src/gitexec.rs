@@ -247,6 +247,87 @@ pub fn custody_env(blanks: &[(OsString, OsString)]) -> Vec<(OsString, OsString)>
     env_map.into_iter().collect()
 }
 
+/// How long one git process may run (#811 AR-46), as the reference engine's `timeout=60`: a
+/// FIFO at `.gitattributes` or an ignore file blocked git, and the native floor with it, forever.
+const GIT_DEADLINE_SECS: u64 = 60;
+
+thread_local! {
+    /// A shorter deadline for this thread's git calls, set only by this module's tests.
+    static GIT_DEADLINE_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `cmd` (stdout and stderr piped) to completion within the git deadline. On expiry the
+/// child is killed and reaped and the call is an error, so the caller's could-not-run path
+/// (exit 2) runs and a custody directory it holds is dropped. The pipes are drained on threads,
+/// and their wait ends at the same deadline: a grandchild holding a pipe cannot outlast it.
+fn output_within_deadline(mut cmd: Command) -> Result<GitOutput, String> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let deadline = GIT_DEADLINE_OVERRIDE
+        .with(|d| d.get())
+        .unwrap_or(Duration::from_secs(GIT_DEADLINE_SECS));
+    let timed_out = || format!("git timed out after {} seconds", deadline.as_secs_f64());
+    let start = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("git failed to run: {err}"))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out_rx = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err_rx = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timed_out());
+            }
+            Ok(None) => {
+                std::thread::sleep(pause.min(deadline.saturating_sub(start.elapsed())));
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("git failed to run: {err}"));
+            }
+        }
+    };
+    let stdout = out_rx
+        .recv_timeout(deadline.saturating_sub(start.elapsed()))
+        .map_err(|_| timed_out())?;
+    let stderr = err_rx
+        .recv_timeout(deadline.saturating_sub(start.elapsed()))
+        .map_err(|_| timed_out())?;
+    Ok(GitOutput {
+        code: status.code().unwrap_or(1),
+        stdout,
+        stderr,
+    })
+}
+
 pub fn run_git_raw(
     lead: &[OsString],
     args: &[OsString],
@@ -261,14 +342,7 @@ pub fn run_git_raw(
         .stderr(Stdio::piped())
         .env_clear()
         .envs(custody_env(blanks));
-    let out = cmd
-        .output()
-        .map_err(|err| format!("git failed to run: {err}"))?;
-    Ok(GitOutput {
-        code: out.status.code().unwrap_or(1),
-        stdout: out.stdout,
-        stderr: out.stderr,
-    })
+    output_within_deadline(cmd)
 }
 
 pub fn run_git_repo(
@@ -752,6 +826,13 @@ fn path_kind(path: &Path) -> PathKind {
         }
         Err(_) => PathKind::Missing,
     }
+}
+
+/// The bytes of a regular file, opened without following a final symlink and without blocking
+/// (`O_NOFOLLOW | O_NONBLOCK` on unix); `Ok(None)` when it is gone, an error for a FIFO, device,
+/// socket, directory or symlink. The floor reads untracked files with it (#811 AR-45).
+pub fn read_regular_file_nofollow(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    open_regular_nonblock(path, true, None).map(|found| found.map(|(bytes, _)| bytes))
 }
 
 #[cfg(unix)]
@@ -1714,14 +1795,7 @@ impl Custody {
                 .env_clear()
                 .envs(custody_env(&all_blanks))
                 .env("GIT_OBJECT_DIRECTORY", obj_dir);
-            let out = cmd
-                .output()
-                .map_err(|err| format!("git failed to run: {err}"))?;
-            Ok(GitOutput {
-                code: out.status.code().unwrap_or(1),
-                stdout: out.stdout,
-                stderr: out.stderr,
-            })
+            output_within_deadline(cmd)
         } else {
             run_git_raw(&self.lead(), args, &all_blanks)
         }
@@ -1731,6 +1805,50 @@ impl Custody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #811 AR-46: a FIFO at `.gitattributes` blocks git; the call ends at the deadline as an
+    /// error, the blocked child is killed, and the custody directory goes with the Custody.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_call_blocked_on_a_fifo_ends_at_the_deadline() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("a.txt"), "a\n").expect("write");
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(repo.join("a.txt"), "b\n").expect("write");
+        let made = Command::new("mkfifo")
+            .arg(repo.join(".gitattributes"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        GIT_DEADLINE_OVERRIDE.with(|d| d.set(Some(std::time::Duration::from_secs(2))));
+        let custody = Custody::open(repo).expect("custody");
+        let custody_dir = custody._tmp.path().to_path_buf();
+        let args: Vec<OsString> = ["diff", "HEAD", "--"].iter().map(OsString::from).collect();
+        let err = custody
+            .run(&args, &[])
+            .expect_err("a blocked git must not hang");
+        assert!(err.contains("timed out"), "{err}");
+        drop(custody);
+        assert!(!custody_dir.exists(), "the custody directory is removed");
+        let err = run_git_repo(repo, &["diff", "HEAD", "--"], &[]).expect_err("blocked");
+        assert!(err.contains("timed out"), "{err}");
+        GIT_DEADLINE_OVERRIDE.with(|d| d.set(None));
+        let ok = run_git_repo(repo, &["rev-parse", "HEAD"], &[]).expect("rev-parse");
+        assert_eq!(ok.code, 0);
+    }
 
     #[test]
     fn oversized_git_config_fails_closed() {

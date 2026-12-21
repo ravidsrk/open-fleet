@@ -357,13 +357,32 @@ TRAPPED_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
 def group_alive(pgid):
+    """Whether a process of group `pgid` still runs (AR-129, #811). A member that exited stays a
+    zombie until its parent reaps it (for good where pid 1 does not reap), and `killpg(pgid, 0)`
+    keeps answering for it, so where /proc is this process's own process table the members'
+    states decide, by the rule of runtime/providers/posix.py `_group_live_pids`: a `Z` whose
+    other threads still run is alive (AR-117), and /proc counts only when /proc/self names this
+    process (AR-125). Only "no such process" from the probe means gone (AR-124): EPERM leaves
+    the table to decide, and with no table the group is alive."""
     try:
         os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return False  # the number now belongs to someone else's group: ours is gone
-    return True
+    except OSError as exc:  # EPERM: members are left that this user may not signal
+        if isinstance(exc, ProcessLookupError):
+            return False
+    try:
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return True
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return True
+    for name in names:
+        try:
+            fields = Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[-1].split()
+            if int(fields[2]) == pgid and not (fields[0] in ("Z", "X") and int(fields[17]) <= 1):
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
 
 
 def kill_group(pgid, wait_s=10.0):

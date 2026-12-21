@@ -8,6 +8,7 @@ running, Docker commits that never reached the host, cleanup that deleted unsave
 """
 from __future__ import annotations
 
+import errno
 import importlib
 import json
 import os
@@ -829,6 +830,42 @@ class TestAProcessWhoseMainThreadExitedIsAlive(unittest.TestCase):
         self.assertIs(self.posix.PosixWorktreeProvider._backend_alive(fake, row), True)
 
 
+class TestAThreadDirectoryThatVanishedNeverFailsTheOrphanProof(unittest.TestCase):
+    """A process can be reaped while the orphan proof reads it: the kernel then answers ENOENT for
+    its /proc/<pid>/task, or ESRCH when it goes while the path is walked. pathlib's glob let the
+    first out on Python 3.11 and the second on 3.11 and 3.12, out of `_group_members_under`, which
+    the stop reads BEFORE it signals the group: the stop raised with the fence recorded and
+    nothing signalled. Off Linux no thread directory is listed, so the same assertion holds."""
+
+    GONE = {"reaped before its threads were listed": (errno.ENOENT, ("scandir", "listdir")),
+            "reaped while its path was walked": (errno.ESRCH, ("stat", "scandir", "listdir"))}
+
+    def test_a_live_member_is_still_proven_when_thread_directories_cannot_be_read(self):
+        posix = _posix()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        worktree = Path(tmp.name).resolve()
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=str(worktree),
+                                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
+        self.assertTrue(_wait_for(lambda: posix._group_members_under(proc.pid, (worktree,)) == [proc.pid], timeout=10),
+                        "the member never showed in its worktree")
+
+        def answering(real, number):
+            def call(path=".", *args, **kwargs):
+                name = os.fspath(path) if isinstance(path, os.PathLike) else path
+                if isinstance(name, str) and re.fullmatch(r"/proc/\d+/task", name):
+                    raise OSError(number, os.strerror(number), name)
+                return real(path, *args, **kwargs)
+            return call
+
+        for how, (number, calls) in self.GONE.items():
+            with self.subTest(how), mock.patch.multiple(os, **{name: answering(getattr(os, name), number)
+                                                                 for name in calls}):
+                self.assertEqual(posix._group_members_under(proc.pid, (worktree,)), [proc.pid])
+
+
 class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
     """`killpg` reaches one process group, and a worker's processes do not all stay in it: GNU
     `timeout` runs its command in a group of its own, `setsid` and a job-control shell start a new
@@ -1158,12 +1195,19 @@ class TestTmuxWorkerLifecycle(PosixRealProcessBase):
         if not self.has_tmux:
             return
         got = Path(self.tmp.name) / "got.txt"
-        reader = f"IFS= read -r line; printf '%s' \"$line\" > {shlex.quote(str(got))}"
+        # The reader writes a side file and renames it: `got` appears only once it holds the line,
+        # so a poll can never read it between the redirection's open and the write (AR-128).
+        q = shlex.quote(str(got))
+        reader = f"IFS= read -r line; printf '%s' \"$line\" > {q}.part && mv {q}.part {q}"
         handle = self.prov.terminal_create(worktree="current", title="reader", command=reader)["terminal"]["handle"]
         sent = self.prov.dispatch(["terminal", "send", "--terminal", handle, "--text=-R"])
         self.assertTrue(sent["send"]["accepted"])
         self.assertTrue(_wait_for(got.is_file), "the reader never got a line")
         self.assertEqual(got.read_text(encoding="utf-8"), "-R", "the payload was eaten as a tmux flag")
+        # The terminal's monitor writes its final state after the reader exits: wait for it, so the
+        # temporary directory is not removed under it (AR-128).
+        self.assertTrue(_wait_for(lambda: self.prov.terminal_show(handle)["terminal"]["state"] == "exited"),
+                        "the reader's terminal never exited")
 
     def test_a_server_the_spawn_starts_never_hands_one_workers_launch_env_to_the_next(self):
         """The first spawn into NO server starts one, and that client's env becomes the server's

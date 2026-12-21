@@ -971,9 +971,19 @@ def _cwd_under(cwd: str, wanted: list[str]) -> bool:
 def _cwd_of(entry: Path) -> str | None:
     """The cwd of the process at /proc/<pid> `entry`, None when it cannot be read. A process whose
     main thread has exited has none of its own; a thread of it that still runs answers (AR-117)."""
-    for link in (entry / "cwd", *sorted((entry / "task").glob("*/cwd"))):
+    try:
+        return os.readlink(entry / "cwd")
+    except OSError:
+        # os.listdir, not pathlib's glob: glob let the error of a process that went since it was
+        # listed out (ENOENT on Python 3.11, ESRCH on 3.11 and 3.12), which failed a stop after
+        # its fence was recorded and before it signalled the group (AR-130, #811).
         try:
-            return os.readlink(link)
+            threads = sorted(os.listdir(entry / "task"))
+        except OSError:
+            return None
+    for tid in threads:
+        try:
+            return os.readlink(entry / "task" / tid / "cwd")
         except OSError:
             continue
     return None

@@ -468,6 +468,38 @@ fn upgrade_own_floor_entries(entries: &mut [Value], quoted_bin: &str) -> bool {
     changed
 }
 
+/// Host timeout for our Stop/TaskCompleted floor hook (#811 AR-45). The floor ends its own run
+/// at `HOOK_DEADLINE_SECS` in crates/of-floor (100 s) with a could-not-run block, well inside this, so a
+/// slow tree never reads as a hook the host killed without a decision.
+const FLOOR_HOOK_TIMEOUT_SECS: u64 = 120;
+
+/// Raise the timeout of our own floor entries written with a shorter one (older installs: 30 s).
+fn raise_own_floor_timeouts(entries: &mut [Value]) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        let Some(arr) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for h in arr.iter_mut() {
+            let own = h
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(is_own_floor_command);
+            let short = h
+                .get("timeout")
+                .and_then(Value::as_f64)
+                .is_some_and(|t| t < FLOOR_HOOK_TIMEOUT_SECS as f64);
+            if own && short {
+                if let Some(map) = h.as_object_mut() {
+                    map.insert("timeout".to_string(), json!(FLOOR_HOOK_TIMEOUT_SECS));
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn is_own_deny_command(cmd: &str) -> bool {
     parse_own_open_fleet(cmd).is_some_and(|c| {
         c.args.first().map(String::as_str) == Some("deny-hook")
@@ -1059,6 +1091,9 @@ fn merge_claude_hooks_inner(
         if upgrade_own_floor_entries(entries, &quoted_bin) {
             changed = true;
         }
+        if raise_own_floor_timeouts(entries) {
+            changed = true;
+        }
         let already = entries.iter().any(|entry| {
             entry
                 .get("hooks")
@@ -1080,7 +1115,7 @@ fn merge_claude_hooks_inner(
                     {
                         "type": "command",
                         "command": floor_cmd,
-                        "timeout": 30
+                        "timeout": FLOOR_HOOK_TIMEOUT_SECS
                     }
                 ]
             }));
@@ -1557,6 +1592,42 @@ mod tests {
         assert!(pre.contains(&user_pre.to_string()));
         assert!(pre.contains(&"'open-fleet' hook --mode deny".to_string()));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_floor_hook_timeout_outlasts_the_floor_deadline_and_old_entries_are_raised() {
+        // AR-45 (#811): a 30 s host timeout killed a slow floor without a decision.
+        let tmp = fresh_tmp("floor-timeout");
+        let fresh = tmp.join("fresh.json");
+        merge_claude_floor_hooks(&fresh, "open-fleet", false).expect("merge");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&fresh).expect("read")).expect("json");
+        for event in ["Stop", "TaskCompleted"] {
+            let hook = &parsed["hooks"][event][0]["hooks"][0];
+            assert_eq!(hook["timeout"], json!(FLOOR_HOOK_TIMEOUT_SECS), "{hook}");
+        }
+
+        let old = tmp.join("old.json");
+        fs::write(
+            &old,
+            r#"{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"'open-fleet' hook --mode floor","timeout":30},{"type":"command","command":"/usr/local/bin/user-hook","timeout":5}]}]}}"#,
+        )
+        .expect("write");
+        merge_claude_floor_hooks(&old, "open-fleet", false).expect("merge old");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&old).expect("read")).expect("json");
+        let stop = parsed["hooks"]["Stop"].as_array().expect("arr");
+        assert_eq!(stop.len(), 1, "the old entry is raised, not duplicated");
+        assert_eq!(
+            stop[0]["hooks"][0]["timeout"],
+            json!(FLOOR_HOOK_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            stop[0]["hooks"][1]["timeout"],
+            json!(5),
+            "a user's hook is not touched"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

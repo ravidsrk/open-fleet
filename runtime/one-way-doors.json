@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "The fleet's one-way door registry — the single enumerated list that gate-classification.md's classification table and sandbox-policy.md's Ask-First bucket point at (#366: freeze entered through gate-classification's freeze-gate prose and mission-scheduling, not the old MD list, so the registry now OWNS the enumeration). A door is hard or impossible to reverse, or out of the fleet's authority: HUMAN ONLY, never auto-resolved, never defaulted on timeout. Each door carries a keyword net of destructive PHRASINGS. The net exists so an unregistered wording can never be auto-decided: runtime/scripts/decisions.py refuses a DECISIONS line whose text matches a net but whose class is not one-way, and refuses a one-way line that carries no human source. Keywords are matched as substrings against the whole line after decisions.py fold() canonicalisation (case, hyphens and punctuation flatten; filler words drop; common verb forms and a small destructive-verb synonym set fold to one token), so each is a multi-word phrase — a single common word would fire on ordinary prose and train people to ignore the refusal.",
+  "note": "The fleet's one-way door registry — the single enumerated list that gate-classification.md's classification table and sandbox-policy.md's Ask-First bucket point at (#366: freeze entered through gate-classification's freeze-gate prose and mission-scheduling, not the old MD list, so the registry now OWNS the enumeration). A door is hard or impossible to reverse, or out of the fleet's authority: HUMAN ONLY, never auto-resolved, never defaulted on timeout. Each door carries a keyword net of destructive PHRASINGS. The net is a list of registered wordings, not a classifier: runtime/scripts/decisions.py refuses a DECISIONS line whose text matches a net but whose class is not one-way, and refuses a one-way line that carries no human source. Keywords are matched as substrings against the whole line after decisions.py fold() canonicalisation (case, hyphens and punctuation flatten; filler words drop; common verb forms and a small destructive-verb synonym set fold to one token), so each is a multi-word phrase — a single common word would fire on ordinary prose and train people to ignore the refusal. A wording no net lists is not caught, so the class of every recorded decision is still reviewed (#811 AR-48).",
   "doors": [
     {
       "id": "merge-to-default",
@@ -24,7 +24,17 @@
         "force push to master",
         "land on main",
         "land on master",
-        "land on the default branch"
+        "land on the default branch",
+        "force-with-lease to main",
+        "force-with-lease to master",
+        "rewrite published history",
+        "rewrite history on main",
+        "rewrite the history of main",
+        "overwrite main with",
+        "overwrite master with",
+        "disable branch protection",
+        "remove branch protection",
+        "turn off branch protection"
       ]
     },
     {
@@ -48,7 +58,15 @@
         "push to production",
         "push to prod",
         "take it live",
-        "go live in production"
+        "go live in production",
+        "publish to npm",
+        "publish to pypi",
+        "publish to crates.io",
+        "cargo publish",
+        "twine upload",
+        "make the repo public",
+        "make the repository public",
+        "change the repository visibility"
       ]
     },
     {
@@ -104,7 +122,16 @@
         "rm -rf",
         "tear down the environment",
         "get rid of the database",
-        "empty the bucket"
+        "empty the bucket",
+        "delete the tag",
+        "delete the release tag",
+        "move the tag",
+        "delete the backups",
+        "delete all records",
+        "delete all customer",
+        "delete the customer records",
+        "tear down the cluster",
+        "delete the cluster"
       ]
     },
     {

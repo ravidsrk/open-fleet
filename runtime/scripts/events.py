@@ -382,9 +382,29 @@ def append_events(path, events):
             fh.seek(0)
             text = fh.read()
             lines = _raw_lines(text)
+            # Verify the whole chain BEFORE writing a byte: chaining a new event onto a torn,
+            # edited or schema-invalid line would bury the damage under a valid-looking link.
+            # The Rust twin refuses the same records with the same messages (AR-49, #811).
+            chained = None
             for lineno, raw in enumerate(lines, 1):
                 if not raw or raw != raw.strip():
                     raise EventsError(f"{path}:{lineno}: blank or padded line in event record")
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    rec = None
+                if not isinstance(rec, dict) or not isinstance(rec.get("prev"), str):
+                    raise EventsError(f"{path}:{lineno}: unparseable line or missing prev — "
+                                      "refusing to append onto a corrupt event record")
+                if rec["prev"] != ("" if chained is None else sha256_hex(chained)):
+                    raise EventsError(f"{path}:{lineno}: prev does not match the previous raw "
+                                      "line — refusing to append onto a corrupt event record")
+                try:
+                    _instant(normalize({k: v for k, v in rec.items() if k != "prev"},
+                                       strict=False)["observed_at"])
+                except ValueError as err:
+                    raise EventsError(f"{path}:{lineno}: {err}") from err
+                chained = raw
             if text and not text.endswith("\n"):
                 # The reader accepts a last line with no newline; appending after it would glue
                 # two objects onto one line. Ending it changes no raw line, so no link moves

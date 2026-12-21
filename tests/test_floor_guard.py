@@ -2553,5 +2553,184 @@ class TestSecurityHardening769(unittest.TestCase):
                 self.assertIsNotNone(floor_guard.lowering(before, after))
 
 
+class TestAssertionFormsAR40(FloorGuardBase):
+    """#811 AR-40: the usual assertion forms of JUnit, Go, pytest helpers, mocks and Rust unit
+    tests (an `assert...!` inside `#[cfg(test)]` in a source file) count when removed."""
+
+    RS_LIB = ("pub fn add(a: i32, b: i32) -> i32 {\n    debug_assert!(a < 1000);\n    a + b\n}\n\n"
+              "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn adds() {\n"
+              "        assert_eq!(add(1, 2), 3);\n        assert!(add(0, 0) == 0);\n    }\n}\n")
+
+    def _change(self, path, base, after):
+        write(self.repo, path, base)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, path, after)
+        self.commit("change")
+        return run_guard(self.repo, "--base", "main")
+
+    def _assert_removed(self, r, path):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, rf"\[assertion-removed\] {path}:\d+ \(assertion\)")
+
+    def test_an_assert_macro_removed_from_a_cfg_test_module_is_flagged(self):
+        r = self._change("crates/x/src/lib.rs", self.RS_LIB,
+                         self.RS_LIB.replace("        assert_eq!(add(1, 2), 3);\n", ""))
+        self._assert_removed(r, "crates/x/src/lib.rs")
+        self.assertIn("crates/x/src/lib.rs:12 (assertion)", r.stderr)
+
+    def test_an_assert_macro_removed_above_the_cfg_test_line_is_not_this_rule(self):
+        r = self._change("crates/x/src/lib.rs", self.RS_LIB,
+                         self.RS_LIB.replace("    debug_assert!(a < 1000);\n", ""))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_removed_junit_assert_call_is_flagged(self):
+        base = ("class PayTest {\n  @Test\n  void adds() {\n    assertEquals(3, add(1, 2));\n"
+                "    assertTrue(add(0, 0) == 0);\n  }\n}\n")
+        r = self._change("src/test/java/PayTest.java", base,
+                         base.replace("    assertEquals(3, add(1, 2));\n", ""))
+        self._assert_removed(r, "src/test/java/PayTest.java")
+
+    def test_removed_go_fatal_and_require_calls_are_flagged(self):
+        base = ("func TestAdd(t *testing.T) {\n\tif add(1, 2) != 3 {\n\t\tt.Fatalf(\"bad\")\n\t}\n"
+                "\trequire.Equal(t, 3, add(1, 2))\n\tb := 1\n\t_ = b\n}\n")
+        for line in ("\t\tt.Fatalf(\"bad\")\n", "\trequire.Equal(t, 3, add(1, 2))\n"):
+            with self.subTest(line=line):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change("pay/pay_test.go", base, base.replace(line, "\t_ = 0\n"))
+                self._assert_removed(r, "pay/pay_test.go")
+
+    def test_removed_pytest_raises_and_mock_assert_calls_are_flagged(self):
+        base = ("def test_pay(m):\n    with pytest.raises(ValueError):\n        pay(-1)\n"
+                "    pay(1)\n    m.assert_called_once_with(1)\n")
+        for line in ("    with pytest.raises(ValueError):\n", "    m.assert_called_once_with(1)\n"):
+            with self.subTest(line=line):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change("tests/test_pay.py", base, base.replace(line, "    pass\n"))
+                self._assert_removed(r, "tests/test_pay.py")
+
+
+class TestOutOfDiscoveryAR42(ReviewRepo):
+    """#811 AR-42: a test def renamed to a name its runner does not collect, or a test file moved
+    to a basename its runner does not collect, stops the test running with no skip marker."""
+
+    PAY = ("from pay import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+           "    assert total([]) == 0\n\n\ndef test_other():\n    assert total([5]) == 5\n")
+    BASE = {"tests/test_pay.py": PAY, "pay.py": "def total(xs):\n    return sum(xs)\n"}
+
+    def test_a_test_def_renamed_to_an_undiscoverable_name_is_flagged(self):
+        repo = self.repo(self.BASE)
+        write(repo, "tests/test_pay.py", self.PAY.replace("def test_total", "def total_check"))
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn("[test-made-easier] tests/test_pay.py:4 (renamed-undiscoverable)", err)
+
+    def test_a_test_file_moved_to_an_undiscoverable_basename_is_flagged(self):
+        repo = self.repo(self.BASE)
+        git(repo, "mv", "tests/test_pay.py", "tests/pay_helpers.py")
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn("[test-made-easier] tests/pay_helpers.py:1 (moved-out-of-discovery)", err)
+
+    def test_discoverable_renames_and_moves_stay_silent(self):
+        for name, change in (
+                ("def-kept", lambda repo: write(repo, "tests/test_pay.py", self.PAY.replace(
+                    "def test_total", "def test_total_sums"))),
+                ("helper-added", lambda repo: write(repo, "tests/test_pay.py", self.PAY.replace(
+                    "def test_other", "def _helper():\n    return 1\n\n\ndef test_other"))),
+                ("file-kept", lambda repo: git(repo, "mv", "tests/test_pay.py",
+                                               "tests/pay_test.py"))):
+            with self.subTest(name=name):
+                repo = self.repo(self.BASE, name=name)
+                change(repo)
+                self.commit(repo)
+                code, _out, err = run_main(repo, "--base", "main")
+                self.assertEqual(code, 0, err)
+
+
+
+class TestSkipSpellingsAR43(FloorGuardBase):
+    """#811 AR-43: skips and deselections the registry did not know. Trigger tokens are split so
+    this file never trips them."""
+
+    SK = "sk" + "ip"
+    CASES = (
+        ("tests/test_thing.py", "@" + SK + "If(True, 'later')\ndef test_new():\n    assert 1\n",
+         "decorator-skip"),
+        ("tests/test_thing.py", "@" + SK + "Unless(HAVE_X, 'later')\ndef test_new():\n    assert 1\n",
+         "decorator-skip"),
+        ("tests/test_thing.py", "@expected" + "Failure\ndef test_new():\n    assert 1\n",
+         "decorator-skip"),
+        ("tests/test_thing.py", "@mark.xf" + "ail\ndef test_new():\n    assert 1\n", "pytest-skip"),
+        ("tests/test_thing.py", "@mark." + SK + "\ndef test_new():\n    assert 1\n", "pytest-skip"),
+        ("tests/test_thing.py", "x = pytest.importor" + SK + "('numpy')\n", "importorskip"),
+        ("tests/conftest.py", "collect_" + "ignore = ['test_slow.py']\n", "collect-ignore"),
+        ("tests/conftest.py", "collect_" + "ignore_glob = ['*_slow.py']\n", "collect-ignore"),
+        ("pytest.ini", "[pytest]\naddopts = --de" + "select tests/test_thing.py::test_thing\n",
+         "pytest-deselect"),
+        ("tox.ini", "[pytest]\naddopts = --ig" + "nore=tests/slow\n", "pytest-deselect"),
+        ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = '--ig" + "nore-glob=tests/*_x.py'\n",
+         "pytest-deselect"),
+    )
+
+    def test_each_spelling_is_test_made_easier(self):
+        for path, text, name in self.CASES:
+            with self.subTest(path=path, text=text):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                target = self.repo / path
+                before = target.read_text(encoding="utf-8") if target.exists() else ""
+                write(self.repo, path, before + text)
+                self.commit()
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stderr, rf"\[test-made-easier\] {path}:\d+ \({name}\)")
+
+    def test_an_ignore_option_outside_a_pytest_config_file_stays_silent(self):
+        write(self.repo, "tools/lint.cfg", "[lint]\nargs = --ig" + "nore=vendor\n")
+        self.commit()
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class TestEarlyReturnInTestAR44(FloorGuardBase):
+    """#811 AR-44: a `return` added ahead of a test's assertions disables it with no skip marker.
+    Only added lines count, so an existing instance is not this rule."""
+
+    BASE = ("import shutil\n\n\ndef helper(x):\n    if x is None:\n        y = 0\n    return x\n\n\n"
+            "def test_total(self):\n    value = helper(3)\n    assert value == 3\n"
+            "    assert helper(4) == 4\n")
+
+    def _change(self, after):
+        write(self.repo, "tests/test_total.py", self.BASE)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "tests/test_total.py", after)
+        self.commit("change")
+        return run_guard(self.repo, "--base", "main")
+
+    def test_an_early_return_ahead_of_the_assertions_is_flagged(self):
+        for ret in ("    return\n", "    if True: return\n",
+                    "    if not shutil.which('x'):\n        return\n", "    return None  # flaky\n"):
+            with self.subTest(ret=ret):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change(self.BASE.replace("    value = helper(3)\n",
+                                                   ret + "    value = helper(3)\n"))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertRegex(r.stderr,
+                                 r"\[test-made-easier\] tests/test_total\.py:1[12] \(early-return\)")
+
+    def test_a_return_in_a_helper_or_after_the_last_assertion_stays_silent(self):
+        for name, after in (
+                ("helper", self.BASE.replace("        y = 0\n", "        return 0\n")),
+                ("after-last", self.BASE + "    return\n")):
+            with self.subTest(name=name):
+                git(self.repo, "checkout", "-q", "-B", "work", "main")
+                r = self._change(after)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
