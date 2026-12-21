@@ -403,3 +403,25 @@ class TheNpmWrapperIsNamedHonestlyAR58(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheChecksumClaimIsHonestAR59(unittest.TestCase):
+    """#811 AR-59: the installers compare a download with the `.sha256` of the same release,
+    which catches corruption but not a substituted release. The docs say so, and the release
+    workflow never overwrites a published asset."""
+
+    def test_the_docs_say_what_the_engine_checksum_proves_and_does_not(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertFalse("SHA-256-verified static binary" in readme, "README oversells the checksum")
+        self.assertIn("not a substituted release", readme)
+        install = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
+        self.assertIn("What the engine download's checksum proves", install)
+        self.assertIn("It does not prove who built the binary", install)
+        threat = (ROOT / "runtime" / "threat-model.md").read_text(encoding="utf-8")
+        self.assertIn("catches\ncorruption, not a substituted release", threat)
+
+    def test_the_release_workflow_never_overwrites_an_asset(self):
+        wf = (ROOT / ".github" / "workflows" / "release-engine.yml").read_text(encoding="utf-8")
+        code = [ln for ln in wf.splitlines() if not ln.lstrip().startswith("#")]
+        self.assertEqual([ln for ln in code if "--clobber" in ln], [])
+        self.assertIn('gh release upload "$TAG_NAME" dist/*', wf)
