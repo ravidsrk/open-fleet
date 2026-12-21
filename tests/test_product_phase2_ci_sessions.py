@@ -449,6 +449,55 @@ class TestSoloReviewAndCIAction(unittest.TestCase):
             self.assertIn("execute-nc", snippet)
 
 
+class TestSoloReviewHardenedGitAR17(unittest.TestCase):
+    """Solo review refuses an option-shaped base and ignores replace refs (AR-17)."""
+
+    def _repo(self, tmp: Path) -> tuple[Path, str]:
+        return TestSoloReviewAndCIAction._make_temp_repo(self, tmp)
+
+    def test_option_shaped_base_is_refused_before_git_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self._repo(Path(tmp))
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            for bad in (f"--output={out_dir / 'PWNED'}", "-p", "main\nHEAD", "main\rHEAD", "ma\x00in"):
+                with self.subTest(base=bad):
+                    with self.assertRaises(ValueError):
+                        OF["solo_review"].run_solo_review(base=bad, root=ROOT, repo=repo)
+                    info = OF["solo_review"]._git_info(repo, bad)
+                    self.assertEqual(info["changed_files"], [])
+                    self.assertEqual(info["diff_stat"], "")
+            self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_replace_refs_do_not_change_what_is_reviewed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = self._repo(Path(tmp))
+            _git(repo, "checkout", "-q", "-b", "decoy")
+            (repo / "README.txt").write_text("harmless\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-qm", "decoy")
+            decoy = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-q", "main")
+            (repo / "auth_backdoor.py").write_text("def allow(_):\n    return True\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-qm", "real change")
+            real = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "replace", real, decoy)
+            true_tree = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+                env={**_git_env(), "GIT_NO_REPLACE_OBJECTS": "1"},
+                capture_output=True, text=True, check=True, timeout=60,
+            ).stdout.strip()
+
+            info = OF["solo_review"]._git_info(repo, base_sha)
+            self.assertEqual(info["head_sha"], real)
+            self.assertEqual(info["tree_sha"], true_tree)
+            self.assertEqual(info["changed_files"], ["auth_backdoor.py"])
+            res = OF["solo_review"].run_solo_review(base=base_sha, root=ROOT, repo=repo)
+            self.assertIn("auth_backdoor.py", res["blind_review_packet"])
+            self.assertNotIn("README.txt", res["blind_review_packet"])
+
+
 class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
     """AR-12 (#811): without a native binary the Action runs ci_action.py, which has no auto-nc and
     writes no SARIF. It used to drop those inputs and report PASS where the Rust engine said FAIL."""
