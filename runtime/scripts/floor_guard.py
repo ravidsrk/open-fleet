@@ -652,11 +652,13 @@ def shape_key(text):
 def lowering(before_text, after_text):
     """How `after_text` lowers `before_text` (same-key constraints lines), or None: a dotted
     version that went down (`_version_lowering`), else a number that went down
-    (`_value_lowering`), else a tolerance or ceiling that went up (`_loosening`)."""
+    (`_value_lowering`), else a tolerance or ceiling that went up (`_loosening`), else what the
+    native engine's measure comparison reads as weaker (`_measure_lowering`, #811 AR-112)."""
     detail, before_text, after_text = _version_lowering(before_text, after_text)
     if detail:
         return detail
-    return _value_lowering(before_text, after_text) or _loosening(before_text, after_text)
+    return (_value_lowering(before_text, after_text) or _loosening(before_text, after_text)
+            or _measure_lowering(before_text, after_text))
 
 
 # A dotted token: `3.11`, `8.30.1`. Read as a decimal, `8.30.1` was 8.3 and then 1 (#811 AR-36).
@@ -873,6 +875,234 @@ def _value_lowering(before_text, after_text):
     for acell in a_cells[len(b_cells):]:
         if numbers(acell) and (_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell)):
             return f"a floor-shaped number was added: {numbers(acell)[0]:g}"
+    return None
+
+
+# The native engine's measure comparison (crates/of-floor/src/thresholds.rs `value_lowering`),
+# ported: it reads each number with its unit (bytes and durations on one scale), its direction
+# (floor or ceiling) and its position, where the checks above compare bare values. Run after
+# them, it only ever adds a finding: two floors swapped on one line, a unit widened under an
+# unchanged number, a ceiling raised while its clause moved, a second number under `min`/`max`.
+_M_NUMBER_UNIT = re.compile(r"(-)?(\d+(?:\.\d+)?|\.\d+)([ \t]?)(%|[A-Za-zµμ]+)?")
+_M_FLOOR_WORDS = re.compile(
+    r">=|<=|≥|≤|\bfloor\b|\bceiling\b|\bthreshold\b|\beffective\b|\bmin(?:imum)?\b|"
+    r"\bmax(?:imum)?\b|\bat least\b|\bat most\b|\bunder\b|\bbelow\b|"
+    r"\bno (?:lower|less|fewer|higher|more|greater)\b", re.IGNORECASE)
+_M_COMPARATOR_NUMERIC = re.compile(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*-?(?:\d|\.\d)")
+_M_TRAILING_COMPARATOR = re.compile(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*$")
+_M_LEADING_NUMBER = re.compile(r"^[ \t]+-?(?:\d|\.\d)")
+_M_BYTES = {"b": 1.0, "byte": 1.0, "bytes": 1.0, "kb": 1e3, "kib": 1024.0, "mb": 1e6,
+            "mib": 1048576.0, "gb": 1e9, "gib": 1073741824.0, "tb": 1e12,
+            "tib": 1099511627776.0}
+_M_DURATION = {**dict.fromkeys(("ns", "nsec", "nsecs"), 1.0),
+               **dict.fromkeys(("us", "µs", "μs", "usec", "usecs"), 1e3),
+               **dict.fromkeys(("ms", "msec", "msecs"), 1e6),
+               **dict.fromkeys(("s", "sec", "secs", "second", "seconds"), 1e9),
+               **dict.fromkeys(("m", "min", "mins", "minute", "minutes"), 6e10),
+               **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), 3.6e12)}
+
+
+def _m_fold(text):
+    return unicodedata.normalize("NFKC", text.replace("\uff5c", "|").replace("\u2212", "-"))
+
+
+def _m_cells(text):
+    folded = _m_fold(text).strip()
+    if folded.startswith("|"):
+        return [c.strip() for c in folded.strip("|").split("|")]
+    return [folded]
+
+
+def _m_classify(unit):
+    """(dimension, scale) of a lower-cased unit: bytes and durations share a scale."""
+    if unit == "":
+        return "", 1.0
+    if unit == "%":
+        return "%", 1.0
+    if unit in _M_BYTES:
+        return "bytes", _M_BYTES[unit]
+    if unit in _M_DURATION:
+        return "duration", _M_DURATION[unit]
+    return ("other", unit), 1.0
+
+
+def _m_known_unit(raw_unit):
+    if raw_unit in ("B", "%"):
+        return True
+    low = "".join(ch.lower() if ch.isascii() else ch for ch in raw_unit)
+    return low != "b" and (low in _M_BYTES or low in _M_DURATION)
+
+
+def _m_parse(text, ceiling):
+    """The measures of a cell: dicts of value, unit, dim, norm, ceiling, comparator."""
+    cleaned = _NOT_A_THRESHOLD.sub(" ", _m_fold(text))
+    out, prev_end = [], 0
+    for m in _M_NUMBER_UNIT.finditer(cleaned):
+        number = m.group(2)
+        prev = cleaned[m.start() - 1] if m.start() else ""
+        prev_is_ident = prev != "" and prev.isascii() and (prev.isalnum() or prev == "_")
+        if (number.startswith(".") and prev_is_ident) or not number.isascii():
+            continue
+        value = float(number)
+        if m.group(1) and not prev_is_ident and value != 0.0:
+            value = -value
+        unit = ""
+        if m.group(4) and not (m.group(3) and _M_LEADING_NUMBER.match(cleaned[m.end():])
+                               and not _m_known_unit(m.group(4))):
+            unit = m.group(4).lower()
+        between = cleaned[prev_end:m.start()]
+        direction = _last_direction(between, _DIR_CUE)
+        if direction is not None:
+            ceiling = direction
+        dim, scale = _m_classify(unit)
+        out.append({"value": value, "unit": unit, "dim": dim, "norm": value * scale,
+                    "ceiling": ceiling,
+                    "comparator": bool(_M_TRAILING_COMPARATOR.search(between))})
+        prev_end = m.end()
+    return out
+
+
+def _m_g(value):
+    if value == 0:
+        return "0"
+    if value == int(value) and abs(value) < 1e6:
+        return str(int(value))
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def _m_weaker(old, new):
+    before, after = ((old["norm"], new["norm"]) if old["dim"] == new["dim"]
+                     else (old["value"], new["value"]))
+    return after > before if old["ceiling"] else after < before
+
+
+def _m_same(a, b):
+    return a["dim"] == b["dim"] and abs(a["norm"] - b["norm"]) <= 1e-12 * max(abs(a["norm"]), 1.0)
+
+
+def _m_change(old, new):
+    if old["unit"] != new["unit"] and (old["unit"] or new["unit"]):
+        return f"{_m_g(old['value'])}{old['unit']} -> {_m_g(new['value'])}{new['unit']}"
+    return f"{_m_g(old['value'])} -> {_m_g(new['value'])}"
+
+
+def _m_flipped(bcell, acell):
+    b_ge, a_ge = len(_GE_COMP.findall(bcell)), len(_GE_COMP.findall(acell))
+    b_le, a_le = len(_LE_COMP.findall(bcell)), len(_LE_COMP.findall(acell))
+    return (b_ge > 0 and a_ge < b_ge and a_le > b_le) or (b_le > 0 and a_le < b_le and a_ge > b_ge)
+
+
+def _m_pick(old, weaker, key, lowest):
+    """One of `weaker` by `key`: the lowest, or the highest (the native tie order)."""
+    ranked = sorted(weaker, key=lambda m: m[key])
+    return ranked[0] if lowest else ranked[-1]
+
+
+def _m_compare_cell(bcell, acell, ceiling):
+    """How `acell` weakens `bcell`, or None (native `compare_single_cell`)."""
+    bcell, acell = _m_fold(bcell), _m_fold(acell)
+    if _m_flipped(bcell, acell):
+        return "comparator direction flipped"
+    b_meas, a_meas = _m_parse(bcell, ceiling), _m_parse(acell, ceiling)
+    if b_meas and _COMPARATOR.search(bcell) and not _M_COMPARATOR_NUMERIC.search(acell):
+        return "criterion no longer compares against a number"
+    if not b_meas:
+        return None
+    if not a_meas:
+        return f"{_m_g(b_meas[0]['value'])} -> (no number)"
+    if len(b_meas) == len(a_meas) and all(b["dim"] == a["dim"]
+                                          for b, a in zip(b_meas, a_meas, strict=True)):
+        for old, new in zip(b_meas, a_meas, strict=True):
+            if _m_weaker(old, new):
+                return _m_change(old, new)
+        return None
+    a_constraint = bool(_M_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell))
+    dims = []
+    for m in b_meas:
+        if m["dim"] not in dims:
+            dims.append(m["dim"])
+    for dim in dims:
+        olds = [m for m in b_meas if m["dim"] == dim]
+        news = [m for m in a_meas if m["dim"] == dim]
+        if not news:
+            if len(b_meas) == 1 and len(a_meas) == 1:
+                if _m_weaker(olds[0], a_meas[0]):
+                    return _m_change(olds[0], a_meas[0])
+                continue
+            if len(a_meas) < len(b_meas):
+                return f"{_m_g(olds[0]['value'])} -> (no number)"
+            weaker = [new for new in a_meas if _m_weaker(olds[0], new)]
+            if weaker:
+                return _m_change(olds[0], _m_pick(olds[0], weaker, "value", olds[0]["ceiling"]))
+            continue
+        used, gone = [False] * len(news), []
+        for old in olds:
+            match = next((i for i, new in enumerate(news) if not used[i] and _m_same(old, new)),
+                         None)
+            if match is None:
+                gone.append(old)
+            else:
+                used[match] = True
+        fresh = [new for i, new in enumerate(news) if not used[i]]
+
+        def appended(olds=olds, fresh=fresh, dim=dim):
+            for old in olds:
+                for new in fresh:
+                    if new["comparator"] and _m_weaker(old, new):
+                        return _m_change(old, new)
+                weaker = [new for new in fresh if _m_weaker(old, new)]
+                if weaker and (dim != "" or a_constraint):
+                    return _m_change(old, _m_pick(old, weaker, "norm", not old["ceiling"]))
+            return None
+
+        if not gone:
+            detail = appended() if fresh else None
+            if detail:
+                return detail
+            continue
+        if not fresh:
+            return f"{_m_g(gone[0]['value'])} -> (no number)"
+        if len(gone) == len(fresh):
+            for old, new in zip(gone, fresh, strict=True):
+                if _m_weaker(old, new):
+                    return _m_change(old, new)
+            continue
+        for old in gone:
+            weaker = [new for new in fresh if _m_weaker(old, new)]
+            if weaker:
+                return _m_change(old, _m_pick(old, weaker, "norm", old["ceiling"]))
+        detail = appended()
+        if detail:
+            return detail
+    return None
+
+
+def _measure_lowering(before_text, after_text):
+    """The native engine's `value_lowering`: cell by cell, a row's label cells giving the
+    default direction (`max memory | 100 MB` is a ceiling)."""
+    b_cells, a_cells = _m_cells(before_text), _m_cells(after_text)
+    if len(b_cells) == 1 and len(a_cells) == 1:
+        return _m_compare_cell(b_cells[0], a_cells[0], False)
+    for i, bcell in enumerate(b_cells):
+        acell = a_cells[i] if i < len(a_cells) else ""
+        if _m_flipped(bcell, acell):
+            return "comparator direction flipped"
+        ceiling = False
+        for label in b_cells[:i]:
+            direction = _last_direction(label, _LABEL_DIR)
+            if direction is not None:
+                ceiling = direction
+        b_meas, a_meas = _m_parse(bcell, ceiling), _m_parse(acell, ceiling)
+        if b_meas:
+            detail = _m_compare_cell(bcell, acell, ceiling)
+            if detail:
+                return detail
+        if len(a_meas) > len(b_meas) and (_M_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell)):
+            return f"a floor-shaped number was added: {_m_g(a_meas[len(b_meas)]['value'])}"
+    for acell in a_cells[min(len(b_cells), len(a_cells)):]:
+        measures = _m_parse(acell, False)
+        if measures and (_M_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell)):
+            return f"a floor-shaped number was added: {_m_g(measures[0]['value'])}"
     return None
 
 

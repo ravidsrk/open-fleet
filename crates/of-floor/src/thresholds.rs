@@ -684,7 +684,44 @@ pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
     if detail.is_some() {
         return detail;
     }
-    value_lowering(&before, &after).or_else(|| zero_raised(&before, &after))
+    value_lowering(&before, &after)
+        .or_else(|| zero_raised(&before, &after))
+        .or_else(|| comparator_carve_out(&before, &after))
+}
+
+/// A lower number written after a comparator on a one-cell line (`coverage 80` ->
+/// `coverage 80 (>= 60 on legacy)`): the word after the new number reads as its unit, so the
+/// measure comparison, which looks inside one unit at a time, never sets it beside the floor it
+/// undercuts. The same scan as `floor_guard.py` `_value_lowering` runs over `_comparator_numbers`
+/// (#811 AR-112).
+fn comparator_carve_out(before_text: &str, after_text: &str) -> Option<String> {
+    let b_cells = cells(before_text);
+    let a_cells = cells(after_text);
+    if b_cells.len() != 1 || a_cells.len() != 1 {
+        return None;
+    }
+    let before = numbers(&b_cells[0]);
+    let a_meas = parse_measures(&a_cells[0], Direction::Floor);
+    let gone = before
+        .iter()
+        .filter(|v| !a_meas.iter().any(|m| m.raw_val == **v))
+        .count();
+    let fresh = a_meas
+        .iter()
+        .filter(|m| !before.contains(&m.raw_val))
+        .count();
+    // Numbers that moved one for one were compared as a restatement, as the reference does.
+    if fresh == 0 || (gone != 0 && gone == fresh) {
+        return None;
+    }
+    for old in &before {
+        for new in &a_meas {
+            if new.has_comparator && !before.contains(&new.raw_val) && new.raw_val < *old {
+                return Some(format!("{} -> {}", fmt_g(*old), fmt_g(new.raw_val)));
+            }
+        }
+    }
+    None
 }
 
 /// A dotted token: `3.11`, `8.30.1`. Read as a decimal, `8.30.1` was 8.3 (#811 AR-36).
@@ -1092,5 +1129,34 @@ mod tests {
             "- D9: the human froze 85% against an UNMEASURED dimension (3 modules)"
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_lower_number_after_a_comparator_undercuts_the_floor_beside_it() {
+        assert_eq!(
+            lowering("- N08: coverage 80", "- N08: coverage 80 (>= 60 on legacy)").as_deref(),
+            Some("80 -> 60")
+        );
+        assert_eq!(
+            lowering(
+                "- N12: coverage >= 80",
+                "- N12: coverage >= 80, >= 60 legacy"
+            )
+            .as_deref(),
+            Some("80 -> 60")
+        );
+        // A reworded line and a raised floor stay silent.
+        assert_eq!(
+            lowering("- N08: coverage 80", "- N08: line coverage 80"),
+            None
+        );
+        assert_eq!(
+            lowering("- N08: coverage >= 80", "- N08: coverage >= 85"),
+            None
+        );
+        assert_eq!(
+            lowering("- N08: coverage 80", "- N08: coverage 80 (>= 90 on core)"),
+            None
+        );
     }
 }
