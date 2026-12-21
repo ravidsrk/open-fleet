@@ -320,8 +320,12 @@ pub fn evaluate(parsed: &ParsedPayload, report: &GuardReport, cfg: &HookConfig) 
         return 0;
     }
 
-    // 6. HIGH tier loop over C records.
+    // 6. HIGH tier loop over C records. The default branch is looked up at most once per
+    // evaluation (AR-70): each lookup runs up to three git processes, and a command can carry
+    // any number of push segments. The cache lives in this call, so a later evaluation in the
+    // same process sees the repository as it is then.
     let re = policy_regexes();
+    let default_branch = std::cell::OnceCell::<String>::new();
     for seg in &parsed.c_records {
         let seg_n = norm_ws(seg);
         let cmd = strip_git_opts(&strip_prefix(&seg_n));
@@ -338,7 +342,7 @@ pub fn evaluate(parsed: &ParsedPayload, report: &GuardReport, cfg: &HookConfig) 
 
         // Rule 2: git push (mirror/prune, deletions, unleased force/plus-refspec).
         if re.git_push_head.is_match(&cmd) {
-            if let Some(code) = eval_git_push(&cmd, &seg_n, strict, cfg) {
+            if let Some(code) = eval_git_push(&cmd, &seg_n, strict, cfg, &default_branch) {
                 return code;
             }
         }
@@ -532,7 +536,13 @@ fn eval_rm_high(cmd: &str, strict: bool, cfg: &HookConfig) -> Option<i32> {
     None
 }
 
-fn eval_git_push(cmd: &str, seg_n: &str, strict: bool, cfg: &HookConfig) -> Option<i32> {
+fn eval_git_push(
+    cmd: &str,
+    seg_n: &str,
+    strict: bool,
+    cfg: &HookConfig,
+    default_branch: &std::cell::OnceCell<String>,
+) -> Option<i32> {
     let re = policy_regexes();
     let normalized = push_policy(cmd);
 
@@ -545,7 +555,7 @@ fn eval_git_push(cmd: &str, seg_n: &str, strict: bool, cfg: &HookConfig) -> Opti
         ));
     }
 
-    let default_branch = resolve_default_branch(&cfg.cwd);
+    let default_branch: &str = default_branch.get_or_init(|| resolve_default_branch(&cfg.cwd));
 
     let mut del = false;
     let mut del_flag = false;
@@ -663,7 +673,15 @@ fn eval_git_push(cmd: &str, seg_n: &str, strict: bool, cfg: &HookConfig) -> Opti
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Default-branch lookups run on this thread (AR-70's regression tests count them).
+    pub(crate) static DEFAULT_BRANCH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_default_branch(cwd: &Path) -> String {
+    #[cfg(test)]
+    DEFAULT_BRANCH_LOOKUPS.with(|c| c.set(c.get() + 1));
     if let Ok(out) = run_git_repo(cwd, &["symbolic-ref", "refs/remotes/origin/HEAD"], &[]) {
         if out.code == 0 {
             let raw = String::from_utf8_lossy(&out.stdout);
