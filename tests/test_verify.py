@@ -8355,3 +8355,36 @@ class AStaleReviewWithAForgedTreeIsRedOnTheCLI(RepoCase):
         self.assertNotIn("stale review", honest.stdout + honest.stderr)
         self.assertEqual(honest.returncode, 0, honest.stdout + honest.stderr)
 
+
+class VerifyCliParityRows(unittest.TestCase):
+    """#811 AR-65: the table of CLI-driven verifier tests that the verify parity oracle
+    (scripts/rust_verify_oracle.py) runs against the native engine whatever their source looks
+    like to its selection predicate. One row per guard, each the regression test of the item
+    named: a guard reached only through `verify.check_*` calls could differ in the native engine
+    with every oracle check green. Rows are added, never removed (AR-73's row lands with it)."""
+
+    ROWS = (
+        ("AR-06", "ReportOnlyCodeWearingATxtSuffix.test_a_txt_manifest_or_oracle_is_code"),
+        ("AR-06", "ReportOnlyCodeWearingATxtSuffix.test_code_renamed_to_a_prose_name_is_code"),
+        ("AR-06", "ReportOnlyCodeWearingATxtSuffix.test_prose_under_a_docs_directory_is_still_prose"),
+        ("AR-07", "EveryBaseSpellingIsTheSameBase.test_an_unmerged_head_is_refused_under_every_spelling"),
+        ("AR-07", "EveryBaseSpellingIsTheSameBase.test_a_merged_head_passes_under_every_spelling"),
+        ("AR-07", "EveryBaseSpellingIsTheSameBase.test_a_base_sha_off_the_base_is_refused_under_every_spelling"),
+        ("AR-31", "SuffixedAndLowerCaseCriterionIds.test_suffixed_and_lower_case_ids_are_flagged_not_dropped"),
+        ("AR-31", "SuffixedAndLowerCaseCriterionIds.test_each_shape_alone_is_flagged"),
+        ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI."
+                  "test_a_head_tree_copied_into_reviewed_wtree_does_not_freshen_an_older_review"),
+        ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI.test_a_content_identical_head_move_stays_fresh_on_the_cli"),
+    )
+
+    def test_every_row_names_a_test_that_drives_the_verifier_cli(self):
+        self.assertTrue(self.ROWS)
+        for item, qual in self.ROWS:
+            with self.subTest(item=item, test=qual):
+                cls_name, meth = qual.split(".")
+                cls = globals().get(cls_name)
+                self.assertTrue(isinstance(cls, type) and issubclass(cls, unittest.TestCase), qual)
+                self.assertTrue(meth.startswith("test_") and callable(getattr(cls, meth, None)), qual)
+                src = inspect.getsource(cls)
+                self.assertTrue("subprocess.run" in src or "verify.main(" in src,
+                                f"{qual}: its class never runs the verifier CLI")
