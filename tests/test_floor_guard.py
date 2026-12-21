@@ -1051,6 +1051,32 @@ class TestGuardSurfaceEndToEnd(FloorGuardBase):
         git(repo, "commit", "-qm", "lower the floor")
         return repo
 
+    def test_an_ini_file_the_strict_parser_refuses_is_flagged(self):
+        # setup.cfg / tox.ini are read with strict configparser: a repeated section or option is
+        # a file it cannot parse, and an unparseable guarded config fails closed. The native
+        # reader merged the duplicates and called the change clean.
+        base = "[metadata]\nname = x\n\n[flake8]\nmax-line-length = 100\n"
+        cases = (("setup.cfg", base + "\n[metadata]\nname = z\n", "a repeated section"),
+                 ("tox.ini", base + "\n[metadata]\nname = z\n", "a repeated section"),
+                 ("setup.cfg", base.replace("name = x\n", "name = x\nName = y\n"),
+                  "a repeated option"),
+                 ("setup.cfg", base + "max-line-length = 100\n", "a repeated guarded option"))
+        for index, (name, after, what) in enumerate(cases):
+            with self.subTest(case=what, file=name):
+                repo = self._surface_repo(name, base, name=f"ini{index}")
+                write(repo, name, after)
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "edit")
+                r = run_guard(repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"[guard-surface] {name}:", r.stderr)
+        repo = self._surface_repo("setup.cfg", base, name="ini-benign")
+        write(repo, "setup.cfg", base.replace("name = x", "name = y"))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "rename")
+        r = run_guard(repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_a_lowered_routing_floor_is_flagged(self):
         code, _out, err = run_main(self._lowered_floor(), "--base", "main")
         self.assertEqual(code, 1, err)

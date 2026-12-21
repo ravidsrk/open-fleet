@@ -479,6 +479,13 @@ pub fn ini_guarded_sections(
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut current: Option<String> = None;
     let mut current_key: Option<String> = None;
+    // The reference reads these files with Python's strict `configparser`, which refuses a
+    // repeated section header (by its raw text; a repeated `DEFAULT` merges) or a repeated
+    // option in one section (by its lower-cased name); a file it cannot parse is flagged (fail
+    // closed). This reader merged the repeats and called the change clean (#811 AR-113).
+    let mut seen_sections: BTreeSet<String> = BTreeSet::new();
+    let mut seen_options: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut current_header = String::new();
 
     for raw_line in src.lines() {
         let trimmed = raw_line.trim();
@@ -489,7 +496,11 @@ pub fn ini_guarded_sections(
             if !trimmed.ends_with(']') {
                 return Err("malformed INI section header".to_string());
             }
-            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            current_header = trimmed[1..trimmed.len() - 1].to_string();
+            if current_header != "DEFAULT" && !seen_sections.insert(current_header.clone()) {
+                return Err("duplicate INI section".to_string());
+            }
+            let sec = current_header.trim().to_ascii_lowercase();
             current = Some(sec.clone());
             current_key = None;
             sections.entry(sec).or_default();
@@ -517,6 +528,11 @@ pub fn ini_guarded_sections(
             .min()
             .ok_or_else(|| "malformed INI option line".to_string())?;
         let key = raw_line[..sep_idx].trim().to_ascii_lowercase();
+        // str.lower(), as configparser's optionxform, not ASCII-only lowering.
+        let folded = raw_line[..sep_idx].trim().to_lowercase();
+        if !seen_options.insert((current_header.clone(), folded)) {
+            return Err("duplicate INI option".to_string());
+        }
         let val = raw_line[sep_idx + 1..].trim().to_string();
         sections
             .entry(sec.clone())
