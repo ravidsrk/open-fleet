@@ -28,7 +28,8 @@ test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
                      ``unittest.skip``, ``t.Skip(``, ``@Ignore``, ``return  # stub``
                      -- the bare imported unittest decorators, a bare ``mark.`` skip, an
                      import-or-skip call, conftest's collection deny-lists, and a
-                     deselect or ignore option in a pytest config file
+                     deselect or ignore option in a pytest config file, and a bare
+                     ``return`` added ahead of a test function's assertions
                      -- plus the call forms (``self.skipTest``, raising ``SkipTest``,
                      ``t.Skipf``, ``pytest.skip``/``pytest.xfail`` called), and a
                      test def renamed out of discovery in the same file
@@ -237,6 +238,10 @@ DISCOVERY_PREFIXES = ("test", "Test")
 # `*_test.go`, jest/vitest/mocha `*.test.*`/`*.spec.*`): a moved file that loses that shape
 # stops running (#811 AR-42).
 DISCOVERY_FILE = re.compile(r"^test_[^/]*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.[^./]+$")
+# A bare `return` (or `return None`), alone or after `if ...:` on the same line, and the def that
+# encloses it: added ahead of a test's assertions, it disables the test (#811 AR-44).
+EARLY_RETURN = re.compile(r"^\s*(?:if\b[^#]*:\s*)?return(?:\s+None)?\s*(?:#.*)?$")
+FUNC_DEF = re.compile(r"^\s*(?:async\s+def|def)\s+([A-Za-z_]\w*)")
 # A deleted test file whose lines mostly reappear elsewhere was moved, not deleted. Half is
 # git's own default rename threshold (-M50%); a substantive line is long enough not to be
 # boilerplate like `)` or `pass`.
@@ -1328,6 +1333,7 @@ def scan(added, removed, constraints_name, repo, base=None):
     added = [row for row in added if not media(row[0])]
     removed = [row for row in removed if not media(row[0])]
     _flag_multiline_stubs(added, findings, flag)
+    _flag_early_returns(added, repo, flag)
     _charge_moved_assertions(in_deleted_files, added, removed, flag)
     _flag_undiscoverable_renames(added, removed, flag)
     _flag_undiscoverable_moves(added, removed, deleted, flag)
@@ -1391,6 +1397,47 @@ def _flag_multiline_stubs(added, findings, flag):
             if (path, exc_line, "swallowed-except") not in seen:
                 seen.add((path, exc_line, "swallowed-except"))
                 flag("unfinished-work", path, exc_line, "swallowed-except")
+
+
+def _flag_early_returns(added, repo, flag):
+    """A `return` added ahead of a test's assertions (#811 AR-44): the test passes and asserts
+    nothing, with no skip marker. Diff-scoped: only an added line counts. The work-tree file
+    gives the context: the nearest enclosing `def` (walking up past less-indented block headers)
+    must carry a discovery prefix, and an assertion must follow inside it."""
+    files = {}
+    for path, line, text in added:
+        if repo is None or not TEST_PATH.search(path or "") or not EARLY_RETURN.match(text):
+            continue
+        if path not in files:
+            try:
+                files[path] = (Path(repo) / path).read_bytes().decode("utf-8", "replace").split("\n")
+            except OSError:
+                files[path] = []
+        lines = files[path]
+        if not 0 < line <= len(lines):
+            continue
+        indent, def_indent, name = _indent_width(text), None, None
+        for above in reversed(lines[:line - 1]):
+            if not above.strip() or above.strip().startswith("#"):
+                continue
+            width = _indent_width(above)
+            if width >= indent:
+                continue
+            match = FUNC_DEF.match(above)
+            if match:
+                def_indent, name = width, match.group(1)
+                break
+            indent = width
+            if width == 0:
+                break
+        if name is None or not name.startswith(DISCOVERY_PREFIXES):
+            continue
+        for below in lines[line:]:
+            if below.strip() and _indent_width(below) <= def_indent:
+                break
+            if ASSERTIONS.search(below):
+                flag("test-made-easier", path, line, "early-return")
+                break
 
 
 def _lines_by_path(rows):

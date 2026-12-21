@@ -827,6 +827,66 @@ fn indent_width(line: &str) -> usize {
     width
 }
 
+/// A `return` added ahead of a test's assertions (#811 AR-44): the nearest enclosing `def` in
+/// the work-tree file (walking up past less-indented block headers) carries a discovery prefix,
+/// and an assertion follows inside it. Only an added line counts.
+fn flag_early_returns(added: &[DiffLine], repo: &Path, findings: &mut Vec<Finding>) {
+    let mut files: HashMap<&str, Vec<String>> = HashMap::new();
+    for (path, line, text) in added {
+        if !rules::test_path_re().is_match(path) || !rules::early_return_re().is_match(text) {
+            continue;
+        }
+        let lines = files.entry(path.as_str()).or_insert_with(|| {
+            fs::read(repo.join(path))
+                .map(|b| {
+                    String::from_utf8_lossy(&b)
+                        .split('\n')
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if *line == 0 || *line > lines.len() {
+            continue;
+        }
+        let mut indent = indent_width(text);
+        let mut found: Option<(usize, String)> = None;
+        for above in lines[..*line - 1].iter().rev() {
+            let t = above.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let width = indent_width(above);
+            if width >= indent {
+                continue;
+            }
+            if let Some(caps) = rules::func_def_re().captures(above) {
+                found = Some((width, caps[1].to_string()));
+                break;
+            }
+            indent = width;
+            if width == 0 {
+                break;
+            }
+        }
+        let Some((def_indent, name)) = found else {
+            continue;
+        };
+        if !DISCOVERY_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        for below in &lines[*line..] {
+            if !below.trim().is_empty() && indent_width(below) <= def_indent {
+                break;
+            }
+            if rules::assertions_re().is_match(below) {
+                flag_finding(findings, "test-made-easier", path, *line, "early-return");
+                break;
+            }
+        }
+    }
+}
+
 fn flag_multiline_stubs(added: &[DiffLine], findings: &mut Vec<Finding>) {
     // Group consecutive added lines per file into contiguous hunks.
     let mut runs: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
@@ -1102,6 +1162,7 @@ pub fn scan(
         .collect();
 
     flag_multiline_stubs(&added_code, &mut findings);
+    flag_early_returns(&added_code, repo, &mut findings);
     charge_moved_assertions(&in_deleted_files, &added_code, &removed_code, &mut findings);
     flag_undiscoverable_renames(&added_code, &removed_code, &mut findings);
     flag_undiscoverable_moves(
