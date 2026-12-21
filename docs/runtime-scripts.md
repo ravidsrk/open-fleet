@@ -2668,7 +2668,9 @@ or a list row that starts like one of the receipt's own lines (`KEY=`, `---`, th
 `(unreadable message skipped)` marker) indented too, so none can pass for a `--- <id> (<role>)`
 header or a `SOURCE=`/`STATE=` field, W4-11, Codex round 2); `stop` and
 `abandon` take `--dispatch`, `--retry-request` (scripted fencing; `stop_unknown` fails,
-never claims); `release` and `retain` take `--dispatch`, `--retry-request` (reclaim; only
+never claims; a stop whose kill was not confirmed adds `KILL_CONFIRMED=false`, and one that
+left processes still carrying the dispatch id adds `STILL_CARRYING_DISPATCH_ID=<n>`, so an
+unclean `STATE=stopped` is told apart from a clean one); `release` and `retain` take `--dispatch`, `--retry-request` (reclaim; only
 `release_unknown` fails); `list` takes `--run`, `--terminal-state`, `--include-remote`,
 `--limit`, `--cursor` (watchdog enumeration: `ROWS`/`SCOPE` lines, newest first, opaque
 cursor).

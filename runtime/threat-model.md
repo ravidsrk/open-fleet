@@ -35,15 +35,14 @@ resource ceilings since v1.4.229
 Linux cgroup v2 / Windows Job objects, `daemon/terminal-scopes.ts`, `terminal-memory-limits.ts`). The `danger` ephemeral-VM lane
 exists but is **refused** until a prelaunch placement binding proves the worker lands in the validated sandbox.
 
-Residue: `rw` filesystem containment is a string-matched hook inside the worker's own harness, not
-an OS mount namespace. It is now probed as one (`tests/test_escape_probe.py`): tool
+Residue: `rw` filesystem containment is a string-matched hook inside the worker's harness, not
+an OS mount namespace, probed as one (`test_escape_probe.py`): tool
 writes, absolute-path redirects, and absolute `tee` destinations outside the worktree
 are denied; relative redirects, `cp`/`mv`/`dd` and interpreter writes, credential
-reads, network egress, and nested agent spawns are measured open and pinned
-as known gaps. Hard-linking a guard file (`ln`, `cp -l`, `link`) or writing a name sharing its
-inode is refused; an interpreter doing both is a pinned gap. Strict lanes judge an unknown tool's
+reads, network egress, and nested agent spawns are pinned gaps. Hard links to a guard file are refused (an interpreter's: a gap). Strict lanes judge an unknown tool's
 `command` as Bash; `PowerShell` routing is open. A slow hook exits 2 at 10 s; a failed one blocks only via `onFailure`
-(host 2.1.295+), so a moved hook binary blocks until `open-fleet init`. *Invariant we owe:* worker code runs
+(host 2.1.295+), so a moved hook binary blocks until `open-fleet init`. A stop lists, never
+ends, a daemon that left its session. *Invariant we owe:* worker code runs
 only where it cannot reach the host or another task, and that isolation is probed, not
 asserted.
 
@@ -111,7 +110,8 @@ platform credential brokering.
    itself a signal.
 2. **Reduce.** Park the unit; re-dispatch narrower (`ro`, smaller slice) or stop-redispatch.
 3. **Stop.** Kill the worker(s) through the active runtime (`worker-stop`, on Orca or any provider);
-   block new dispatches on the affected DAG.
+   block new dispatches on the affected DAG. `KILL_CONFIRMED=false` or
+   `STILL_CARRYING_DISPATCH_ID`: something outlived it.
 4. **Revoke.** Rotate whatever credentials the run could have touched — manual today,
    because credentials are ambient (boundary 4).
 5. **Quarantine.** Block the implicated component fleet-wide: a human adds it to

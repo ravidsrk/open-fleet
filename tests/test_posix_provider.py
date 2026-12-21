@@ -681,6 +681,262 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
         self.assertEqual(self.posix._group_live_pids(os.getpgid(0)).count(os.getpid()), 1, "a live member is listed")
 
 
+# A looper the tests below start in different places: it rewrites its marker every 0.05 s.
+_LEAVE = (
+    "import os, sys\n"
+    "how, marker, pidfile, ignore = sys.argv[1:5]\n"
+    "if how == 'daemon':\n"
+    "    if os.fork():\n"
+    "        os._exit(0)\n"
+    "    os.setsid()\n"
+    "    if os.fork():\n"
+    "        os._exit(0)\n"
+    "elif how == 'session':\n"
+    "    os.setsid()\n"
+    "elif how == 'group':\n"
+    "    os.setpgid(0, 0)\n"
+    "open(pidfile, 'w').write(str(os.getpid()))\n"
+    "trap = 'trap \"\" TERM HUP; ' if ignore == '1' else ''\n"
+    "os.execvp('sh', ['sh', '-c', trap + 'while :; do date > \"$1\"; sleep 0.05; done', 'looper', marker])\n"
+)
+
+
+def _running(pid):
+    """Whether `pid` is a process that still runs (a zombie has exited)."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
+    """`killpg` reaches one process group, and a worker's processes do not all stay in it: GNU
+    `timeout` runs its command in a group of its own, `setsid` and a job-control shell start a new
+    session or group, and a harness may start every tool command in a session of its own. Each
+    kept writing after `worker-stop` answered `stopped` / `pidGroup: terminated` (2026-12-21
+    review, F3; #811 AR-111). A stop now ends what still descends from the worker, or is still in
+    its session, as well. A process that left the session AND whose parent exited (a daemon) is out
+    of its reach: the stop names it when it still carries the dispatch id, and does not signal it.
+    These tests read the process tree from /proc, so they need Linux (where this suite runs).
+    """
+
+    def launch(self, how, *, ignore_term, orphan=False, spec="do the thing"):
+        """Start a worker whose agent starts one looper `how` (`session`, `group`, `daemon`) and
+        then idles. `orphan`: the shell that started the looper exits at once. -> (dispatch, marker, pid)."""
+        tag = re.sub(r"\W", "", spec)
+        marker = Path(self.tmp.name) / f"still-alive-{tag}"
+        pidfile = Path(self.tmp.name) / f"looper-{tag}.pid"
+        helper = Path(self.tmp.name) / "leave.py"
+        helper.write_text(_LEAVE, encoding="utf-8")
+        start = f'python3 "{helper}" {how} "{marker}" "{pidfile}" {"1" if ignore_term else "0"}'
+        start = f"sh -c '{start} &'" if orphan else f"{start} &"
+        # The agent itself goes on SIGTERM, so what is left after the group is the looper alone.
+        self.fake_agent("claude", f"{start}\nwhile :; do sleep 0.1; done")
+        _, res = self.start(spec=spec)
+        self.assertTrue(_wait_for(lambda: marker.is_file() and pidfile.read_text().strip().isdigit() if pidfile.is_file() else False),
+                        "the looper never ran")
+        pid = int(pidfile.read_text())
+        self.addCleanup(lambda: _running(pid) and os.kill(pid, signal.SIGKILL))
+        return res["dispatchId"], marker, pid
+
+    def assert_silent(self, marker):
+        stamp = marker.stat().st_mtime_ns
+        time.sleep(0.5)
+        self.assertEqual(marker.stat().st_mtime_ns, stamp, "a process of the stopped worker kept writing")
+
+    def test_a_child_in_a_session_of_its_own_is_ended(self):
+        # What `setsid cmd &` and a harness's detached tool command are. It ignores SIGTERM, so
+        # this is the SIGKILL path: the stop waits out the grace, then stops and kills it.
+        disp, marker, pid = self.launch("session", ignore_term=True)
+        out = self.prov.worker_fence("stop", disp)
+        self.assertEqual(out["termination"]["pidGroup"], "terminated", out)
+        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+        self.assertIn(pid, out["termination"]["descendants"]["pids"])
+        self.assertFalse(_running(pid), "the looper outlived the stop")
+        self.assert_silent(marker)
+        self.assertNotIn("stillCarryingDispatchId", out["termination"])
+
+    def test_a_child_in_a_group_of_its_own_is_ended(self):
+        # What `timeout N cmd` is: a group of its own, in the worker's session. SIGTERM ends it.
+        disp, marker, pid = self.launch("group", ignore_term=False)
+        out = self.prov.worker_fence("stop", disp)
+        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+        self.assertFalse(_running(pid), "the looper outlived the stop")
+        self.assert_silent(marker)
+
+    def test_an_orphan_still_in_the_workers_session_is_ended(self):
+        # What `set -m; cmd & disown` leaves when its shell exits: no living parent of the
+        # worker's, a group of its own, but still the session the monitor leads.
+        disp, marker, pid = self.launch("group", ignore_term=False, orphan=True)
+        out = self.prov.worker_fence("stop", disp)
+        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+        self.assertFalse(_running(pid), "the looper outlived the stop")
+        self.assert_silent(marker)
+
+    def test_a_daemon_that_left_the_tree_is_named_not_signalled(self):
+        """The marker of AR-111's DEFERRED remainder: a process that left the worker's session and
+        whose parent exited (double fork, `setsid -f`) is not ended by a stop. Closing it needs a
+        human decision (a sub-reaper in the monitor, or OS containment per worker); flip this test
+        with that change, together with docs/runtimes.md and runtime/threat-model.md."""
+        # A double fork and a new session: nothing ties it to the worker but the dispatch id in
+        # its environment. PINNED as a gap: the stop does not end it (it may be a daemon others
+        # have come to share, e.g. a tmux server the worker started); it says that it is there.
+        disp, marker, pid = self.launch("daemon", ignore_term=False)
+        out = self.prov.worker_fence("stop", disp)
+        self.assertEqual(out["state"], "stopped")
+        named = out["termination"].get("stillCarryingDispatchId")
+        self.assertTrue(named, f"a process still carrying the dispatch id was not reported: {out}")
+        self.assertIn(pid, [p["pid"] for p in named])  # and, at times, the `sleep` it is waiting for
+        self.assertNotIn("descendants", out["termination"])
+        self.assertTrue(_running(pid), "the gap closed: update this test and docs/runtimes.md on purpose")
+        with self.prov.state._connect() as conn:
+            lane = conn.execute("SELECT lane_dir FROM dispatches WHERE dispatch_id = ?", (disp,)).fetchone()[0]
+        events = [json.loads(line) for line in (Path(lane) / "events.jsonl").read_text().splitlines() if line.startswith("{")]
+        logged = [e for e in events if e.get("type") == "dispatch_id_still_carried"]
+        self.assertEqual([e["processes"] for e in logged], [named], "the lane's log records what the stop named")
+
+    def test_another_dispatch_is_untouched(self):
+        first, _, _ = self.launch("session", ignore_term=False, spec="FIRST")
+        second, marker2, pid2 = self.launch("session", ignore_term=False, spec="SECOND")
+        out = self.prov.worker_fence("stop", first)
+        self.assertEqual(out["termination"].get("descendants", {}).get("action"), "terminated", out)
+        self.assertTrue(_running(pid2), "stopping one dispatch ended another's process")
+        stamp = marker2.stat().st_mtime_ns
+        self.assertTrue(_wait_for(lambda: marker2.stat().st_mtime_ns != stamp, timeout=5), "the other worker stopped writing")
+        self.assertNotIn(self.prov.worker_show(second)["worker"]["state"], ("stopped", "died"))
+
+    def test_a_vanished_monitors_agent_takes_its_detached_child_with_it(self):
+        # `kill -9` of the monitor alone: the stop then ends the group it left (#597), and now
+        # what that group's members started outside it.
+        disp, marker, pid = self.launch("session", ignore_term=False)
+        with self.prov.state._connect() as conn:
+            monitor = conn.execute("SELECT pid FROM dispatches WHERE dispatch_id = ?", (disp,)).fetchone()[0]
+        os.kill(monitor, signal.SIGKILL)
+        self.assertTrue(_wait_for(lambda: not _running(monitor)))
+        self.prov.worker_list()  # the liveness sweep finds the vanished monitor and stops what it left
+        self.assertTrue(_wait_for(lambda: not _running(pid), timeout=10), "the detached child outlived the sweep")
+        self.assert_silent(marker)
+
+
+class TestWhichProcessesAStopNames(unittest.TestCase):
+    """`_left_group` over a made-up process table: no real process is read or signalled."""
+
+    def setUp(self):
+        self.posix = _posix()
+
+    #          pid: (ppid, pgid, start, state, sid)
+    TABLE = {
+        100: (1, 100, "s100", "S", 100),    # the monitor: leads its group and its session
+        101: (100, 100, "s101", "S", 100),  # the agent, in the group
+        200: (101, 200, "s200", "S", 200),  # `setsid cmd &`: the agent's child, a session of its own
+        201: (200, 200, "s201", "S", 200),  # ... and that command's child
+        300: (1, 300, "s300", "S", 100),    # an orphan in a group of its own, still in the worker's session
+        400: (1, 400, "s400", "S", 400),    # someone else's
+        401: (400, 400, "s401", "S", 400),
+        500: (1, 500, "s500", "S", 500),    # a daemon the worker started: nothing in the table says so
+    }
+
+    def left(self, members):
+        with mock.patch.object(self.posix, "_group_members_under", lambda pgid, roots: members):
+            return self.posix._left_group(100, (Path("/wt"),), dict(self.TABLE))
+
+    def test_descendants_and_session_members_outside_the_group_are_named(self):
+        self.assertEqual(self.left([100, 101]), {200: "s200", 201: "s201", 300: "s300"})
+
+    def test_a_dead_monitor_still_names_what_its_agent_started(self):
+        table = {pid: row for pid, row in self.TABLE.items() if pid != 100}
+        with mock.patch.object(self.posix, "_group_members_under", lambda pgid, roots: [101]):
+            self.assertEqual(self.posix._left_group(100, (Path("/wt"),), table), {200: "s200", 201: "s201", 300: "s300"})
+
+    def test_a_group_not_proven_to_be_the_workers_names_nothing(self):
+        # No member works in this dispatch's worktree or lane: the kernel handed the id to someone else.
+        self.assertEqual(self.left([]), {})
+        self.assertEqual(self.left(None), {})
+
+    def test_without_roots_nothing_is_named(self):
+        with mock.patch.object(self.posix, "_group_members_under", lambda pgid, roots: self.fail("no proof was asked for")):
+            self.assertEqual(self.posix._left_group(100, (), dict(self.TABLE)), {})
+
+    def test_the_caller_and_its_children_are_never_named(self):
+        table = dict(self.TABLE)
+        table[os.getpid()] = (200, 200, "me", "R", 200)    # this process, started inside the worker
+        table[999999] = (os.getpid(), 200, "kid", "S", 200)
+        with mock.patch.object(self.posix, "_group_members_under", lambda pgid, roots: [100, 101]):
+            self.assertEqual(self.posix._left_group(100, (Path("/wt"),), table), {200: "s200", 201: "s201", 300: "s300"})
+
+    def test_an_unconfirmed_kill_of_a_descendant_is_not_a_clean_stop(self):
+        # The fence's top level (`killConfirmed`, `warning`) reads the descendants' outcome too.
+        left = {"pids": [5], "action": "kill_unconfirmed", "survivors": [5]}
+        self.assertFalse(self.posix._stop_confirmed({"termination": {"pidGroup": "terminated", "descendants": left}}))
+        self.assertFalse(self.posix._stop_confirmed(
+            {"termination": {"skipped": "dispatch already finished",
+                             "orphans": {"pgid": 7, "action": "terminated", "descendants": left}}}))
+        self.assertTrue(self.posix._stop_confirmed(
+            {"termination": {"pidGroup": "terminated", "descendants": {"pids": [5], "action": "terminated"}}}))
+
+    def test_without_proc_a_stop_signals_the_group_only_and_lists_nothing(self):
+        # macOS has no /proc: no process table, so nothing outside the group is named or signalled.
+        def no_proc(path):
+            raise FileNotFoundError(2, "No such file or directory", path)
+
+        sent = []
+        with mock.patch.object(self.posix, "os", _Stub(os, listdir=no_proc)), \
+                mock.patch.object(self.posix, "_group_members_under", lambda pgid, roots: [100, 101]), \
+                mock.patch.object(self.posix, "_kill_group", lambda pgid, grace_s: sent.append(pgid) or "terminated"):
+            self.assertIsNone(self.posix._process_table())
+            self.assertEqual(self.posix._left_group(100, (Path("/wt"),)), {})
+            self.assertEqual(self.posix._stop_group_and_descendants(100, 0.1, (Path("/wt"),)), {"pidGroup": "terminated"})
+            self.assertIsNone(self.posix._dispatch_processes("disp_x"))
+        self.assertEqual(sent, [100])
+
+    def test_a_process_frozen_but_not_killed_is_continued(self):
+        # SIGSTOP is never left behind: a stopped process the stop could not SIGKILL gets SIGCONT.
+        sent = []
+
+        def signal_process(pid, start, sig):
+            sent.append((pid, sig))
+            return sig != signal.SIGKILL
+
+        with mock.patch.object(self.posix, "_process_table", lambda: {4242: (1, 4242, "s", "T", 4242)}), \
+                mock.patch.object(self.posix, "_signal_process", signal_process), \
+                mock.patch.object(self.posix, "KILL_CONFIRM_S", 0.05):
+            out = self.posix._end_processes({4242: "s"}, 0.0)
+        self.assertEqual(out, {"pids": [4242], "action": "kill_unconfirmed", "survivors": [4242]})
+        self.assertIn((4242, signal.SIGSTOP), sent)
+        self.assertEqual(sent[-1], (4242, signal.SIGCONT), sent)
+
+    def test_a_process_frozen_and_killed_is_not_continued(self):
+        sent = []
+        table = {4242: (1, 4242, "s", "T", 4242)}
+
+        def signal_process(pid, start, sig):
+            sent.append((pid, sig))
+            if sig == signal.SIGKILL:
+                table.clear()
+            return True
+
+        with mock.patch.object(self.posix, "_process_table", lambda: dict(table)), \
+                mock.patch.object(self.posix, "_signal_process", signal_process):
+            out = self.posix._end_processes({4242: "s"}, 0.0)
+        self.assertEqual(out, {"pids": [4242], "action": "terminated"})
+        self.assertNotIn((4242, signal.SIGCONT), sent)
+
+    def test_a_pid_that_is_no_longer_the_same_process_is_not_signalled(self):
+        def orphan():
+            # A `sleep` whose parent exited: not this test's descendant, as a worker's process is not.
+            pid = int(subprocess.run(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], capture_output=True, text=True, check=True).stdout)
+            self.addCleanup(lambda: _running(pid) and os.kill(pid, signal.SIGKILL))
+            return pid, Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()[19]
+
+        pid, start = orphan()
+        out = self.posix._end_processes({pid: start + "0"}, time.time())  # the same pid, another start time
+        self.assertEqual(out, {"pids": [pid], "action": "terminated"}, "a process that is not the one found counts as gone")
+        self.assertTrue(_running(pid), "a pid that now names another process was signalled")
+        out = self.posix._end_processes({pid: start}, time.time())
+        self.assertEqual(out, {"pids": [pid], "action": "terminated"})
+        self.assertFalse(_running(pid))
+
+
 class TestTmuxWorkerLifecycle(PosixRealProcessBase):
     """The worker env travels inside the monitor script, so a tmux server that is ALREADY
     running (which ignores the client's env — the original bug) still hands it over."""
