@@ -696,6 +696,17 @@ def review_ok(reviews, head_sha, author=None, also_sha=None, equivalent_shas=())
     """
     ok_shas = {head_sha} | ({also_sha} if also_sha else set())
     relevant = ok_shas | set(equivalent_shas)
+    # #811 AR-76: a review with no login (a deleted account) is keyed by its review id, so two
+    # such reviews never collapse onto one key and one never overwrites the other's objection.
+    keyed = []
+    for idx, r in enumerate(reviews or []):
+        who = (r.get("user") or {}).get("login")
+        if not (isinstance(who, str) and who):
+            rid = r.get("id")
+            r = dict(r, user={"login": f"\0review:{json.dumps(rid)}" if rid is not None
+                              else f"\0index:{idx}"})
+        keyed.append(r)
+    reviews = keyed
     latest = {}
     for r in reviews or []:
         if r.get("commit_id") in relevant:
@@ -716,8 +727,11 @@ def _equivalent_review_shas(reviews, head, author, also_sha):
     """
     known = {head} | ({also_sha} if also_sha else set())
     settled, trees = set(), {}
-    for review in reversed(reviews):
+    for idx, review in reversed(list(enumerate(reviews))):
         who = (review.get("user") or {}).get("login")
+        if not (isinstance(who, str) and who):  # #811 AR-76: as review_ok keys it
+            rid = review.get("id")
+            who = f"\0review:{json.dumps(rid)}" if rid is not None else f"\0index:{idx}"
         if who == author or who in settled:
             continue
         sha = review.get("commit_id")

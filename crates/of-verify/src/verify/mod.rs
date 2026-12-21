@@ -767,6 +767,23 @@ pub fn parse_review_pages(out: &str) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
+/// The key a review's latest state is kept under: its author's login, or, for a review with no
+/// login (a deleted account), its review id, so two such reviews never collapse onto one key and
+/// one never overwrites the other's objection (#811 AR-76). A NUL prefix is never a login.
+fn review_key(r: &Value, idx: usize) -> String {
+    match r
+        .get("user")
+        .and_then(|u| u.get("login"))
+        .and_then(|v| v.as_str())
+    {
+        Some(login) if !login.is_empty() => login.to_string(),
+        _ => match r.get("id") {
+            Some(id) if !id.is_null() => format!("\0review:{id}"),
+            _ => format!("\0index:{idx}"),
+        },
+    }
+}
+
 fn review_ok(
     reviews: &[Value],
     head_sha: &str,
@@ -784,16 +801,10 @@ fn review_ok(
         relevant.insert(s.as_str());
     }
     let mut latest: HashMap<String, &Value> = HashMap::new();
-    for r in reviews {
+    for (idx, r) in reviews.iter().enumerate() {
         let cid = r.get("commit_id").and_then(|v| v.as_str()).unwrap_or("");
         if relevant.contains(cid) {
-            let login = r
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            latest.insert(login, r);
+            latest.insert(review_key(r, idx), r);
         }
     }
     let independent: Vec<&Value> = latest
@@ -832,13 +843,9 @@ fn equivalent_review_shas(
     }
     let mut settled: HashSet<String> = HashSet::new();
     let mut trees: HashMap<String, Option<String>> = HashMap::new();
-    for review in reviews.iter().rev() {
-        let who = review
-            .get("user")
-            .and_then(|u| u.get("login"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if who == author || settled.contains(who) {
+    for (idx, review) in reviews.iter().enumerate().rev() {
+        let who = review_key(review, idx);
+        if who == author || settled.contains(&who) {
             continue;
         }
         let sha = review
@@ -878,7 +885,7 @@ fn equivalent_review_shas(
             }
             known.insert(sha.to_string());
         }
-        settled.insert(who.to_string());
+        settled.insert(who);
     }
     Ok(known)
 }
@@ -4277,6 +4284,65 @@ mod tests {
             diff::extract_diff("--- a/x\nprose\n").as_deref(),
             Some("--- a/x\n")
         );
+    }
+
+    #[test]
+    fn ar76_loginless_reviews_never_collapse() {
+        let cr = json!({"id": 1, "state": "CHANGES_REQUESTED", "commit_id": "H", "user": null});
+        let ok = json!({"id": 3, "state": "APPROVED", "author_association": "MEMBER",
+                        "commit_id": "H", "user": {"login": "alice"}});
+        let none = HashSet::new();
+        assert!(!review_ok(
+            &[cr.clone(), ok.clone()],
+            "H",
+            Some("bob"),
+            None,
+            &none
+        ));
+        for user in [
+            json!(null),
+            json!({}),
+            json!({"login": null}),
+            json!({"login": ""}),
+        ] {
+            for state in ["COMMENTED", "APPROVED"] {
+                let later = json!({"id": 2, "state": state, "commit_id": "H", "user": user});
+                assert!(
+                    !review_ok(
+                        &[cr.clone(), later, ok.clone()],
+                        "H",
+                        Some("bob"),
+                        None,
+                        &none
+                    ),
+                    "a second deleted account ({user}, {state}) withdrew the first one's objection"
+                );
+            }
+        }
+        let strip = |v: &Value| {
+            let mut v = v.clone();
+            v.as_object_mut().expect("object").remove("id");
+            v
+        };
+        let later = json!({"state": "COMMENTED", "commit_id": "H", "user": null});
+        assert!(!review_ok(
+            &[strip(&cr), later, strip(&ok)],
+            "H",
+            Some("bob"),
+            None,
+            &none
+        ));
+        let withdrawn = json!({"id": 1, "state": "DISMISSED", "commit_id": "H", "user": null});
+        assert!(review_ok(
+            &[cr.clone(), withdrawn, ok.clone()],
+            "H",
+            Some("bob"),
+            None,
+            &none
+        ));
+        assert_eq!(review_key(&cr, 0), "\0review:1");
+        assert_eq!(review_key(&strip(&cr), 7), "\0index:7");
+        assert_eq!(review_key(&ok, 0), "alice");
     }
 
     #[test]
