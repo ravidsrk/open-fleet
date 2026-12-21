@@ -663,6 +663,41 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
             {"termination": {"skipped": "dispatch already finished",
                              "orphans": {"pgid": 7, "action": "kill_unconfirmed"}}}))
 
+    def stop_group_with_a_foreign_member(self, live_pids):
+        """AR-124 (#811): stop a group whose members left after SIGTERM are not this user's to
+        signal (a `sudo` child): `killpg(pgid, 0)` answers EPERM, which is not an absent group."""
+        clock = [1000.0]
+        sent: list[int] = []
+
+        def killpg(pgid, sig):
+            sent.append(sig)
+            if sig != signal.SIGTERM:
+                raise PermissionError(1, "Operation not permitted")
+
+        fake_time = _Stub(time, time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        with mock.patch.object(self.posix, "os", _Stub(os, killpg=killpg)), \
+                mock.patch.object(self.posix, "time", fake_time), \
+                mock.patch.object(self.posix, "_group_live_pids", lambda pgid: live_pids):
+            report = self.prov._terminate_backend("setsid", None, 4242, grace_s=0.2)
+        return report, sent
+
+    def test_a_running_member_of_another_user_is_a_survivor(self):
+        report, sent = self.stop_group_with_a_foreign_member(live_pids=[4243])
+        self.assertIn(signal.SIGKILL, sent, "EPERM was read as an empty group: no escalation")
+        self.assertEqual(report["pidGroup"], "kill_unconfirmed", report)
+        self.assertEqual(report["survivors"], [4243])
+        self.assertFalse(self.posix._stop_confirmed({"termination": report}))
+
+    def test_only_zombies_of_another_user_is_gone(self):
+        report, sent = self.stop_group_with_a_foreign_member(live_pids=[])
+        self.assertEqual(report["pidGroup"], "terminated", report)
+        self.assertNotIn(signal.SIGKILL, sent)
+
+    def test_without_a_process_table_a_group_that_answers_eperm_is_not_reported_gone(self):
+        report, sent = self.stop_group_with_a_foreign_member(live_pids=None)
+        self.assertIn(signal.SIGKILL, sent)
+        self.assertEqual(report["pidGroup"], "kill_unconfirmed", report)
+
     def test_a_real_unreaped_group_is_gone_as_soon_as_it_exits(self):
         # Reads /proc, so Linux, where this suite runs; without /proc the stop keeps the killpg-only
         # judgement, covered with a fake in test_without_proc_the_group_check_falls_back_to_killpg.

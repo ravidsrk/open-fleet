@@ -712,8 +712,11 @@ def _group_gone(pgid: int) -> bool:
     """Whether no process of group `pgid` still runs: the group is absent, or holds only zombies."""
     try:
         os.killpg(pgid, 0)
-    except OSError:
-        return True
+    except OSError as exc:
+        # Only "no such process" means gone. EPERM means members are left that this user may not
+        # signal (a `sudo` child): the table decides, as for a group that answers (AR-124, #811).
+        if isinstance(exc, ProcessLookupError):
+            return True
     live = _group_live_pids(pgid)
     return live is not None and not live
 
