@@ -13,8 +13,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -871,6 +871,108 @@ pub fn abspath(p: &Path) -> PathBuf {
     out
 }
 
+/// Read `pipe` to its end on a thread of its own, into the returned buffer, and say so on `done`.
+/// The buffer holds what was read so far even while the read still blocks.
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    done: mpsc::Sender<()>,
+) -> Arc<Mutex<Vec<u8>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&buf);
+    thread::spawn(move || {
+        if let Some(mut r) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut held) = sink.lock() {
+                            held.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    buf
+}
+
+/// Run `cmd` with its stdout and stderr captured, and wait for it to exit AND for both pipes to
+/// reach their end, all within `timeout`. `None` as the status: the deadline passed first, and
+/// the child was killed if it still ran. A process the child left behind holding a pipe (`server
+/// &`) no longer stretches the wait past the deadline (AR-33, #811): its reader is abandoned and
+/// the output read so far is returned. No new process group is made: `verify-gate.sh` ends the
+/// verifier's group and relies on children staying in it.
+pub fn run_bounded(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> std::io::Result<(Option<ExitStatus>, Vec<u8>, Vec<u8>)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(payload) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let owned = payload.to_vec();
+            // Not joined: a child that never reads its stdin must not hold the caller.
+            thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            });
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let out_buf = spawn_reader(child.stdout.take(), tx.clone());
+    let err_buf = spawn_reader(child.stderr.take(), tx);
+
+    let deadline = Instant::now() + timeout;
+    let mut status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // After a kill, a moment to collect what the pipes still hold; otherwise the deadline.
+    let pipes_by = if status.is_none() {
+        Instant::now() + Duration::from_millis(200)
+    } else {
+        deadline
+    };
+    for _ in 0..2 {
+        if rx
+            .recv_timeout(pipes_by.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            status = None;
+            break;
+        }
+    }
+    let take = |b: &Arc<Mutex<Vec<u8>>>| {
+        b.lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    };
+    Ok((status, take(&out_buf), take(&err_buf)))
+}
+
 pub fn run_proc_bytes(
     prog: &Path,
     args: &[OsString],
@@ -888,71 +990,14 @@ pub fn run_proc_bytes(
     for (k, v) in env_map {
         cmd.env(k, v);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return (124, Vec::new(), e.to_string()),
-    };
-
-    let mut stdin_handle = None;
-    if let Some(payload) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            let owned = payload.to_vec();
-            stdin_handle = Some(thread::spawn(move || {
-                let _ = stdin.write_all(&owned);
-            }));
-        }
-    }
-
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_t = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = out_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_t = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = err_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_s);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                break None;
-            }
-        }
-    };
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-    let out_bytes = out_t.join().unwrap_or_default();
-    let err_bytes = err_t.join().unwrap_or_default();
-    let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-    match status {
-        Some(st) => (st.code().unwrap_or(1), out_bytes, err_text),
-        None => (
+    match run_bounded(&mut cmd, stdin_bytes, Duration::from_secs(timeout_s)) {
+        Err(e) => (124, Vec::new(), e.to_string()),
+        Ok((Some(st), out_bytes, err_bytes)) => (
+            st.code().unwrap_or(1),
+            out_bytes,
+            String::from_utf8_lossy(&err_bytes).into_owned(),
+        ),
+        Ok((None, out_bytes, _)) => (
             124,
             out_bytes,
             format!("Command timed out after {timeout_s} seconds"),
@@ -4729,5 +4774,44 @@ mod tests {
         fs::write(&f, b"ok").expect("write");
         let nodes = walk_nodes(&f).expect("walk_nodes");
         assert!(!nodes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ar33_a_grandchild_holding_the_pipe_does_not_outlast_the_deadline() {
+        // The child exits at once; the `sleep` it leaves keeps stdout open. The deadline covers
+        // pipe EOF too, so this returns 124 near 2 s instead of waiting for the sleep.
+        let started = Instant::now();
+        let (code, out, err) = run_proc_bytes(
+            Path::new("/bin/sh"),
+            &[
+                OsString::from("-c"),
+                OsString::from("echo before; sleep 30 & exit 0"),
+            ],
+            None,
+            &[(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+            None,
+            2,
+        );
+        assert_eq!(code, 124, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "waited for the grandchild"
+        );
+        assert_eq!(out, b"before\n".to_vec(), "the output read so far is kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ar33_a_command_that_finishes_in_time_keeps_its_code_and_output() {
+        let (code, out, _) = run_proc_bytes(
+            Path::new("/bin/sh"),
+            &[OsString::from("-c"), OsString::from("echo hi; exit 3")],
+            None,
+            &[(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+            None,
+            20,
+        );
+        assert_eq!((code, out), (3, b"hi\n".to_vec()));
     }
 }
