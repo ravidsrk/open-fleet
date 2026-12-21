@@ -407,12 +407,19 @@ def merge_claude_hooks(
     *,
     remove: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Non-destructively add or remove open-fleet's Stop/TaskCompleted verify-gate hooks."""
+    """Non-destructively add or remove open-fleet's Stop/TaskCompleted verify-gate hooks.
+
+    Only the gate's own hook commands are removed: another hook in the same entry, and the
+    entry's other keys, stay. A settings file of a shape this cannot merge into without
+    replacing what the user wrote is refused (RuntimeError), never overwritten (AR-62, #811).
+    """
     gate = shlex.quote(str((root / "runtime" / "scripts" / "verify-gate.sh").resolve()))
-    result = json.loads(json.dumps(existing)) if isinstance(existing, dict) else {}
-    hooks = result.get("hooks")
+    if not isinstance(existing, dict):
+        raise RuntimeError("settings.json is not a JSON object; refusing to replace it")
+    result = json.loads(json.dumps(existing))
+    hooks = result.get("hooks", {})
     if not isinstance(hooks, dict):
-        hooks = {}
+        raise RuntimeError("settings.json `hooks` is not a JSON object; refusing to replace it")
 
     desired = {
         "Stop": {
@@ -425,19 +432,27 @@ def merge_claude_hooks(
 
     changed = False
     for event_name, target_entry in desired.items():
-        current = hooks.get(event_name)
-        entries = list(current) if isinstance(current, list) else []
+        current = hooks.get(event_name, [])
+        if not isinstance(current, list):
+            raise RuntimeError(f"settings.json `hooks.{event_name}` is not a JSON array; refusing to replace it")
+        entries = list(current)
         filtered = []
         removed_any = False
         for entry in entries:
             inner = entry.get("hooks") if isinstance(entry, dict) else None
-            is_open_fleet = isinstance(inner, list) and any(
-                isinstance(h, dict) and "verify-gate.sh" in str(h.get("command") or "") for h in inner
-            )
-            if is_open_fleet:
-                removed_any = True
+            if not isinstance(inner, list):
+                filtered.append(entry)
                 continue
-            filtered.append(entry)
+            kept = [
+                h for h in inner
+                if not (isinstance(h, dict) and "verify-gate.sh" in str(h.get("command") or ""))
+            ]
+            if len(kept) == len(inner):
+                filtered.append(entry)
+                continue
+            removed_any = True
+            if kept:
+                filtered.append({**entry, "hooks": kept})
         if remove:
             if removed_any:
                 changed = True
@@ -509,6 +524,13 @@ def setup_host(
                 "Claude Code plugin open-fleet@open-fleet is enabled in ~/.claude/settings.json; "
                 "do not stack symlink installs with the plugin (disable plugin or pass --force)"
             )
+
+    # A settings file the hook merge would refuse stops the setup before anything changes (AR-62).
+    hooks_rel = profile["settings_rel"] if (
+        (uninstall and host == "claude") or (wire_hooks and not uninstall and profile["supports_hooks"])
+    ) else None
+    if hooks_rel and (home_dir / hooks_rel).is_file():
+        merge_claude_hooks(json.loads((home_dir / hooks_rel).read_text(encoding="utf-8")), base, remove=uninstall)
 
     if uninstall:
         removed = 0
