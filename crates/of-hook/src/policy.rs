@@ -196,6 +196,42 @@ fn ask_never(msg: &str, strict: bool, cfg: &HookConfig) -> i32 {
     decide(DecisionKind::Ask, &reason, strict, cfg)
 }
 
+/// AR-28: a tool the hook does not know (`PowerShell`, an MCP shell, `run_terminal_cmd`) whose
+/// input carries a shell command under `command`, `cmd` or `script` (a string or an argv list)
+/// is judged by the Bash path in the strict and headless-strict lanes, so a refused command is
+/// refused whatever the tool is called (a parse failure refuses too). The default lane is
+/// unchanged, and a structured (non-shell) field is not judged.
+fn unknown_tool_shell_command(parsed: &ParsedPayload, strict: bool, cfg: &HookConfig) -> i32 {
+    if !(strict || cfg.headless_strict) || parsed.norm_tool != parsed.raw_tool {
+        return 0;
+    }
+    let ti = match parsed.payload_json.get("tool_input") {
+        Some(serde_json::Value::Object(o)) => Some(o.clone()),
+        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s)
+            .ok()
+            .and_then(|v| v.as_object().cloned()),
+        _ => None,
+    };
+    let Some(ti) = ti else {
+        return 0;
+    };
+    let shell_like = |v: &serde_json::Value| match v {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Array(a) => !a.is_empty() && a.iter().all(serde_json::Value::is_string),
+        _ => false,
+    };
+    let Some(cmd) = ["command", "cmd", "script"]
+        .iter()
+        .find_map(|k| ti.get(*k).filter(|v| shell_like(v)))
+    else {
+        return 0;
+    };
+    let bash = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd } });
+    let mut inner = cfg.clone();
+    inner.hook_strict = inner.hook_strict || strict;
+    crate::evaluate_payload(&bash.to_string(), &inner)
+}
+
 /// Evaluate Stage-2 policy and emit the hook decision (if any), returning the exit code.
 pub fn evaluate(parsed: &ParsedPayload, report: &GuardReport, cfg: &HookConfig) -> i32 {
     let strict = cfg.hook_strict || parsed.strict_payload;
@@ -269,7 +305,7 @@ pub fn evaluate(parsed: &ParsedPayload, report: &GuardReport, cfg: &HookConfig) 
             return 0;
         }
         "Bash" => {}
-        _ => return 0,
+        _ => return unknown_tool_shell_command(parsed, strict, cfg),
     }
 
     // 5. Bash path: check `apply_patch <<EOF` heredoc targets (`P` records).

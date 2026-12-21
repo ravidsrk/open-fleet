@@ -342,6 +342,74 @@ mod tests {
         assert_eq!(evaluate_payload(&edit(&alias), &cfg), 0);
     }
 
+    fn tool_payload(tool: &str, key: &str, cmd: &str) -> String {
+        json!({ "tool_name": tool, "tool_input": { key: cmd } }).to_string()
+    }
+
+    /// AR-28: in the strict lanes a tool the hook does not know, carrying a string `command`,
+    /// `cmd` or `script`, is judged by the Bash path instead of passing unchecked.
+    #[test]
+    fn unknown_tools_carrying_a_shell_command_are_judged_in_the_strict_lanes() {
+        let tmp = TempDir::new("ar28");
+        let wt = tmp.path();
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        fs::write(wt.join(".claude/settings.json"), "{}").expect("write");
+        let mut strict = strict_cfg(wt);
+        strict.headless_strict = false;
+        let mut headless = strict_cfg(wt);
+        headless.hook_strict = false;
+        for cfg in [&strict, &headless] {
+            for (tool, key, cmd) in [
+                ("PowerShell", "command", "rm -rf /"),
+                ("mcp__shell__run", "command", "rm -rf /"),
+                ("run_terminal_cmd", "cmd", "git push --force origin main"),
+                ("Shell", "script", "echo {} > .claude/settings.json"),
+                ("Monitor", "command", "rm -rf /"),
+                ("RunCommand", "command", "echo 'unterminated"),
+            ] {
+                assert_eq!(
+                    evaluate_payload(&tool_payload(tool, key, cmd), cfg),
+                    2,
+                    "{tool}.{key} = {cmd:?} must be judged by the Bash path and refused"
+                );
+            }
+            assert_eq!(
+                evaluate_payload(&tool_payload("PowerShell", "command", "ls"), cfg),
+                0,
+                "a benign command under an unknown tool name stays allowed"
+            );
+            assert_eq!(
+                evaluate_payload(
+                    &json!({ "tool_name": "PowerShell", "tool_input": { "command": ["rm", "-rf", "/"] } })
+                        .to_string(),
+                    cfg
+                ),
+                2,
+                "an argv-list command is judged as the Bash path judges one"
+            );
+            assert_eq!(
+                evaluate_payload(
+                    &json!({ "tool_name": "mcp__db__query", "tool_input": { "command": { "sql": "select 1" } } })
+                        .to_string(),
+                    cfg
+                ),
+                0,
+                "a structured (non-shell) command field is not judged"
+            );
+        }
+        let mut default_lane = strict_cfg(wt);
+        default_lane.hook_strict = false;
+        default_lane.headless_strict = false;
+        assert_eq!(
+            evaluate_payload(
+                &tool_payload("PowerShell", "command", "rm -rf /"),
+                &default_lane
+            ),
+            0,
+            "the default lane is unchanged"
+        );
+    }
+
     #[test]
     fn panic_in_hook_fails_closed_with_exit_2() {
         let code = run_fail_closed(|| -> i32 {
