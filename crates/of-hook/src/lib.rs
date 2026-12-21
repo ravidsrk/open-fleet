@@ -263,6 +263,85 @@ mod tests {
         );
     }
 
+    /// AR-27: a hard link whose source is a guard file is refused (`ln`, `cp -l`, `link`), and a
+    /// hard link to some other file is still allowed.
+    #[test]
+    fn hard_linking_a_guard_file_is_refused() {
+        let tmp = TempDir::new("ar27-ln");
+        let wt = tmp.path();
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        fs::write(wt.join(".claude/settings.json"), "{}").expect("write");
+        fs::write(wt.join("plain.txt"), "x").expect("write");
+        let cfg = strict_cfg(wt);
+        for cmd in [
+            "ln .claude/settings.json notes.json",
+            "ln -f .claude/settings.json notes.json",
+            "ln -t sub .claude/settings.json",
+            "cp -l .claude/settings.json notes.json",
+            "cp --link .claude/settings.json notes.json",
+            "cp -al .claude backup",
+            "link .claude/settings.json notes.json",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                2,
+                "a hard link to a guard file must be refused: {cmd}"
+            );
+        }
+        for cmd in [
+            "ln plain.txt alias.txt",
+            "cp -l plain.txt alias.txt",
+            "link plain.txt alias.txt",
+            "cp .claude/settings.json copy.json",
+        ] {
+            assert_eq!(
+                evaluate_payload(&bash_payload(cmd), &cfg),
+                0,
+                "a hard link to a non-guard file must stay allowed: {cmd}"
+            );
+        }
+    }
+
+    /// AR-27: a write to an existing name that shares its inode with a guard file writes the
+    /// guard file, so the redirect, the Write tool and the Edit tool are all refused there.
+    #[cfg(unix)]
+    #[test]
+    fn writing_through_a_hard_link_to_a_guard_file_is_refused() {
+        let tmp = TempDir::new("ar27-write");
+        let wt = tmp.path();
+        fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        fs::write(wt.join(".claude/settings.json"), "{}").expect("write");
+        fs::hard_link(wt.join(".claude/settings.json"), wt.join("notes.json")).expect("link");
+        fs::write(wt.join("plain.txt"), "x").expect("write");
+        fs::hard_link(wt.join("plain.txt"), wt.join("alias.txt")).expect("link");
+        let cfg = strict_cfg(wt);
+        let notes = wt.join("notes.json").to_string_lossy().into_owned();
+        let alias = wt.join("alias.txt").to_string_lossy().into_owned();
+        let edit = |p: &str| {
+            json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": p, "old_string": "{}", "new_string": "[]" }
+            })
+            .to_string()
+        };
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo {} > notes.json"), &cfg),
+            2
+        );
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo {} | tee notes.json"), &cfg),
+            2
+        );
+        assert_eq!(evaluate_payload(&write_payload(&notes), &cfg), 2);
+        assert_eq!(evaluate_payload(&edit(&notes), &cfg), 2);
+        assert_eq!(
+            evaluate_payload(&bash_payload("echo x > alias.txt"), &cfg),
+            0
+        );
+        assert_eq!(evaluate_payload(&write_payload(&alias), &cfg), 0);
+        assert_eq!(evaluate_payload(&edit(&alias), &cfg), 0);
+    }
+
     #[test]
     fn panic_in_hook_fails_closed_with_exit_2() {
         let code = run_fail_closed(|| -> i32 {
