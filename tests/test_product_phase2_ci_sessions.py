@@ -761,6 +761,22 @@ class TestTheVerifyChildOutlastsTheExecutedControlAR123(unittest.TestCase):
         self.assertGreater(minutes * 60, 3 * self.NC_TIMEOUT_S + 300)
 
 
+class TestTheWorkflowSnippetNamesTheExternalActionAR56(unittest.TestCase):
+    """AR-56 (#811): `uses: ./.github/actions/open-fleet-verify` resolves only inside this
+    repository; the snippet says, in one comment line, what to write anywhere else."""
+
+    def test_the_snippet_carries_the_external_uses_form_in_a_comment(self):
+        for manifest in (False, True):
+            snippet = OF["ci_action"].render_workflow_snippet(base_branch="main", include_manifest=manifest)
+            lines = snippet.splitlines()
+            local = lines.index("        uses: ./.github/actions/open-fleet-verify")
+            self.assertEqual(lines[local - 1],
+                             "        # outside the open-fleet repository use: "
+                             "ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>")
+            for line in lines[lines.index("    steps:") + 1:]:
+                self.assertTrue(line.startswith("      "), f"a step line left its job: {line!r}")
+
+
 class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):
     def test_readiness_honest_counts_and_live_cert_check(self):
         rep = OF["readiness"].readiness_report(ROOT, run_cert_check=True)

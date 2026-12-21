@@ -130,22 +130,48 @@ pub(crate) fn build_verify_args(args: &CiCheckArgs, base_ref: &str) -> Vec<Strin
     v_cmd
 }
 
+/// The copy-ready workflow, byte for byte the one `open_fleet/ci_action.py` renders. Written as
+/// raw text: `\n\` continuations dropped the next line's indentation, so every step sat at
+/// column 0 and GitHub rejected the pasted file (AR-56, #811).
 pub fn render_workflow_snippet(base_branch: &str, include_manifest: bool) -> String {
     let manifest_lines = if include_manifest {
-        "          manifest: docs/reports/unit-manifest.json\n          execute-nc: \"true\"\n          nc-command: \"pytest tests/\"\n"
+        r#"          manifest: docs/reports/unit-manifest.json
+          execute-nc: "true"
+          nc-command: "pytest tests/"
+"#
     } else {
-        "          # Optional: bind an evidence manifest & executed negative control\n          # manifest: docs/reports/unit-manifest.json\n"
+        r#"          # Optional: bind an evidence manifest & executed negative control
+          # manifest: docs/reports/unit-manifest.json
+"#
     };
-    format!(
-        "name: open-fleet PR Verification\n\n\
-on:\n  pull_request:\n    branches: [{base_branch}]\n\n\
-permissions:\n  contents: read\n\n\
-jobs:\n  open-fleet-verify:\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n\
-      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n\
-      - name: Run open-fleet PR verification gate\n        uses: ./.github/actions/open-fleet-verify\n        with:\n\
-          base-ref: origin/${{{{ github.base_ref }}}}\n          run-floor-guard: \"true\"\n          run-diff-scope: \"true\"\n\
-{manifest_lines}"
-    )
+    let head = r#"name: open-fleet PR Verification
+
+on:
+  pull_request:
+    branches: ["#;
+    let body = r#"]
+
+permissions:
+  contents: read
+
+jobs:
+  open-fleet-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run open-fleet PR verification gate
+        # outside the open-fleet repository use: ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>
+        uses: ./.github/actions/open-fleet-verify
+        with:
+          base-ref: origin/${{ github.base_ref }}
+          run-floor-guard: "true"
+          run-diff-scope: "true"
+"#;
+    format!("{head}{base_branch}{body}{manifest_lines}")
 }
 
 pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
@@ -692,6 +718,31 @@ mod tests {
         assert_eq!(sarif["runs"][0]["results"], json!([]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar56_the_workflow_snippet_keeps_its_steps_inside_the_job() {
+        let snippet = render_workflow_snippet("main", false);
+        assert!(snippet.starts_with(
+            "name: open-fleet PR Verification\n\non:\n  pull_request:\n    branches: [main]\n"
+        ));
+        let lines: Vec<&str> = snippet.lines().collect();
+        let steps = lines
+            .iter()
+            .position(|l| *l == "    steps:")
+            .expect("a steps key");
+        assert_eq!(lines[steps + 1], "      - uses: actions/checkout@v4");
+        for line in &lines[steps + 1..] {
+            assert!(
+                line.starts_with("      "),
+                "a step line left its job: {line:?}"
+            );
+        }
+        assert!(lines.contains(&"          base-ref: origin/${{ github.base_ref }}"));
+        assert!(lines.contains(&"        # outside the open-fleet repository use: ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>"));
+        assert!(snippet.ends_with("          # manifest: docs/reports/unit-manifest.json\n"));
+        assert!(render_workflow_snippet("dev", true)
+            .ends_with("          nc-command: \"pytest tests/\"\n"));
     }
 
     #[test]

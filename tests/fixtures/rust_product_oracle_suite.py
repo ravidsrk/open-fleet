@@ -200,6 +200,18 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
         )
         MCP_EDGE.check_mcp_stdio_edge_answers(self, proc)
 
+    def test_native_workflow_snippet_is_byte_identical_to_python(self):
+        # AR-56 (#811): the native snippet put its steps at column 0, so GitHub rejected the
+        # pasted file; it must be the Python snippet, byte for byte (no YAML parser here).
+        ci_action = importlib.import_module("open_fleet.ci_action")
+        for base, manifest in (("main", False), ("main", True), ("develop", False)):
+            with self.subTest(base=base, manifest=manifest):
+                args = ["ci-check", "--workflow-snippet", "--workflow-base", base]
+                if manifest:
+                    args.append("--with-manifest-example")
+                self.assertEqual(self._cli(*args).stdout,
+                                 ci_action.render_workflow_snippet(base_branch=base, include_manifest=manifest))
+
     def test_native_session_lifecycle_and_5k_benchmark(self):
         bench = json.loads(self._cli("session", "benchmark", "--repo", str(ROOT), "--json").stdout)
         self.assertGreaterEqual(bench["mission_count"], 22)

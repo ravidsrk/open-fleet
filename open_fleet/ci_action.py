@@ -263,6 +263,8 @@ def render_workflow_snippet(*, base_branch: str = "main", include_manifest: bool
         "          fetch-depth: 0\n"
         "          persist-credentials: false\n"
         "      - name: Run open-fleet PR verification gate\n"
+        "        # outside the open-fleet repository use: "
+        "ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>\n"
         "        uses: ./.github/actions/open-fleet-verify\n"
         "        with:\n"
         "          base-ref: origin/${{ github.base_ref }}\n"
