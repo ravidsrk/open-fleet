@@ -152,6 +152,27 @@ runs:
       run: |
         set -euo pipefail
         _lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+        # AR-53 (#811): one rule for every boolean input, on both engine paths, checked before an
+        # engine is chosen: 1/true/yes/on or 0/false/no/off (trimmed, any case), anything else
+        # exits 2 naming the input; empty keeps its meaning (the default, auto-download off).
+        # The value is normalised in place and never echoed (it could carry a workflow command).
+        _bool() {
+          local v
+          v="$(_lc "$(printf '%s' "${!2}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')")"
+          case "$v" in
+            ""|1|true|yes|on|0|false|no|off) printf -v "$2" '%s' "$v" ;;
+            *) echo "::error::open-fleet-verify: input $1 must be true or false (1/0, yes/no, on/off are read too)"; exit 2 ;;
+          esac
+        }
+        _bool run-floor-guard OF_RUN_FLOOR_GUARD
+        _bool run-diff-scope OF_RUN_DIFF_SCOPE
+        _bool strict-scope OF_STRICT_SCOPE
+        _bool fail-on-risk-lenses OF_FAIL_ON_RISK_LENSES
+        _bool auto-nc OF_AUTO_NC
+        _bool execute-nc OF_EXECUTE_NC
+        _bool allow-static-nc OF_ALLOW_STATIC_NC
+        _bool no-gh OF_NO_GH
+        _bool auto-download OF_AUTO_DOWNLOAD
         if [ -n "$OF_ROOT_INPUT" ]; then
           ROOT_DIR="$OF_ROOT_INPUT"
         else
@@ -163,7 +184,7 @@ runs:
             OF_BIN="$OPEN_FLEET_BIN"
           elif command -v open-fleet >/dev/null 2>&1; then
             OF_BIN="$(command -v open-fleet)"
-          elif [ "$(_lc "$OF_AUTO_DOWNLOAD")" = "true" ] || [ "$(_lc "$OF_AUTO_DOWNLOAD")" = "1" ]; then
+          elif case "$OF_AUTO_DOWNLOAD" in 1|true|yes|on) true ;; *) false ;; esac; then
             os="$(uname -s)"
             arch="$(uname -m)"
             asset=""
