@@ -43,7 +43,37 @@ fn waiver_records(
         .collect();
     records.retain(|r| !unreadable.contains(r.id.trim()));
     let filtered = if verified_only {
-        decisions::standing(&records, grant_pub)
+        let stood = decisions::standing(&records, grant_pub);
+        // The newest one-way line on a waiver id must itself stand, or the id grants nothing:
+        // standing() drops a one-way line whose signature nothing verifies (no key pinned, or
+        // the pinned key does not verify it), and dropping only that line dropped the
+        // retirement and left the older grant standing (#811 AR-114; fail closed, as AR-09 did for
+        // an unreadable stamp).
+        let mut newest: std::collections::HashMap<&str, (_, &DecisionRecord)> =
+            std::collections::HashMap::new();
+        for (position, record) in records.iter().enumerate() {
+            if record.class != "one-way" {
+                continue;
+            }
+            let key = decisions::recency(record, position);
+            match newest.get(record.id.as_str()) {
+                Some((current, _)) if *current >= key => {}
+                _ => {
+                    newest.insert(record.id.as_str(), (key, record));
+                }
+            }
+        }
+        // standing() keeps or drops a one-way line on its own text alone, so the raw line
+        // identifies it (two identical lines stand or fall together).
+        let blocked: std::collections::HashSet<&str> = newest
+            .iter()
+            .filter(|(_, (_, record))| !stood.iter().any(|kept| kept.raw == record.raw))
+            .map(|(ident, _)| *ident)
+            .collect();
+        stood
+            .into_iter()
+            .filter(|r| !blocked.contains(r.id.as_str()))
+            .collect()
     } else {
         records
     };

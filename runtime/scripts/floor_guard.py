@@ -1290,7 +1290,22 @@ def _waiver_records(waivers, decisions, grant_pub, verified_only=True):
                   if decisions._instant(r.get("ts", "")) == decisions._UNDATED}
     records = [r for r in records if r["id"].strip() not in unreadable]
     if verified_only:
-        records = decisions.standing(records, grant_pub)
+        stood = decisions.standing(records, grant_pub)
+        # The newest one-way line on a waiver id must itself stand, or the id grants nothing:
+        # standing() drops a one-way line whose signature nothing verifies (no key pinned, or
+        # the pinned key does not verify it), and dropping only that line dropped the
+        # retirement and left the older grant standing (#811 AR-114; fail closed, as AR-09 did for an
+        # unreadable stamp).
+        kept = {id(r) for r in stood}
+        newest = {}
+        for position, record in enumerate(records):
+            if record["class"] != "one-way":
+                continue
+            key = decisions.recency(record, position)
+            if record["id"] not in newest or key > newest[record["id"]][0]:
+                newest[record["id"]] = (key, record)
+        blocked = {ident for ident, (_key, record) in newest.items() if id(record) not in kept}
+        records = [r for r in stood if r["id"] not in blocked]
     return decisions.active(records)
 
 
