@@ -288,10 +288,24 @@ def _write_github_outputs(result: dict[str, Any]) -> None:
             fh.write(render_step_summary(result) + "\n")
 
 
-def _parse_bool(val: str | bool) -> bool:
+class _BadBoolean(ValueError):
+    """A boolean input spelled neither way (AR-53, #811)."""
+
+
+def _parse_bool(val: str | bool, name: str = "value", default: bool = False) -> bool:
+    """One rule, as the Action's native path reads it: 1/true/yes/on or 0/false/no/off, trimmed and
+    in any case; empty is the input's default. Anything else raises: reading `enabled` as false
+    skipped the floor guard and printed PASS where the native path ran it (AR-53, #811)."""
     if isinstance(val, bool):
         return val
-    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+    text = str(val or "").strip().lower()
+    if not text:
+        return default
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise _BadBoolean(f"input {name} must be true or false (1/0, yes/no, on/off are read too), got {val!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -323,11 +337,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="native engine only: this Python fallback refuses it (exit 2)")
     parser.add_argument("--json", action="store_true", help="emit structured JSON result")
     args = parser.parse_args(argv)
+    try:
+        flags = {name: _parse_bool(getattr(args, name.replace("-", "_")), name, default)
+                 for name, default in (("run-floor-guard", True), ("run-diff-scope", True),
+                                       ("strict-scope", False), ("fail-on-risk-lenses", False),
+                                       ("auto-nc", False), ("execute-nc", False),
+                                       ("allow-static-nc", False), ("no-gh", False))}
+    except _BadBoolean as err:
+        print(f"open-fleet ci-check: {err}", file=sys.stderr)
+        return 2
 
     # AR-12 (#811): manifest-free auto-nc (with its test-cmd) and SARIF output exist only in the
     # native engine. Dropping them here reported PASS where the native engine fails the same
     # tautological test, so the fallback refuses instead of grading what it did not check.
-    native_only = [name for name, given in (("auto-nc", _parse_bool(args.auto_nc)),
+    native_only = [name for name, given in (("auto-nc", flags["auto-nc"]),
                                             ("test-cmd", bool(str(args.test_cmd).strip())),
                                             ("sarif-file", bool(str(args.sarif_file).strip())))
                    if given]
@@ -345,17 +368,17 @@ def main(argv: list[str] | None = None) -> int:
         base=args.base,
         root=root,
         repo=repo,
-        run_floor_guard=_parse_bool(args.run_floor_guard),
-        run_diff_scope=_parse_bool(args.run_diff_scope),
-        strict_scope=_parse_bool(args.strict_scope),
-        fail_on_risk_lenses=_parse_bool(args.fail_on_risk_lenses),
+        run_floor_guard=flags["run-floor-guard"],
+        run_diff_scope=flags["run-diff-scope"],
+        strict_scope=flags["strict-scope"],
+        fail_on_risk_lenses=flags["fail-on-risk-lenses"],
         manifest=args.manifest,
         contract_source=args.contract_source,
         contract_digest=args.contract_digest,
-        execute_nc=_parse_bool(args.execute_nc),
+        execute_nc=flags["execute-nc"],
         nc_command=args.nc_command,
-        allow_static_nc=_parse_bool(args.allow_static_nc),
-        no_gh=_parse_bool(args.no_gh),
+        allow_static_nc=flags["allow-static-nc"],
+        no_gh=flags["no-gh"],
         unit_class=args.unit_class,
         lighting=args.lighting,
         lane=args.lane,
