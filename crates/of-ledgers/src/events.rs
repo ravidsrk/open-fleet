@@ -1528,6 +1528,13 @@ pub fn append_events(
             path.display()
         ))
     })?;
+    // A crash right after the append must not lose the record (#811 AR-80, as egress does).
+    fh.sync_data().map_err(|err| {
+        EventsError::FailClosed(format!(
+            "event could not be written to {}: {err}",
+            path.display()
+        ))
+    })?;
     Ok(out)
 }
 

@@ -1057,6 +1057,8 @@ def cmd_append(args, net):
                 if fh.read(1) != b"\n":
                     head = "\n"
             fh.write((head + line + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())  # a crash right after the append must not lose it (#811 AR-80)
     except OSError as err:
         raise DecisionsError(f"{path} could not be appended: {err}") from err
     print(line)
