@@ -261,11 +261,20 @@ pub fn unquote_c(text: &str) -> Result<String, String> {
             ));
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    // A path whose bytes are not UTF-8 is refused, not decoded lossily: the mangled name exists
+    // nowhere, so a surviving test that lost an assertion read as deleted (#811 AR-38).
+    String::from_utf8(out).map_err(|_| format!("diff header path is not valid UTF-8: {text:?}"))
 }
 
 pub fn strip_prefix(raw: &str) -> Result<String, String> {
-    let path = unquote_c(raw.trim())?;
+    // git appends one TAB to a header path that holds a space. Only that TAB goes: trim() also
+    // took a trailing space that is part of the name (#811 AR-38). An unquoted path holding
+    // U+FFFD is a name the lossy read of git's output lost bytes from: refused.
+    let raw = raw.strip_suffix('\t').unwrap_or(raw);
+    if raw.contains('\u{fffd}') && !raw.starts_with('"') {
+        return Err(format!("diff header path is not valid UTF-8: {raw:?}"));
+    }
+    let path = unquote_c(raw)?;
     if let Some(rest) = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")) {
         return Ok(rest.to_string());
     }
@@ -499,8 +508,14 @@ fn charge_moved_assertions(
             .push(t.as_str());
     }
     let mut kept: HashMap<String, usize> = HashMap::new();
+    // A name with a part that starts or ends in whitespace (`tests/test_a.py `) is one no test
+    // runner discovers: an assertion moved there does not run, so it is not kept (#811 AR-38).
+    // Whitespace is Python's str.isspace(): Unicode White_Space plus U+001C..U+001F.
+    let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
     for (p, _, t) in added {
-        if rules::test_path_re().is_match(p) {
+        if rules::test_path_re().is_match(p)
+            && p.split('/').all(|part| part.trim_matches(space) == part)
+        {
             *kept.entry(t.trim().to_string()).or_insert(0) += 1;
         }
     }
@@ -1685,5 +1700,28 @@ mod tests {
         assert!(!hook_input_stop_active(b"not json"));
         assert!(!hook_input_stop_active(b""));
         assert!(!hook_input_stop_active(br#"{"stop_hook_active":"true"}"#));
+    }
+
+    #[test]
+    fn ar38_header_paths_keep_a_trailing_space_and_refuse_bytes_that_are_not_utf8() {
+        assert_eq!(
+            strip_prefix("b/tests/test_a.py \t").unwrap(),
+            "tests/test_a.py "
+        );
+        assert_eq!(
+            strip_prefix("a/tests/my test.py\t").unwrap(),
+            "tests/my test.py"
+        );
+        assert_eq!(
+            strip_prefix("\"a/tests/t\\303\\251st x.py\"\t").unwrap(),
+            "tests/t\u{e9}st x.py"
+        );
+        assert!(strip_prefix("\"b/tests/test_\\377.py\"").is_err());
+        assert!(strip_prefix("b/tests/test_\u{fffd}.py").is_err());
+        let diff = "--- a/tests/test_a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n\
+                    --- /dev/null\n+++ b/tests/test_a.py \t\n@@ -0,0 +1 @@\n+x\n";
+        let (added, removed) = parse_diff(diff).unwrap();
+        assert_eq!(added[0].0, "tests/test_a.py ");
+        assert_eq!(removed[0].0, "tests/test_a.py");
     }
 }

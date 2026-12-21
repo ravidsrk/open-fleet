@@ -525,12 +525,23 @@ def unquote_c(text):
             i += 4
         else:
             raise ValueError(f"malformed C-quoted path in a diff header: {text[:80]!r}")
-    return out.decode("utf-8", "replace")
+    # A path whose bytes are not UTF-8 is refused, not decoded with "replace": the mangled name
+    # exists nowhere, so a surviving test that lost an assertion read as deleted (#811 AR-38).
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"diff header path is not valid UTF-8: {text[:80]!r}") from None
 
 
 def strip_prefix(path):
-    # git appends a TAB to a header path that holds a space; strip() takes it with the rest.
-    path = unquote_c(path.strip())
+    # git appends one TAB to a header path that holds a space. Only that TAB goes: strip() also
+    # took a trailing space that is part of the name, so `test_a.py ` read as `test_a.py`, and a
+    # rename to it that dropped an assertion read as an unchanged file (#811 AR-38). An unquoted
+    # path holding U+FFFD is a name git's output lost bytes from (core.quotePath off): refused.
+    path = path[:-1] if path.endswith("\t") else path
+    if "\ufffd" in path and not path.startswith('"'):
+        raise ValueError(f"diff header path is not valid UTF-8: {path[:80]!r}")
+    path = unquote_c(path)
     if path.startswith(("a/", "b/")):
         return path[2:]
     if path == "/dev/null":
@@ -1347,7 +1358,10 @@ def _charge_moved_assertions(in_deleted_files, added, removed, flag):
         return
     added_by_path = _lines_by_path(added)
     removed_by_path = _lines_by_path(removed)
-    kept = Counter(t.strip() for p, _n, t in added if TEST_PATH.search(p or ""))
+    # A name with a part that starts or ends in whitespace (`tests/test_a.py `) is one no test
+    # runner discovers: an assertion moved there does not run, so it is not kept (#811 AR-38).
+    kept = Counter(t.strip() for p, _n, t in added if TEST_PATH.search(p or "")
+                   and all(part == part.strip() for part in p.split("/")))
     for path, dropped in in_deleted_files.items():
         old = _substantive(removed_by_path.get(path, []))
         total = sum(old.values())
