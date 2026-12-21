@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -251,6 +252,58 @@ class RustOracleHarnesses(unittest.TestCase):
                     self.assertEqual(rc, 1)
                     self.assertIn("running 0 end-to-end CLI tests", buf.getvalue())
 
+
+
+class TheActionManifestStaysValidYamlAR55(unittest.TestCase):
+    """#811 AR-55 follow-up: a description gained `yet: build`, a colon and a space inside a
+    plain (unquoted) YAML scalar, and the runner refused to load the Action at all. CI has no
+    YAML parser (the suite is stdlib-only), so this pins the one rule that broke the manifest:
+    a single-line `key: value` whose value is a plain scalar holds no `: ` and does not end in
+    `:`. Lines inside block scalars (`run: |` bodies) are text, not entries, and are left out."""
+
+    ENTRY = re.compile(r"^( *)(- +)?([A-Za-z0-9_.\-]+|\"[^\"]*\"|'[^']*'):(?: +(.*))?$")
+
+    def _bad_lines(self, text):
+        bad, block = [], None
+        for n, line in enumerate(text.splitlines(), 1):
+            indent = len(line) - len(line.lstrip(" "))
+            if block is not None:
+                if not line.strip() or indent > block:
+                    continue  # a line of a block scalar
+                block = None
+            m = self.ENTRY.match(line)
+            if not m:
+                continue
+            value = re.sub(r"(^| )#.*$", "", m.group(4) or "").rstrip()
+            if re.fullmatch(r"[|>][-+0-9]*", value):
+                block = len(m.group(1)) + len(m.group(2) or "")
+                continue
+            if not value or value[0] in "'\"|>[{&*!%":
+                continue
+            if ": " in value or value.endswith(":"):
+                bad.append(f"{n}: {line.strip()[:80]}")
+        return bad
+
+    def test_no_plain_scalar_in_an_action_or_workflow_holds_a_mapping_colon(self):
+        files = sorted((ROOT / ".github" / "actions").glob("*/action.yml"))
+        files += sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(any(f.parent.parent.name == "actions" for f in files))
+        for path in files:
+            with self.subTest(path=str(path.relative_to(ROOT))):
+                self.assertEqual(self._bad_lines(path.read_text(encoding="utf-8")), [])
+
+    def test_the_rule_catches_the_line_that_broke_the_manifest(self):
+        text = (
+            "inputs:\n"
+            "  auto-nc:\n"
+            "    description: Needs an engine (not released yet: build from source)\n"
+            "runs:\n"
+            "  steps:\n"
+            "    - run: |\n"
+            "        echo \"a: b\"\n"
+            "      shell: bash\n"
+        )
+        self.assertEqual(self._bad_lines(text), ["3: description: Needs an engine (not released yet: build from source)"])
 
 
 class TheReleasedEngineLacksTheNewFlagsAR55(unittest.TestCase):
