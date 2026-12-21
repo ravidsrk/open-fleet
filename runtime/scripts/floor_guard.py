@@ -1463,9 +1463,12 @@ def load_waivers(path):
     if not p.exists():
         return []
     try:
-        return [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        text = p.read_text(encoding="utf-8", errors="replace")
     except OSError as err:
         raise GuardError(f"waiver file {path} is unreadable: {err}") from err
+    # Split as load_base_waivers splits (#811 AR-37): LF only, one trailing CR dropped.
+    lines = (ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n"))
+    return [ln for ln in lines if ln.strip()]
 
 
 def read_at(repo, ref, rel):
@@ -1506,7 +1509,13 @@ def load_base_waivers(repo, ref, rel):
     the change cannot have written it: a waiver lands on the base branch first, through the
     review that branch requires. A ledger the ref does not carry is no waivers."""
     text = read_at(repo, ref, rel)
-    return [] if text is None else [ln for ln in text.splitlines() if ln.strip()]
+    if text is None:
+        return []
+    # #811 AR-37: lines as git and the native engine read them (LF, one trailing CR dropped).
+    # str.splitlines() also broke on U+001C..U+001E, VT, FF, NEL, U+2028/9 and a bare CR, so a
+    # complete waiver hidden behind one inside another record's why field read as its own line.
+    lines = (ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n"))
+    return [ln for ln in lines if ln.strip()]
 
 
 def base_grant_pubkey(repo, ref, decisions):
@@ -1571,8 +1580,11 @@ def _waiver_records(waivers, decisions, grant_pub, verified_only=True):
             records.append(record)
     # A waiver id with any record whose stamp cannot be read grants nothing: dropping only that
     # record could drop the retirement and leave the grant standing (#811 AR-09, fail closed).
+    # The same for a record holding a line-break character, which standing() drops as malformed
+    # (#811 AR-37): read as one line, a `superseded` written with one must still retire.
     unreadable = {r["id"].strip() for r in records
-                  if decisions._instant(r.get("ts", "")) == decisions._UNDATED}
+                  if decisions._instant(r.get("ts", "")) == decisions._UNDATED
+                  or decisions._has_line_break(r.get("raw", ""))}
     records = [r for r in records if r["id"].strip() not in unreadable]
     if verified_only:
         stood = decisions.standing(records, grant_pub)
@@ -1597,7 +1609,12 @@ def _waiver_records(waivers, decisions, grant_pub, verified_only=True):
 def _scoped_allows(finding, records):
     """The standing `allow` records whose id scope covers this finding's rule and path."""
     for record in records:
-        if record["answer"].strip().lower() not in _WAIVER_GRANTS:
+        # The answer field as written, padded only by space or tab (#811 AR-37): parse_line()'s
+        # str.strip() also takes U+001C..U+001F and Unicode spaces, so `allow\x1f` granted here
+        # and not in the native engine. The raw line splits into the same fields parse_line saw.
+        fields = record.get("raw", "").split("\u00b7")
+        answer = fields[3].strip(" \t") if len(fields) > 3 else ""
+        if answer.lower() not in _WAIVER_GRANTS:
             continue
         rule, _sep, scope = record["id"].strip()[len(_WAIVER_ID_PREFIX):].partition(":")
         if rule == finding["rule"] and _path_waived_by(scope, finding["path"]):
