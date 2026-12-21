@@ -55,6 +55,8 @@ Coordinator sets gate environment variables
            → exit 0 (ALLOW) · exit 2 (BLOCK, fail-closed)
 ```
 
+Every exit `2` also prints `verify-gate: BLOCKING` on stdout, with the reason on stderr: Claude Code treats an exit `2` with blank stdout and a stderr that says `No such file` or `can't open` as a missing hook script and does not block on it.
+
 ### Environment variables (`OPEN_FLEET_*` and `ORCA_*`)
 
 Every input below is read by `verify-gate.sh` under both its neutral `OPEN_FLEET_*` name and its legacy `ORCA_*` alias ([Multi-runtime guide](runtimes.md); `OPEN_FLEET_MANIFEST` also accepts `OPEN_FLEET_GATE_MANIFEST` or `ORCA_MANIFEST`). If both spellings are set to conflicting values, `verify-gate.sh` fails closed (exit `2`):

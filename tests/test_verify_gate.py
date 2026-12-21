@@ -314,6 +314,48 @@ class VerifyGateFailsClosed(GateCase):
         self.assertIn("mutation unit", r.stderr)            # mutation-strict checks actually ran
 
 
+class EveryBlockWritesAStdoutLine(GateCase):
+    """#811 AR-29: Claude Code reads an exit 2 with blank stdout and a stderr that says
+    `No such file` or `can't open` as a missing hook script, which does NOT block. Every blocking
+    exit therefore also writes a gate-authored line to stdout."""
+
+    def assert_blocks_loudly(self, r):
+        self.assertEqual(r.returncode, 2, f"stdout={r.stdout} stderr={r.stderr}")
+        self.assertIn("verify-gate: BLOCKING", r.stdout, f"stderr={r.stderr}")
+
+    def test_no_manifest_block_writes_stdout(self):
+        self.assert_blocks_loudly(self.gate(None))
+
+    def test_named_but_missing_manifest_block_writes_stdout(self):
+        self.assert_blocks_loudly(self.gate(self.repo / "absent.json", event="stop"))
+
+    def test_red_verifier_block_writes_stdout(self):
+        src = self.src(["AC-1", "AC-2"])
+        m = self.manifest(src, ["AC-1", "AC-2"], ["AC-1"])
+        self.assert_blocks_loudly(self.gate(m, src, self.digest(src), unit_class="report-only"))
+
+    def test_a_missing_verifier_script_blocks_with_stdout(self):
+        # The gate installed without its verify.py: python3 says "can't open file ... No such
+        # file", the very stderr the host reads as a missing hook script.
+        lone = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, lone, True)
+        shutil.copy2(GATE, lone / "verify-gate.sh")
+        src = self.src(["AC-1"])
+        m = self.manifest(src, ["AC-1"], ["AC-1"])
+        r = self.gate(m, src, self.digest(src), unit_class="report-only", gate=lone / "verify-gate.sh")
+        self.assert_blocks_loudly(r)
+
+    def test_an_allow_writes_no_block_line(self):
+        src = self.src(["AC-1"])
+        m = self.manifest(src, ["AC-1"], ["AC-1"])
+        r = self.gate(m, src, self.digest(src), unit_class="report-only")
+        self.assertEqual(r.returncode, 0, f"stdout={r.stdout} stderr={r.stderr}")
+        self.assertNotIn("BLOCKING", r.stdout)
+        stop = self.gate(None, event="stop")
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertNotIn("BLOCKING", stop.stdout)
+
+
 class VerifyGateExecuteNC(GateCase):
     """#255/#256: ORCA_EXECUTE_NC reaches verify.py as --execute-nc, and the two review-waiver
     lanes are RED without it. Asserted through BEHAVIOUR — the messages only verify.py's executed
