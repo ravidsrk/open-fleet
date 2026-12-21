@@ -21,6 +21,8 @@ silenced-checker     ``# noqa``, ``eslint-disable``, ``@ts-ignore``, ``@ts-noche
                      ``# type: ignore``, ``pragma: no cover``, ``biome-ignore``,
                      ``istanbul ignore``, ``nosemgrep``, ``gitleaks:allow``,
                      ``#[allow(``, ``nolint``, ``Stryker disable``, ``prettier-ignore``
+                     (in the native engine's spellings too: any case, the file-level
+                     ruff/flake8 forms, inner and spaced Rust attributes)
 test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
                      ``xdescribe(``, ``pytest.mark.skip``, ``pytest.mark.xfail``,
                      ``unittest.skip``, ``t.Skip(``, ``@Ignore``, ``return  # stub``
@@ -31,12 +33,15 @@ test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
 unfinished-work      ``TODO``/``FIXME``/``XXX``, ``NotImplementedError``,
                      ``not implemented``, an empty ``catch``/``except: pass``,
                      a ``TODO``-return (``return None  # TODO``)
+                     -- an empty block may hold only comments or span consecutive
+                     added lines
 assertion-removed    a REMOVED line carrying ``assert``, ``expect(``, ``should``,
                      ``self.assert``, ``t.Error`` in a path that looks like a test
                      and still exists at HEAD. A deleted test file is not this rule
                      -- unless half its lines reappear elsewhere in the diff (a
                      rename or move under ``--no-renames``): then each assertion not
-                     re-added in a test path is charged to the destination
+                     re-added in a test path is charged to the destination; the
+                     Rust assertion macros (``assert_eq!`` and kin) count too
 threshold-lowered    a numbered row of the constraints file whose number went DOWN,
                      or loosened without going down: a number that was exactly 0
                      and is not now (outside a floor cue), or a number under a
@@ -134,7 +139,9 @@ EXIT_CANNOT_RUN = 2
 # (pattern name, compiled regex). The name is what gets reported; the matched
 # text never is.
 SUPPRESSIONS = [
-    ("noqa", re.compile(r"#\s*noqa")),
+    # Literals split so this file never trips its own rules; the same forms as the native engine
+    # (#811 AR-11): upper case, the file-level `ruff:`/`flake8:` spellings.
+    ("noqa", re.compile("(?i)#" r"\s*(?:(?:ruff|flake8):\s*)?no" "qa")),
     ("type-ignore", re.compile(r"#\s*type:\s*ignore")),
     ("pragma-no-cover", re.compile(r"pragma:\s*no\s*cover")),
     ("eslint-disable", re.compile(r"eslint-disable")),
@@ -143,7 +150,7 @@ SUPPRESSIONS = [
     ("istanbul-ignore", re.compile(r"istanbul\s+ignore")),
     ("nosemgrep", re.compile(r"nosemgrep")),
     ("gitleaks-allow", re.compile(r"gitleaks:allow")),
-    ("rust-allow", re.compile(r"#\[allow\(")),
+    ("rust-allow", re.compile(r"#!?\s*\[\s*al" r"low\s*\(")),
     ("golangci-nolint", re.compile(r"//\s*nolint")),
     ("stryker-disable", re.compile(r"Stryker\s+disable")),
     ("prettier-ignore", re.compile(r"prettier-ignore")),
@@ -161,20 +168,25 @@ SKIPS = [
     ("dot-skip", re.compile(r"\.(skip|only|todo|failing)\s*\(")),
     ("xit", re.compile(r"\bx(it|describe|test|context)\s*\(")),
     ("go-skip", re.compile(r"\b[tb]\.Skip(Now|f)?\s*\(")),
-    ("rust-ignore", re.compile(r"#\[ignore")),
+    ("rust-ignore", re.compile(r"#!?\s*\[\s*ig" r"nore\b")),
     ("junit-ignore", re.compile(r"@(Ignore|Disabled)\b")),
 ]
 
 STUBS = [
     ("todo-marker", re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")),
     ("not-implemented", re.compile(r"(NotImplementedError|not\s+implemented|unimplemented!)")),
-    ("empty-catch", re.compile(r"catch\s*(\([^)]*\))?\s*\{\s*\}")),
+    ("empty-catch", re.compile("cat" r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*(?:\n|$)\s*)*\}")),
     ("swallowed-except", re.compile(r"except[^:]*:\s*pass\b")),
-    ("stub-return", re.compile(r"return\s+(None|null|nil|\{\}|\[\]|\"\"|'')\s*(#|//)\s*(TODO|stub)")),
+    ("stub-return", re.compile(r"(?i)return\s+(None|null|nil|\{\}|\[\]|\"\"|'')\s*(#|//)\s*(TO" "DO|st" "ub)")),
     ("pass-stub", re.compile(r"\bpass\s*(#|//)\s*stub")),
 ]
 
-ASSERTIONS = re.compile(r"(\bassert\b|\bexpect\s*\(|\bshould\b|self\.assert|\bt\.Error)")
+ASSERTIONS = re.compile(r"(\b(?:debug_)?assert(?:_eq|_ne|_matches)?\s*!|\bassert\b|\bexpect\s*\(|"
+                        r"\bshould\b|self\.assert|\bt\.Error)")
+# Multi-line forms (native `multiline_empty_catch_re`, `except_header_re`, `pass_only_re`).
+_MULTILINE_EMPTY_CATCH = re.compile("cat" r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*\n\s*)*\}")
+_EXCEPT_HEADER = re.compile(r"^\s*exc" r"ept(?:\*|\b)[^#\n]*:\s*(?:#.*)?$")
+_PASS_ONLY = re.compile(r"^\s*pa" r"ss\b\s*(?:#.*)?$")
 TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__)/|\.(test|spec)\.|_test\.|(^|/)test_[^/]*$")
 # Binary media no checker, linter or test runner ever reads as code. The diff is taken with
 # --text (P1-6), so an image or archive renders as bytes, and a random run of bytes spelled a
@@ -959,10 +971,69 @@ def scan(added, removed, constraints_name, repo, base=None):
     _flag_structural_guard_surface(added, removed, repo, base, findings, flag)
     added = [row for row in added if not media(row[0])]
     removed = [row for row in removed if not media(row[0])]
+    _flag_multiline_stubs(added, findings, flag)
     _charge_moved_assertions(in_deleted_files, added, removed, flag)
     _flag_undiscoverable_renames(added, removed, flag)
     _flag_lowered_rows(added, removed, constraints_name, flag, repo)
     return findings
+
+
+def _indent_width(line):
+    width = 0
+    for ch in line:
+        if ch == " ":
+            width += 1
+        elif ch == "\t":
+            width += 4
+        else:
+            break
+    return width
+
+
+def _flag_multiline_stubs(added, findings, flag):
+    """unfinished-work across consecutive added lines (#811 AR-11, the native engine's
+    `flag_multiline_stubs`): an empty or comment-only `catch` block spread over lines, and an
+    `except ...:` whose block is only the no-op statement, blank and comment lines aside."""
+    runs = []
+    for path, line, text in added:
+        if runs and runs[-1][0] == path and runs[-1][1][-1][0] + 1 == line:
+            runs[-1][1].append((line, text))
+        else:
+            runs.append((path, [(line, text)]))
+    seen = {(f["path"], f["line"], f["detail"]) for f in findings if f["rule"] == "unfinished-work"}
+    for path, lines in runs:
+        if len(lines) < 2:
+            continue
+        joined = "\n".join(t for _, t in lines)
+        for m in _MULTILINE_EMPTY_CATCH.finditer(joined):
+            if "\n" not in m.group(0):
+                continue
+            lineno = lines[joined.count("\n", 0, m.start())][0]
+            if (path, lineno, "empty-catch") not in seen:
+                seen.add((path, lineno, "empty-catch"))
+                flag("unfinished-work", path, lineno, "empty-catch")
+        for i, (exc_line, exc_text) in enumerate(lines):
+            if not _EXCEPT_HEADER.match(exc_text):
+                continue
+            exc_indent = _indent_width(exc_text)
+            j = i + 1
+            while j < len(lines) and (not lines[j][1].strip() or lines[j][1].strip().startswith("#")):
+                j += 1
+            if j >= len(lines):
+                continue
+            body_line, body_text = lines[j]
+            if _indent_width(body_text) <= exc_indent or not _PASS_ONLY.match(body_text):
+                continue
+            k = j + 1
+            while k < len(lines) and (not lines[k][1].strip() or lines[k][1].strip().startswith("#")):
+                k += 1
+            if k < len(lines) and _indent_width(lines[k][1]) > exc_indent:
+                continue
+            if (path, body_line, "pass-stub") in seen:
+                continue
+            if (path, exc_line, "swallowed-except") not in seen:
+                seen.add((path, exc_line, "swallowed-except"))
+                flag("unfinished-work", path, exc_line, "swallowed-except")
 
 
 def _lines_by_path(rows):
