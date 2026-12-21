@@ -68,12 +68,29 @@ def live_disabled():
     return None if why is None else f"{LIVE_DISABLED}; here: {why}"
 
 
+def _own_then_threads(proc, name):
+    """/proc/<pid>/<name>, then the same file of each of its threads, listed only when the one
+    before gave nothing. A process that has gone since it was listed has no thread directory
+    (ENOENT, or ESRCH when it goes while the path is walked): that ends the list, as one that is
+    not ours to read does. It never fails the scan: pathlib's glob let the first out on Python
+    3.11 and the second on 3.11 and 3.12, so one process exiting mid-scan made the whole table
+    unreadable and a sweep with nothing to end answered False (AR-130, #811). Any other error is
+    a directory that cannot be read, and is raised: a sweep that cannot see cannot vouch."""
+    yield proc / name
+    try:
+        threads = sorted(os.listdir(proc / "task"))
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return
+    for tid in threads:
+        yield proc / "task" / tid / name
+
+
 def environ_of(pid):
-    """A Linux process's environment as it was started (empty when it is not ours to read). A
-    process whose main thread has exited refuses its own; a thread of it that still runs answers
-    (AR-117, #811)."""
+    """A Linux process's environment as it was started (empty when it is not ours to read, or
+    when it has gone since it was listed). A process whose main thread has exited refuses its
+    own; a thread of it that still runs answers (AR-117, #811)."""
     proc = Path("/proc", str(pid))
-    for path in (proc / "environ", *sorted((proc / "task").glob("*/environ"))):
+    for path in _own_then_threads(proc, "environ"):
         try:
             raw = path.read_bytes()
         except OSError:
