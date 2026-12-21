@@ -246,7 +246,7 @@ def doctor(
                 capture_output=True,
                 text=True,
                 timeout=10,
-                env={**src, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+                env={**src, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
             )
             shallow = proc.returncode == 0 and proc.stdout.strip() == "true"
         except (OSError, subprocess.SubprocessError):
