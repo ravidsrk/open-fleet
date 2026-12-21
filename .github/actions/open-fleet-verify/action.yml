@@ -33,15 +33,15 @@ inputs:
     required: false
     default: "false"
   sarif-file:
-    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet: build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
+    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet; build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: ""
   auto-nc:
-    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet: build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
+    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet; build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: "false"
   test-cmd:
-    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet: build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
+    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet; build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: ""
   auto-download:
