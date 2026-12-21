@@ -871,7 +871,9 @@ runner. It ships in the runtime bundle with `first_run.py`. Source
   question: None inside the harness's container, `LIVE_DISABLED` and the reason anywhere else.
 
 Discovery is only as good as the table. Linux reads `/proc/<pid>/environ`, which shows every
-process the user owns. Elsewhere it uses `ps -E`; on macOS that cannot read an Apple system
+process the user owns. A process whose main thread exited while another thread runs reads `Z`
+there and no longer shows its own environment: it is counted live, and its environment is read
+through a thread that still runs. Elsewhere it uses `ps -E`; on macOS that cannot read an Apple system
 binary's environment (`/bin/sh`, `/bin/sleep`), so a detached shell is invisible there.
 
 **The rule for paid live runs.** A paid live run starts only on a host where containment is

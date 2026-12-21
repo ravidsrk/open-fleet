@@ -805,6 +805,46 @@ def _running(pid):
         return False if _HAS_PROC else not _process_gone(pid)
 
 
+class TestAProcessWhoseMainThreadExitedIsAlive(unittest.TestCase):
+    """A main thread that left through pthread_exit reads Z while the process still works in its
+    worktree: the orphan proof and the backend probe count it alive (AR-117)."""
+
+    def setUp(self):
+        self.posix = _posix()
+        self.has_proc = os.path.exists("/proc/self/stat")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.worktree = Path(tmp.name).resolve()
+        marker = self.worktree / "tick"
+        proc = subprocess.Popen([sys.executable, str(ROOT / "tests" / "fixtures" / "main_thread_exits.py"), str(marker)],
+                                cwd=str(self.worktree), start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
+        self.pid = proc.pid
+
+        def shaped():
+            if not self.has_proc:
+                return marker.exists()
+            fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[-1].split()
+            return marker.exists() and fields[0] == "Z" and int(fields[17]) > 1
+
+        self.assertTrue(_wait_for(shaped, timeout=10, step=0.02), "the main thread never exited")
+        size = marker.stat().st_size
+        self.assertTrue(_wait_for(lambda: marker.stat().st_size > size, timeout=5), "the process stopped working")
+
+    def test_the_orphan_proof_finds_it_in_its_worktree(self):
+        self.assertEqual(self.posix._group_members_under(self.pid, (self.worktree,)), [self.pid])
+        if self.has_proc:  # the group listing already counted it alive by the thread count
+            self.assertEqual(self.posix._group_live_pids(self.pid), [self.pid])
+        else:
+            self.assertIsNone(self.posix._group_live_pids(self.pid))
+
+    def test_the_backend_probe_reports_it_alive(self):
+        fake = types.SimpleNamespace(runner=None, backend="setsid", env=dict(os.environ))
+        row = {"backend": "setsid", "pid": self.pid, "backend_ref": None}
+        self.assertIs(self.posix.PosixWorktreeProvider._backend_alive(fake, row), True)
+
+
 class TestStopReachesWhatLeftTheGroup(PosixRealProcessBase):
     """`killpg` reaches one process group, and a worker's processes do not all stay in it: GNU
     `timeout` runs its command in a group of its own, `setsid` and a job-control shell start a new
