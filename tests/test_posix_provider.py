@@ -664,11 +664,8 @@ class TestStopWaitsUntilTheKilledGroupIsGone(unittest.TestCase):
                              "orphans": {"pgid": 7, "action": "kill_unconfirmed"}}}))
 
     def test_a_real_unreaped_group_is_gone_as_soon_as_it_exits(self):
-        if not os.path.exists("/proc/self/stat"):
-            # No /proc (macOS): a zombie cannot be told from a live member, so the scan answers
-            # "unknown" and the stop keeps the killpg-only judgement (covered with a fake above).
-            self.assertIsNone(self.posix._group_live_pids(os.getpgid(0)))
-            return
+        # Reads /proc, so Linux, where this suite runs; without /proc the stop keeps the killpg-only
+        # judgement, covered with a fake in test_without_proc_the_group_check_falls_back_to_killpg.
         # The child is this process's own: it stays a zombie until `wait()` below, whatever pid 1 does.
         child = subprocess.Popen(["sleep", "60"], start_new_session=True)
         self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait()))
