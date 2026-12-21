@@ -90,6 +90,49 @@ class TheMarkerFindsWhatLeftItsGroup(Detached):
             self.assertIsNotNone(containment.containment_problem(), "a host blind to a system binary passed")
 
 
+MAIN_THREAD_EXITS = ROOT / "tests" / "fixtures" / "main_thread_exits.py"
+
+
+def main_thread_has_exited(pid):
+    """On Linux: /proc/<pid>/stat reads Z with more than one thread. Elsewhere the shape is not
+    visible in a process table, so there is nothing to wait for."""
+    try:
+        fields = Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[-1].split()
+    except OSError:
+        return not os.path.exists("/proc/self/stat")
+    return fields[0] == "Z" and int(fields[17]) > 1
+
+
+class AProcessWhoseMainThreadExitedStillRuns(unittest.TestCase):
+    """A main thread that left through pthread_exit reads Z while the process works on (AR-117)."""
+
+    def test_it_is_in_the_table_with_the_environment_it_started_with(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        marker = Path(tmp.name) / "tick"
+        tag = secrets.token_hex(16)
+        proc = subprocess.Popen([sys.executable, str(MAIN_THREAD_EXITS), str(marker)],
+                                env=dict(os.environ, **{containment.CALL_MARKER: tag}), start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (os.killpg(proc.pid, 9), proc.wait()))
+        deadline = time.monotonic() + 10
+        while not (main_thread_has_exited(proc.pid) and marker.exists()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(main_thread_has_exited(proc.pid), "the main thread never exited")
+        size = marker.stat().st_size
+        time.sleep(0.2)
+        self.assertGreater(marker.stat().st_size, size, "the process stopped working")
+        table = containment.process_table()
+        # assertTrue, not assertIn: a failure must not print every process's environment.
+        self.assertTrue(proc.pid in table, "a process that still runs is missing from the table")
+        if os.path.exists("/proc/self/stat"):  # Linux: its environment is read from a live thread
+            self.assertIn(proc.pid, containment.call_processes(table, tag=tag))
+            self.assertTrue(f"{containment.CALL_MARKER}={tag}" in containment.environ_of(proc.pid),
+                            "its environment was not read from the thread that still runs")
+        else:  # macOS: the main thread's exit leaves no zombie row, so the plain listing applies
+            self.assertIsNone(proc.poll())
+
+
 class TheProbeAndTheSweepFailClosed(unittest.TestCase):
     def test_a_table_blind_to_system_binaries_is_refused(self):
         blind = TABLES.blind_to_system_binaries(containment.process_table)

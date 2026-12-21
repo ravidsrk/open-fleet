@@ -674,16 +674,27 @@ def _pid_runs_monitor(pid: int, lane: Path) -> bool:
 KILL_CONFIRM_S = 10.0
 
 
+def _proc_pids() -> list[str] | None:
+    """The numeric entries of /proc. None when /proc is not this process's process table: there is
+    none (macOS), it is not mounted (an empty directory), or it lists another pid namespace
+    (`/proc/self` then names a pid that is not this process's own) (AR-125, #811)."""
+    try:
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return None
+        return [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return None
+
+
 def _group_live_pids(pgid: int) -> list[int] | None:
-    """Pids in process group `pgid` that have not exited. None: no /proc here, so unknown.
+    """Pids in process group `pgid` that have not exited. None: no process table here, so unknown.
 
     An exited process stays a zombie until its parent reaps it (for good where pid 1 does not
     reap): it runs nothing and holds no file, yet `killpg(pgid, 0)` keeps answering for it. A
     leader whose other threads still run reads `Z` too, so the thread count decides.
     """
-    try:
-        names = [n for n in os.listdir("/proc") if n.isdigit()]
-    except OSError:
+    names = _proc_pids()
+    if names is None:
         return None
     out: list[int] = []
     for name in names:
@@ -701,8 +712,11 @@ def _group_gone(pgid: int) -> bool:
     """Whether no process of group `pgid` still runs: the group is absent, or holds only zombies."""
     try:
         os.killpg(pgid, 0)
-    except OSError:
-        return True
+    except OSError as exc:
+        # Only "no such process" means gone. EPERM means members are left that this user may not
+        # signal (a `sudo` child): the table decides, as for a group that answers (AR-124, #811).
+        if isinstance(exc, ProcessLookupError):
+            return True
     live = _group_live_pids(pgid)
     return live is not None and not live
 
@@ -757,15 +771,14 @@ def _stop_confirmed(out: dict[str, Any]) -> bool:
 
 
 def _process_table() -> dict[int, tuple[int, int, str, str, int]] | None:
-    """{pid: (ppid, pgid, start, state, sid)} of every process that has not exited. None: no /proc.
+    """{pid: (ppid, pgid, start, state, sid)} of every process that has not exited. None: no table.
 
     `start` is the kernel's start time of the process: with the pid it names one process for good,
     so a pid the kernel has handed to someone else since it was read is told apart. Zombies are
     left out by the rule `_group_live_pids` uses.
     """
-    try:
-        names = [n for n in os.listdir("/proc") if n.isdigit()]
-    except OSError:
+    names = _proc_pids()
+    if names is None:
         return None
     table: dict[int, tuple[int, int, str, str, int]] = {}
     for name in names:
@@ -955,6 +968,17 @@ def _cwd_under(cwd: str, wanted: list[str]) -> bool:
     return any(cwd == r or cwd.startswith(r.rstrip("/") + "/") for r in wanted)
 
 
+def _cwd_of(entry: Path) -> str | None:
+    """The cwd of the process at /proc/<pid> `entry`, None when it cannot be read. A process whose
+    main thread has exited has none of its own; a thread of it that still runs answers (AR-117)."""
+    for link in (entry / "cwd", *sorted((entry / "task").glob("*/cwd"))):
+        try:
+            return os.readlink(link)
+        except OSError:
+            continue
+    return None
+
+
 def _group_members_under(pgid: int, roots: tuple[Path, ...]) -> list[int] | None:
     """Live pids in process group `pgid` whose cwd lies under one of `roots`.
 
@@ -972,12 +996,12 @@ def _group_members_under(pgid: int, roots: tuple[Path, ...]) -> list[int] | None
     for entry in entries:
         try:
             fields = (entry / "stat").read_text().rsplit(")", 1)[-1].split()
-            if fields[0] == "Z" or int(fields[2]) != pgid:
+            if (fields[0] in ("Z", "X") and int(fields[17]) <= 1) or int(fields[2]) != pgid:
                 continue
-            cwd = os.readlink(entry / "cwd")
         except (OSError, ValueError, IndexError):
             continue
-        if _cwd_under(cwd, wanted):
+        cwd = _cwd_of(entry)
+        if cwd is not None and _cwd_under(cwd, wanted):
             out.append(int(entry.name))
     return out
 
@@ -3471,11 +3495,19 @@ if {repr(self.backend)} == "cmux":
                 "UPDATE terminals SET state = 'exited' WHERE handle = ? AND state = 'running'",
                 (r["terminal_handle"],),
             )
+        last_tail = "(monitor process vanished without reporting an exit)"
+        if not _stop_confirmed({"termination": {"orphans": orphans}}):
+            # A process of the worker outlived SIGKILL (a `sudo` child): the mail is the only answer
+            # the sweep's caller ever reads, so it carries the fact (AR-118, #811).
+            survivors = sorted({*(orphans.get("survivors") or []),
+                                *((orphans.get("descendants") or {}).get("survivors") or [])})
+            last_tail += (f"; processes it left outlived SIGKILL (survivors: {survivors}): do not respawn "
+                          "into or remove its worktree until they are gone")
         died = self.state.ensure_terminal_or_died(
             dispatch_id=r["dispatch_id"],
             worker_handle=r["terminal_handle"],
             exit_code=-1,
-            last_tail="(monitor process vanished without reporting an exit)",
+            last_tail=last_tail,
             worktree_head_sha=head,
             run_id=r["run_id"],
         )
@@ -3593,7 +3625,9 @@ if {repr(self.backend)} == "cmux":
                 return True
             try:
                 stat = Path(f"/proc/{pid}/stat").read_text()
-                if stat.rsplit(")", 1)[-1].split()[0] == "Z":
+                fields = stat.rsplit(")", 1)[-1].split()
+                # Z with another thread still running is a main thread that exited (AR-117).
+                if fields[0] in ("Z", "X") and not (fields[17].isdigit() and int(fields[17]) > 1):
                     return False
             except (OSError, IndexError):
                 pass

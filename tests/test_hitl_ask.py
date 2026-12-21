@@ -7,12 +7,15 @@ new questions, --timeout-ms in 1..1800000, and the ORCA_TERMINAL_HANDLE
 --from assertion. Answers print verbatim; timeouts report HITL_RESUME for
 the rerun instead of losing the question.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "runtime" / "scripts" / "hitl_ask.py"
@@ -165,6 +168,45 @@ class TestCli(unittest.TestCase):
             payload={"error": {"code": "timeout", "message": "slow"}})
         self.assertEqual(rc, 1, err)
         self.assertIn("timeout", err)
+
+
+class TestAnAskThatEndsUnansweredKeepsItsResumeIdAR119(unittest.TestCase):
+    """A cancelled or connection-lost ask is resumed, never lost or re-asked (AR-119)."""
+
+    CANCELLED = {"answer": None, "messageId": "msg_7", "threadId": "th_1", "timedOut": False,
+                 "cancelled": True, "connectionLost": True, "timeoutMs": 1000}
+
+    def test_a_connection_lost_receipt_prints_the_resume_id(self):
+        rc, out, err, _c = run_cli(["--question", "q"], payload={"result": self.CANCELLED})
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(out, "", "no answer may be printed for an ask nobody answered")
+        self.assertIn("HITL_ASK_TIMEOUT=no HITL_RESUME=msg_7", err)
+        self.assertIn("the connection was lost", err)
+        self.assertIn("hitl_ask.py --resume msg_7", err)
+        self.assertIn("FAILED", err)
+        self.assertLess(err.index("HITL_RESUME=msg_7"), err.index("FAILED"))
+
+    def test_a_cancelled_receipt_names_its_reason(self):
+        m = load()
+        receipt = dict(self.CANCELLED, connectionLost=False)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(m, "run_orca", return_value=receipt), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = m.main(["--question", "q", "--from", "term_x"], env={})
+        self.assertEqual(rc, m.EXIT_FAILED)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("HITL_ASK_TIMEOUT=no HITL_RESUME=msg_7", err.getvalue())
+        self.assertIn("it was cancelled", err.getvalue())
+
+    def test_a_receipt_without_an_id_prints_failed_alone(self):
+        for mid in (None, ""):
+            with self.subTest(messageId=mid):
+                rc, out, err, _c = run_cli(["--question", "q"],
+                                           payload={"result": dict(self.CANCELLED, messageId=mid)})
+                self.assertEqual(rc, 1, err)
+                self.assertEqual(out, "")
+                self.assertNotIn("HITL_RESUME", err)
+                self.assertIn("FAILED", err)
 
 
 if __name__ == "__main__":

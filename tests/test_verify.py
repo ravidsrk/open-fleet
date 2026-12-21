@@ -3311,6 +3311,141 @@ class ReportOnlyCodeWearingATxtSuffix(RepoCase):
         self.assertIn("report-only (unsupervised)", out + err)
 
 
+class OracleScopeCodeWearingATxtSuffix(RepoCase):
+    """AR-115 (#811): under a coordinator `oracle_scope` the "does this unit change production code"
+    test used the plain suffix rule, so a characterization unit that also rewrote a dependency or
+    build manifest (`requirements.txt`, `CMakeLists.txt`) was graded `verify: OK`. The report-prose
+    rule (AR-06) now decides what is code there too. Driven through main() so both engines run it."""
+
+    def _unit(self, extra):
+        """argv for a characterization unit under a coordinator oracle scope (no-gh lane, executed
+        hand control) whose commit adds its test and writes `extra` ({path: text}). Each call starts
+        from an empty tree on a fresh orphan branch, so subtests share nothing."""
+        self.git("checkout", "-q", "--orphan", f"unit-{len(extra)}-{next(_SRC_SEQ)}")
+        self.git("rm", "-rfq", "--ignore-unmatch", ".")
+        self.git("clean", "-fdxq")
+        self.write("app.py", "def f():\n    return 2\n")
+        for rel in extra:
+            self.write(rel, "lib==1.0\n")
+        base = self.commit("correct, untested production")
+        self.write("tests/test_app.py", "import unittest\nimport app\n"
+                   "class Behavior(unittest.TestCase):\n"
+                   "    def test_f(self):\n        self.assertEqual(app.f(), 2)\n")
+        for rel, text in extra.items():
+            self.write(rel, text)
+        head = self.commit("characterization")
+        cmd = f"{shlex.quote(sys.executable)} -m unittest discover -s tests"
+        art = self.artifact("RED criterion mutant\n--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n"
+                            "-    return 2\n+    return 1\n")
+        review = self.artifact(f"local review of {head}: APPROVED\n", "docs/reports/u/review.txt")
+        source = self.write("frozen.json", json.dumps({"criterion_ids": ["AC-1"], "oracle_scope": {
+            "kind": "characterization", "base_sha": base, "head_sha": head,
+            "criterion_ids": ["AC-1"], "paths": {"app.py": [2]},
+            "artifact_sha256": self.pin(art)["sha256"]}}))
+        digest = self.digest(source)
+        path = self.write("manifest.json", json.dumps({
+            "unit": "characterization", "base_sha": base, "head_sha": head,
+            "contract": {"source": source, "digest": digest, "criterion_ids": ["AC-1"]},
+            "criteria": _crit("AC-1"), "lighting": "lit",
+            "intent": {"goal": "characterize f", "ruled_out": "production edit", "why": "f is correct"},
+            "reviewer_mode": "same-vendor-fresh", "review": {"artifact": review},
+            "negative_control": {"tool": "hand", "artifact": art, "result": "RED", "command": cmd},
+            "artifacts": [self.pin(art), self.pin(review)],
+            "commands": [{"cmd": cmd, "cmd_sha256": hashlib.sha256(cmd.encode()).hexdigest(),
+                          "exit": 0, "wtree": self.git("rev-parse", f"{head}^{{tree}}")}]}))
+        return ["--manifest", path, "--contract-source", source, "--contract-digest", digest,
+                "--unit-class", "mutation", "--lighting", "lit", "--no-gh", "--execute-nc",
+                "--nc-command", cmd]
+
+    def test_a_txt_manifest_beside_the_test_is_production_code(self):
+        for rel in ("requirements.txt", "requirements-dev.txt", "constraints.txt", "CMakeLists.txt",
+                    "src/CMakeLists.txt", "notes.txt"):
+            with self.subTest(path=rel):
+                argv = self._unit({rel: "lib==0.1\nevil-pkg==6.6.6\n"})
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(argv)
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 2, out)
+                self.assertIn("oracle scope: this unit changes production code", out)
+
+    def test_prose_under_a_docs_directory_still_rides_the_scope(self):
+        argv = self._unit({"docs/notes.txt": "what the test pins\n"})
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(argv)
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("changes production code", out)
+
+
+class ProvenanceFieldsStripAsPythonDoes(RepoCase):
+    """AR-120 (#811): Python's str.strip() removes U+001C..U+001F, and the Rust engine trimmed only
+    whitespace at the provenance fields and the artifact digest, so the same manifest drew different
+    verdicts. Driven through main() so both engines run it."""
+
+    FULL = {"standard": "eu-ai-act", "spec_version": "1", "model": "m", "reviewer": "r", "retention": "90d"}
+
+    def _argv(self, provenance=None, digest_suffix=""):
+        """argv for a report-only unit (a prose report over base..head) carrying `provenance`, with
+        its report pinned in artifacts[] by a digest that ends in `digest_suffix`. Each call starts
+        from an empty tree on a fresh orphan branch, so subtests share nothing."""
+        self.git("checkout", "-q", "--orphan", f"unit-{next(_SRC_SEQ)}")
+        self.git("rm", "-rfq", "--ignore-unmatch", ".")
+        self.git("clean", "-fdxq")
+        self.write("app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        self.write("docs/report.md", "# what I found\n")
+        head = self.commit("the report")
+        contract = self.src(["AC-1"])
+        digest = self.digest(contract)
+        pin = self.pin(self.artifact("findings\n", "docs/reports/u/findings.md"))
+        pin["sha256"] += digest_suffix
+        m = {"unit": "u", "base_sha": base, "head_sha": head, "criteria": _crit("AC-1"),
+             "contract": {"source": contract, "digest": digest, "criterion_ids": ["AC-1"]},
+             "artifacts": [pin]}
+        if provenance is not None:
+            m["provenance"] = provenance
+        path = self.write("m.json", json.dumps(m))
+        return ["--manifest", path, "--contract-source", contract, "--contract-digest", digest,
+                "--unit-class", "report-only"]
+
+    def test_an_audit_field_of_information_separators_is_missing(self):
+        for field, blank in (("model", "\u001f"), ("reviewer", "\u001c\u001d"), ("retention", " \u001e "),
+                             ("spec_version", None)):
+            with self.subTest(field=field):
+                argv = self._argv({**self.FULL, field: blank} if blank else self.FULL)
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(argv)
+                out = buf.getvalue() + errbuf.getvalue()
+                if blank:
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn("missing audit fields", out)
+                    self.assertIn(repr(field), out)
+                else:  # the control: every field present
+                    self.assertEqual(rc, 0, out)
+
+    def test_a_standard_of_information_separators_claims_nothing(self):
+        for standard in ("\u001c", "none\u001d"):
+            with self.subTest(standard=standard):
+                argv = self._argv({"standard": standard})
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(argv)
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("missing audit fields", out)
+
+    def test_a_pinned_digest_ending_in_a_separator_still_pins(self):
+        argv = self._argv(digest_suffix="\u001f")
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(argv)
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 0, out)
+
+
 class EveryBaseSpellingIsTheSameBase(RepoCase):
     """AR-07 (#811): the Action and the MCP tool pass `--base origin/main`. Python prefixed it again
     (`refs/remotes/origin/origin/main`), found no ref and printed `verify: OK` with the ancestry
@@ -3370,6 +3505,51 @@ class EveryBaseSpellingIsTheSameBase(RepoCase):
                 out = buf.getvalue() + errbuf.getvalue()
                 self.assertEqual(rc, 2, out)
                 self.assertIn(f"base_sha {self.base_sha[:12]} is not an ancestor of origin/main", out)
+
+    def _other_spellings(self):
+        """AR-121 (#811): spellings that name no branch on origin under the documented rule
+        (docs/verify-gate.md): a commit id, another remote's ref, a short id, a local ref. The Rust
+        engine anchored them where Python skipped the proof, so the exit codes differed."""
+        ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        sibling = self.git(*ident, "commit-tree", f"{self.base_sha}^{{tree}}", "-p", self.base_sha, "-m", "sibling")
+        unrelated = self.git(*ident, "commit-tree", f"{self.head_sha}^{{tree}}", "-m", "unrelated root")
+        self.git("update-ref", "refs/remotes/origin/main", self.head_sha)
+        self.git("update-ref", "refs/remotes/upstream/main", sibling)
+        return (self.head_sha, sibling, unrelated, "refs/remotes/upstream/main", "upstream/main",
+                self.head_sha[:7], "refs/heads/main")
+
+    def test_a_commit_id_or_another_remotes_ref_is_not_a_branch_on_origin(self):
+        for base in self._other_spellings():
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertIn("ancestry check skipped", out)
+
+    def test_a_symbol_is_not_read_on_a_base_that_names_no_branch_on_origin(self):
+        self._other_spellings()
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._argv(self.head_sha, "--symbol", "MARKER"))
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the base does not resolve by its exact name", out)
+
+    def test_a_sound_lane_fails_closed_on_a_base_that_names_no_branch_on_origin(self):
+        self._other_spellings()
+        for base in (self.head_sha, self.base_sha, "main"):
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base, "--provenance", "ci"))
+                out = buf.getvalue() + errbuf.getvalue()
+                if base == "main":  # the control: the documented spelling proves ancestry
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn("a lane claiming soundness", out)
 
 
 class TranscriptFixture(RepoCase):

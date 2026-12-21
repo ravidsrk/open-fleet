@@ -1,8 +1,9 @@
 //! Native Rust port of `open_fleet/solo_review.py`:
 //! honest, build-blind solo-developer review lane using in-process `diff_scope` + `of_floor`.
 
+use crate::ci_check::verify_child_timeout;
 use crate::diff_scope::{scope_range_to_json, scope_to_json};
-use crate::verify::authority::strip_windows_verbatim_prefix;
+use crate::verify::authority::{run_bounded, strip_windows_verbatim_prefix};
 use chrono::Utc;
 use of_common::gitexec::{base_commit, driver_blanks, run_git_repo};
 use of_floor::{evaluate as eval_floor, FloorConfig};
@@ -12,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub const SCHEMA_VERSION: &str = "open-fleet-solo-review/v1";
 const LIT_REQUIRED_FLAGS: &[&str] = &["AUTH", "SECURITY", "MIGRATIONS"];
@@ -619,21 +620,30 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
                 args.transcript_key.trim().to_string(),
             ]);
         }
-        let out = Command::new(exe)
-            .args(&cmd_args)
+        // Bounded as the Python twin bounds it: 180 s, or 2100 s with the executed control (AR-123).
+        let timeout = verify_child_timeout(cmd_args.iter().any(|a| a == "--execute-nc"));
+        let mut cmd = Command::new(exe);
+        cmd.args(&cmd_args)
             .current_dir(&args.repo)
-            .env("OPEN_FLEET_ROOT", &args.root)
-            .stdin(Stdio::null())
-            .output();
-        verify_result = match out {
-            Ok(o) => {
-                let code = o.status.code().unwrap_or(1);
+            .env("OPEN_FLEET_ROOT", &args.root);
+        verify_result = match run_bounded(&mut cmd, None, timeout) {
+            Ok((Some(status), stdout, stderr)) => {
+                let code = status.code().unwrap_or(1);
                 verify_ok = code == 0;
                 json!({
                     "ok": verify_ok,
                     "returncode": code,
-                    "stdout": String::from_utf8_lossy(&o.stdout).into_owned(),
-                    "stderr": String::from_utf8_lossy(&o.stderr).into_owned(),
+                    "stdout": String::from_utf8_lossy(&stdout).into_owned(),
+                    "stderr": String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            }
+            Ok((None, _, _)) => {
+                verify_ok = false;
+                json!({
+                    "ok": false,
+                    "returncode": 124,
+                    "stdout": "",
+                    "stderr": format!("timed out after {}s", timeout.as_secs()),
                 })
             }
             Err(err) => {

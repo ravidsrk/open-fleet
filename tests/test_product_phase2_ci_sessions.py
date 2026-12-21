@@ -307,6 +307,72 @@ class TestPythonMCPBoundaryAR15(unittest.TestCase):
         self.assertFalse(out["isError"], out)
 
 
+class TestASessionIsBoundToItsWorkspaceAR116(unittest.TestCase):
+    """A session is used only from the workspace that started it, even in the shared store (AR-116)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.home = base / "home"
+        self.home.mkdir()
+        self.ws_a = base / "projA"
+        self.ws_b = base / "projB"
+        self.ws_a.mkdir()
+        self.ws_b.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("OPEN_FLEET_MCP_ALLOW_HUMAN_GATE", None)
+        self.srv_a = OF["mcp"].OpenFleetMCPServer(root=ROOT, repo=self.ws_a)
+        self.srv_b = OF["mcp"].OpenFleetMCPServer(root=ROOT, repo=self.ws_b)
+
+    def _start_in_a(self) -> tuple[str, Path]:
+        out = self.srv_a.call_tool("fleet_session_start", {"mission": "ship-it", "goal": "projA private goal"})
+        self.assertFalse(out["isError"], out)
+        sid = out["structuredContent"]["session"]["session_id"]
+        path = self.home / ".open-fleet" / "sessions" / f"{sid}.json"
+        self.assertTrue(path.is_file(), "both workspaces have no .git, so the session sits in the shared store")
+        return sid, path
+
+    def test_another_workspace_neither_lists_nor_reads_nor_advances_it(self):
+        sid, path = self._start_in_a()
+        before = path.read_text(encoding="utf-8")
+        listed = self.srv_b.call_tool("fleet_session_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual(listed["structuredContent"]["sessions"], [])
+        self.assertNotIn("projA private goal", json.dumps(listed))
+        for tool, args in (
+            ("fleet_session_packet", {"session_id": sid}),
+            ("fleet_session_advance", {"session_id": sid, "receipt": {"ok": True}}),
+        ):
+            with self.subTest(tool=tool):
+                out = self.srv_b.call_tool(tool, args)
+                self.assertTrue(out["isError"], out)
+                self.assertIn("not started in this workspace", out["structuredContent"]["error"])
+                self.assertNotIn("projA private goal", json.dumps(out))
+        self.assertEqual(path.read_text(encoding="utf-8"), before, "a refused advance writes nothing")
+        with self.assertRaises(ValueError):
+            OF["sessions"].load_session(sid, repo=self.ws_b)
+
+    def test_the_workspace_that_started_it_still_uses_it(self):
+        sid, _ = self._start_in_a()
+        listed = self.srv_a.call_tool("fleet_session_list", {})
+        self.assertEqual([s["session_id"] for s in listed["structuredContent"]["sessions"]], [sid])
+        out = self.srv_a.call_tool("fleet_session_advance", {"session_id": sid, "receipt": {"ok": True}})
+        self.assertFalse(out["isError"], out)
+        self.assertEqual(OF["sessions"].load_session(sid, repo=self.ws_a)["current_phase"], "freeze")
+
+    def test_a_session_file_that_records_no_workspace_is_refused(self):
+        sid, path = self._start_in_a()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["repo"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "records no workspace"):
+            OF["sessions"].load_session(sid, repo=self.ws_a)
+        self.assertEqual(OF["sessions"].list_sessions(repo=self.ws_a), [])
+
+
 class TestSoloReviewAndCIAction(unittest.TestCase):
     def _make_temp_repo(self, tmp: Path) -> tuple[Path, str]:
         repo = tmp / "repo"
@@ -555,6 +621,68 @@ class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
             self.assertIn(name, fallback)
             described = text.split(f"  {name}:", 1)[1].split("required:", 1)[0]
             self.assertIn("native engine only", described.lower(), name)
+
+
+class TestTheVerifyChildOutlastsTheExecutedControlAR123(unittest.TestCase):
+    """AR-123 (#811): with `--execute-nc` the verifier runs the bound command three times under its
+    own NC_TIMEOUT_S each, so the bound on its child must sit above that (2100 s, as verify-gate.sh
+    allows); without it the short 180 s bound stays."""
+
+    NC_TIMEOUT_S = int(next(ln.split("=", 1)[1] for ln in
+                            (ROOT / "runtime" / "scripts" / "verify.py").read_text(encoding="utf-8").splitlines()
+                            if ln.startswith("NC_TIMEOUT_S = ")))
+
+    def _ci_bound(self, **kw):
+        seen = []
+
+        def fake(argv, *, cwd, root, timeout=180):
+            if any(str(a).endswith("verify.py") for a in argv):
+                seen.append(timeout)
+            return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(OF["ci_action"], "_run_script", fake):
+            OF["ci_action"].run_ci_verify(base="HEAD", root=ROOT, repo=ROOT, run_floor_guard=False,
+                                          run_diff_scope=False, manifest="unit.json", **kw)
+        self.assertEqual(len(seen), 1, "the verify leg ran once")
+        return seen[0]
+
+    def _solo_bound(self, **kw):
+        seen = []
+        real = OF["solo_review"]._run_proc
+
+        def spy(argv, *, cwd, env=None, timeout=120):
+            if any(str(a).endswith("verify.py") for a in argv):
+                seen.append(timeout)
+                return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+            return real(argv, cwd=cwd, env=env, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "fix add")
+            with mock.patch.object(OF["solo_review"], "_run_proc", spy):
+                OF["solo_review"].run_solo_review(base=base_sha, root=ROOT, repo=repo, lighting="lit",
+                                                  manifest=str(Path(tmp) / "unit.json"), **kw)
+        self.assertEqual(len(seen), 1, "the verify child ran once")
+        return seen[0]
+
+    def test_ci_check_with_the_executed_control_covers_three_control_runs(self):
+        self.assertGreater(self._ci_bound(execute_nc=True), 3 * self.NC_TIMEOUT_S)
+
+    def test_ci_check_without_the_executed_control_stays_short(self):
+        self.assertEqual(self._ci_bound(), 180)
+
+    def test_solo_review_with_the_executed_control_covers_three_control_runs(self):
+        self.assertGreater(self._solo_bound(nc_command="python3 -m unittest test_calc.py"),
+                           3 * self.NC_TIMEOUT_S)
+
+    def test_solo_review_without_the_executed_control_stays_short(self):
+        self.assertEqual(self._solo_bound(), 180)
+
+    def test_the_generated_job_outlasts_the_verify_child(self):
+        snippet = OF["ci_action"].render_workflow_snippet(base_branch="main", include_manifest=True)
+        minutes = int(snippet.split("timeout-minutes:", 1)[1].split("\n", 1)[0])
+        self.assertGreater(minutes * 60, 3 * self.NC_TIMEOUT_S + 300)
 
 
 class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):

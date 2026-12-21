@@ -899,11 +899,12 @@ class _Authority:
     @staticmethod
     def origin_branch(base):
         """The branch a --base names on origin (AR-07, #811), as the Rust engine's
-        normalize_base_ref reads it: `main`, `origin/main` and `refs/remotes/origin/main` all name
+        origin_base_ref reads it (AR-121): `main`, `origin/main` and `refs/remotes/origin/main` all name
         `main`, which the ancestry, base-binding and symbol legs look up as
         refs/remotes/origin/main. The Action and the MCP tool pass `origin/main`, and prefixing it
         again (refs/remotes/origin/origin/main) found no ref and turned a requested ancestry proof
-        into a skipped one. Any other spelling is kept, so it resolves as before."""
+        into a skipped one. Any other spelling (a commit id, another remote's ref) is kept as a
+        branch name origin does not hold, so it does not resolve and the lane rule decides."""
         b = str(base).strip()
         for prefix in ("refs/remotes/origin/", "origin/"):
             if b.startswith(prefix):
@@ -3140,8 +3141,12 @@ def check_oracle_scope(m, source, digest):
     prod, tests, err = _changed_paths(m.get("base_sha"), m.get("head_sha"))
     if err:
         return [f"oracle scope: {err}"]
-    if any(_is_test_path(p) is not True and Path(p).suffix.lower() not in _PROSE_SUFFIXES
-           for p in prod + tests):
+    # The report-prose rule decides what is code (AR-06, AR-115): `.txt` is prose only under
+    # docs/, never a requirements/constraints/CMakeLists manifest. A test path is the lane's own.
+    code, err = _production_changes(m.get("base_sha"), m.get("head_sha"))
+    if err:
+        return [f"oracle scope: {err}"]
+    if any(_is_test_path(p) is not True for p in code):
         return ["oracle scope: this unit changes production code; default mutation binding required"]
     if scope["kind"] == "characterization" and not tests:
         return ["oracle scope: characterization must change a test"]
