@@ -1191,7 +1191,8 @@ class TheAlertPathNamesWorkflowsThatExist(unittest.TestCase):
         watched = self._workflow_run_lists(
             (ROOT / ".github" / "workflows" / "alert-on-failure.yml").read_text(encoding="utf-8"))
         self.assertEqual({self.NAMES.get(n) for n in watched},
-                         {"validate.yml", "negative-control.yml"})
+                         {"validate.yml", "negative-control.yml",
+                          "rust-engine.yml"})
 
     def test_main_health_reads_a_watched_workflow_file(self):
         text = (ROOT / ".github" / "workflows" / "main-health.yml").read_text(encoding="utf-8")
@@ -1214,6 +1215,67 @@ class TheAlertPathNamesWorkflowsThatExist(unittest.TestCase):
         for name in asked:
             with self.subTest(workflow=name):
                 self.assertIn(name, self.NAMES, f"release_check asks gh for {name!r} runs")
+
+
+class TheRustEngineHasAnAlwaysRunningAggregateGate(unittest.TestCase):
+    """#811 AR-21: `rust-engine` had three jobs and no aggregate, so no single context could be
+    required and PRs merged with it red, and the alert never watched it, so a red `main` stayed
+    silent. `rust-gates` follows validate.yml's `gates`: it always runs, needs every other job,
+    and its first step fails unless EVERY need succeeded (failed, cancelled and skipped too)."""
+
+    PATH = ROOT / ".github" / "workflows" / "rust-engine.yml"
+    GATE = "rust-gates"
+
+    def _gate(self):
+        jobs = _jobs(self.PATH.read_text(encoding="utf-8"))
+        self.assertIn(self.GATE, jobs, "rust-engine.yml has no aggregate job")
+        return jobs, jobs[self.GATE]
+
+    @staticmethod
+    def _key(job_lines, key):
+        found = [ln.split(":", 1)[1].strip() for ln in job_lines
+                 if re.match(rf"^    {key}:", ln)]
+        return found[0] if len(found) == 1 else None
+
+    def test_the_gate_always_runs_and_needs_every_other_job(self):
+        jobs, gate = self._gate()
+        self.assertEqual(self._key(gate, "if"), "always()")
+        needs = self._key(gate, "needs")
+        self.assertIsNotNone(needs, "rust-gates has no one-line needs: list")
+        self.assertRegex(needs, r"^\[.*\]$")
+        listed = {n.strip() for n in needs[1:-1].split(",") if n.strip()}
+        self.assertEqual(listed, set(jobs) - {self.GATE})
+        self.assertGreaterEqual(len(listed), 3)
+        self.assertIsNotNone(self._key(gate, "timeout-minutes"))
+
+    def test_the_first_step_fails_unless_every_need_succeeded(self):
+        steps = _steps(self._gate()[1])
+        self.assertTrue(steps, "rust-gates has no steps")
+        self.assertEqual(_step_env(steps[0]).get("NEEDS_JSON"), "${{ toJSON(needs) }}")
+        script = _step_script(steps[0])
+        ok = {"verify": {"result": "success"}, "musl": {"result": "success"},
+              "cross-platform": {"result": "success"}}
+        cases = [(ok, 0), ({}, 1)]
+        for result in ("failure", "cancelled", "skipped", None):
+            for job in ok:
+                cases.append(({**ok, job: {"result": result}}, 1))
+        for needs, want in cases:
+            with self.subTest(needs=needs):
+                r = _bash(script, {"NEEDS_JSON": json.dumps(needs)})
+                self.assertEqual(r.returncode != 0, bool(want), r.stdout + r.stderr)
+                if want:
+                    self.assertIn("::error::", r.stdout)
+
+    def test_the_alert_watches_the_rust_engine(self):
+        names = TheAlertPathNamesWorkflowsThatExist.NAMES
+        watched = TheAlertPathNamesWorkflowsThatExist._workflow_run_lists(
+            (ROOT / ".github" / "workflows" / "alert-on-failure.yml").read_text(encoding="utf-8"))
+        self.assertIn("rust-engine.yml", {names.get(n) for n in watched})
+
+    def test_ops_names_the_gate_and_the_alert(self):
+        ops = (ROOT / "docs" / "ops.md").read_text(encoding="utf-8")
+        self.assertIn("`rust-gates`", ops)
+        self.assertIn("`rust-engine`", ops)
 
 
 class EveryToolModuleRunsIsolated(unittest.TestCase):
