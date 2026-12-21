@@ -1085,7 +1085,9 @@ fn append_record(path: &Path, line: &str) -> std::io::Result<()> {
         fh.read_exact(&mut one)?;
         last_byte = Some(one[0]);
     }
-    fh.write_all(&append_record_bytes(exists, last_byte, line))
+    fh.write_all(&append_record_bytes(exists, last_byte, line))?;
+    // A crash right after the append must not lose the record (#811 AR-80, as egress does).
+    fh.sync_data()
 }
 
 pub fn cmd_active(file: &Path, pin_ref: Option<&str>, json_out: bool) -> i32 {

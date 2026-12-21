@@ -431,6 +431,8 @@ def append_events(path, events):
                 known.setdefault(event["event_id"], identity(event))
                 out.append((event["event_id"], "appended" if seen is None else "conflict"))
             fh.flush()
+            # A crash right after the append must not lose the record (#811 AR-80, as egress does).
+            os.fsync(fh.fileno())
     except UnicodeDecodeError as err:
         raise EventsError(f"{path} is not valid UTF-8: {err}") from err
     except OSError as err:
