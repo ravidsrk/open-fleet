@@ -104,6 +104,16 @@ def parse_quarantine(data):
                 f"{'/'.join(KINDS)} (got {component!r})"
             )
             continue
+        # #811 AR-32: names are matched exactly, so `mission:Ship-It` or `"mission:ship-it "`
+        # matched nothing and the entry blocked nothing while every gate said clean. Only the
+        # canonical catalog form (lower-case kebab, as skills/, playbooks/ and pins.json use) is
+        # an entry; anything else is malformed and fails the gates closed.
+        if not _grammar.NAME_RE.fullmatch(name):
+            errors.append(
+                f"{where}: component name must be lower-case kebab-case, exactly as the "
+                f"catalog spells it — any other spelling matches nothing (got {component!r})"
+            )
+            continue
         ref = raw.get("ref", "*")
         if ref != "*" and not _HEX.fullmatch(str(ref)):
             errors.append(f"{where}: ref must be '*' or at least 7 hex chars (got {ref!r})")
@@ -147,9 +157,19 @@ def load_quarantine(root):
     if not path.is_file():
         return [], [f"{path}: present but not a regular file — refusing to "
                     "treat an unusable deny-list as an absent one"], True
+    def no_duplicates(pairs):
+        # #811 AR-32: JSON keeps the last of two equal keys, so a second `quarantined` list (or a
+        # second `component` in one entry) silently replaced the first and hid its entries.
+        seen = set()
+        for key, _value in pairs:
+            if key in seen:
+                raise ValueError(f"duplicate key {key!r}")
+            seen.add(key)
+        return dict(pairs)
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_duplicates)
+    except (OSError, UnicodeDecodeError, ValueError) as err:
         return [], [f"{path}: cannot parse ({err})"], True
     entries, errors = parse_quarantine(data)
     return entries, errors, True

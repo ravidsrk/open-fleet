@@ -2923,7 +2923,11 @@ Top-level keys: `_about` (the contract), `quarantined` (the list, empty by defau
 Each entry carries `component` (`mission:<name>`, `playbook:<name>`, or
 `pack:<pins.json key>`), `ref` (`*`, or a pack commit of at least 7 hex chars matched
 by prefix either way), `reason`, `date` (YYYY-MM-DD), and `by` (`human:<who>` —
-anything else is refused at parse). A quarantined mission's files stay in the catalog
+anything else is refused at parse). The `<name>` must be the canonical lower-case
+kebab-case spelling (`mission:Ship-It` or `"mission:ship-it "` is malformed, not inert), and a
+key repeated in any object is refused rather than letting the last copy hide the first; either
+fails every gate closed. `scripts/validate.py`, which sees the whole catalog, also fails an
+entry that names no mission, playbook or `pins.json` pack. A quarantined mission's files stay in the catalog
 as evidence while dispatch is refused; a quarantined playbook or pack ref still routed
 to by the catalog fails validation until the references are removed or a human lifts
 the entry.
