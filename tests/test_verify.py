@@ -8527,6 +8527,44 @@ class HandDiffExtractionCountsHunks(unittest.TestCase):
         self.assertEqual(verify._extract_diff("--- a/x\nprose\n"), "--- a/x\n")
 
 
+class LoginlessReviewsNeverCollapse(unittest.TestCase):
+    """#811 AR-76: reviews whose `user` is null (deleted accounts) were all kept under one key, so
+    a second deleted account's later review overwrote the first one's CHANGES_REQUESTED and a
+    third reviewer's approval counted. A review with no login is now keyed by its review id."""
+
+    CR = {"id": 1, "state": "CHANGES_REQUESTED", "commit_id": "H", "user": None}
+    LATER = {"id": 2, "state": "COMMENTED", "commit_id": "H", "user": None}
+    OK = {"id": 3, "state": "APPROVED", "author_association": "MEMBER", "commit_id": "H",
+          "user": {"login": "alice"}}
+
+    def test_a_second_deleted_account_does_not_withdraw_the_first_ones_objection(self):
+        self.assertFalse(verify.review_ok([self.CR, self.OK], "H", author="bob"))
+        for later in (self.LATER, dict(self.LATER, user={}), dict(self.LATER, user={"login": None}),
+                      dict(self.LATER, user={"login": ""}), dict(self.LATER, state="APPROVED")):
+            with self.subTest(later=later):
+                self.assertFalse(verify.review_ok([self.CR, later, self.OK], "H", author="bob"))
+        no_ids = [{k: v for k, v in r.items() if k != "id"} for r in (self.CR, self.LATER, self.OK)]
+        self.assertFalse(verify.review_ok(no_ids, "H", author="bob"))
+
+    def test_the_same_review_id_is_still_one_review_and_logins_still_supersede(self):
+        withdrawn = dict(self.CR, id=1, state="DISMISSED")
+        self.assertTrue(verify.review_ok([self.CR, withdrawn, self.OK], "H", author="bob"))
+        carol_cr = dict(self.CR, user={"login": "carol"})
+        carol_ok = dict(self.OK, user={"login": "carol"})
+        self.assertTrue(verify.review_ok([carol_cr, carol_ok], "H", author="bob"))
+
+    def test_the_equivalence_scan_keeps_every_deleted_accounts_review(self):
+        # The older objection sits on an earlier commit of the head's own tree; a later review by
+        # another deleted account on the head must not settle it away before its tree is read.
+        cr_old = dict(self.CR, commit_id="a" * 40)
+        with mock.patch.object(verify, "_tree", side_effect=lambda sha: "T"):
+            known, err = verify._equivalent_review_shas([cr_old, self.LATER, self.OK], "H", "bob", None)
+        self.assertIsNone(err)
+        self.assertIn("a" * 40, known)
+        self.assertFalse(verify.review_ok([cr_old, self.LATER, self.OK], "H", author="bob",
+                                          equivalent_shas=known))
+
+
 class ManifestNumbersAreReadAsTheNativeEngineReadsThem(unittest.TestCase):
     """#811 AR-73, in process: a bare `-0` reads as the double -0.0 and an integer past 64 bits as
     a double, as serde_json reads them, so a field that must be the integer 0 (a command's
