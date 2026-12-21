@@ -2,8 +2,8 @@
 
 import sys
 
-from open_fleet.cli import main
+from open_fleet.cli import console_main
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(console_main())

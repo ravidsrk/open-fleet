@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import io
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -534,6 +535,111 @@ class TestMissionControlRefusesCrossSiteRequests(unittest.TestCase):
                                 {"Content-Type": "application/json"})
         self.assertEqual(code, 403, body)
         self.assertFalse(self.sdir.exists())
+
+
+class TestTheInstalledEntryPointHandsOverAndPassesThroughAR57(unittest.TestCase):
+    """AR-57: the console script tries the native engine; pass-through verbs forward everything."""
+
+    def _forwarded(self, argv):
+        cli = OF["cli"]
+        seen = []
+        real = cli._passthrough
+
+        def fake(script, extra, root, default_auto=False):
+            seen.append((Path(script).name, list(extra)))
+            return 7
+
+        cli._passthrough = fake
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    rc = cli.main(argv)
+                except SystemExit as exc:
+                    rc = ("argparse-exit", exc.code, err.getvalue())
+        finally:
+            cli._passthrough = real
+        return rc, seen
+
+    def test_pass_through_verbs_forward_their_flags_without_a_separator(self):
+        cases = [
+            (["floor", "--base", "origin/main"], "floor_guard.py", ["--base", "origin/main"]),
+            (["verify", "--help"], "verify.py", ["--help"]),
+            (["preflight", "--mission", "ship-it", "-v"], "preflight.py", ["--mission", "ship-it", "-v"]),
+            (["--root", str(ROOT), "floor", "--base", "HEAD"], "floor_guard.py", ["--base", "HEAD"]),
+            ([f"--root={ROOT}", "verify", "--manifest", "m.json"], "verify.py", ["--manifest", "m.json"]),
+            (["floor", "--", "--base", "HEAD"], "floor_guard.py", ["--base", "HEAD"]),
+            (["floor"], "floor_guard.py", []),
+        ]
+        for argv, script, extra in cases:
+            with self.subTest(argv=argv):
+                rc, seen = self._forwarded(argv)
+                self.assertEqual(rc, 7, rc)
+                self.assertEqual(seen, [(script, extra)])
+
+    def test_a_flag_before_the_verb_is_still_the_cli_own(self):
+        rc, seen = self._forwarded(["--bogus", "floor", "--base", "HEAD"])
+        self.assertEqual(rc[:2], ("argparse-exit", 2), rc)
+        self.assertEqual(seen, [])
+
+    def _stub_engine(self, tmp):
+        log = Path(tmp) / "argv.txt"
+        stub = Path(tmp) / "open-fleet"
+        stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{log}"\nexit 5\n', encoding="utf-8")
+        stub.chmod(0o755)
+        return stub, log
+
+    def _console(self, argv, env):
+        cli = OF["cli"]
+        saved_argv, saved_main = sys.argv, cli.main
+        calls = []
+        cli.main = lambda a=None: calls.append(a) or 0
+        sys.argv = ["open-fleet", *argv]
+        old = {k: os.environ.get(k) for k in env}
+        try:
+            os.environ.update({k: v for k, v in env.items() if v is not None})
+            for k, v in env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+            rc = cli.console_main()
+        finally:
+            sys.argv, cli.main = saved_argv, saved_main
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return rc, calls
+
+    def test_the_console_script_hands_a_native_verb_to_the_engine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub_engine(tmp)
+            rc, calls = self._console(["floor", "--base", "HEAD"],
+                                      {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None})
+            self.assertEqual(rc, 5)
+            self.assertEqual(calls, [])
+            self.assertEqual(log.read_text(encoding="utf-8").split(), ["floor", "--base", "HEAD"])
+
+    def test_the_console_script_stays_in_python_when_asked_or_for_a_python_verb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub_engine(tmp)
+            for argv, env in (
+                (["floor", "--base", "HEAD"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": "python"}),
+                (["doctor", "--json"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None}),
+                (["demo", "--include-first-run"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None}),
+                (["demo", "--profile=posix"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None}),
+            ):
+                with self.subTest(argv=argv, engine=env["OPEN_FLEET_ENGINE"]):
+                    rc, calls = self._console(argv, env)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(calls, [None])
+                    self.assertFalse(log.exists())
+
+    def test_the_installed_script_and_module_run_use_the_console_entry(self):
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('open-fleet = "open_fleet.cli:console_main"', pyproject)
+        dunder = (ROOT / "open_fleet" / "__main__.py").read_text(encoding="utf-8")
+        self.assertIn("console_main", dunder)
 
 
 if __name__ == "__main__":

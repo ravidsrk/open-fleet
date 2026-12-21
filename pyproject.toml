@@ -43,7 +43,7 @@ Documentation = "https://github.com/ravidsrk/open-fleet/blob/main/docs/README.md
 Issues = "https://github.com/ravidsrk/open-fleet/issues"
 
 [project.scripts]
-open-fleet = "open_fleet.cli:main"
+open-fleet = "open_fleet.cli:console_main"
 open-fleet-mcp = "open_fleet.mcp_server:main"
 
 [tool.setuptools.packages.find]
