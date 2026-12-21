@@ -4246,6 +4246,40 @@ mod tests {
     }
 
     #[test]
+    fn ar74_runner_lines_after_a_hand_diff_are_not_part_of_it() {
+        let diff = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-    return 2\n+    return 1\n";
+        for tail in [
+            "--- FAIL: TestF (0.00s)\n    app_test.go:9: got 1\nFAIL\n",
+            "+++ exited with 1 +++\n",
+            "-------- captured output --------\n",
+            "    raise AssertionError\n",
+        ] {
+            let text = format!("RED mutant\n{diff}{tail}");
+            assert_eq!(diff::extract_diff(&text).as_deref(), Some(diff), "{tail:?}");
+        }
+        // A removed line that itself starts `-- ` is hunk body, not a header.
+        let sql = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- note\n select 1\n";
+        assert_eq!(
+            diff::extract_diff(&format!("{sql}--- FAIL\n")).as_deref(),
+            Some(sql)
+        );
+        // A real second file section is still read.
+        let two = format!("{diff}--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-x\n+y\n");
+        assert_eq!(
+            diff::extract_diff(&format!("{two}FAILED\n")).as_deref(),
+            Some(two.as_str())
+        );
+        // After a hunk header that does not parse, body lines are kept as before.
+        let loose = "--- a/x\n+++ b/x\n@@ bad @@\n-a\n+b\n c\n";
+        assert_eq!(diff::extract_diff(loose).as_deref(), Some(loose));
+        // The first `--- ` line still opens the diff on its own.
+        assert_eq!(
+            diff::extract_diff("--- a/x\nprose\n").as_deref(),
+            Some("--- a/x\n")
+        );
+    }
+
+    #[test]
     fn ar31_suffixed_and_lower_case_ids_are_flagged_not_counted() {
         let text = "frozen\n- AC-1: sum\n- AC-1a: two\n- AC-1b: three\n- AC-2.1: none\n\
                     - AC-2.2: nan\n- ac-3: total\n| Ac-4 | t |\n";

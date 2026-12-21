@@ -8438,6 +8438,95 @@ class MalformedManifestJsonIsOneVerdictOnTheCLI(RepoCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
+class RunnerOutputAfterAHandDiffIsNotPartOfIt(RepoCase):
+    """#811 AR-74: a hand-mutant artifact quotes the diff and then the runner output that shows
+    the RED. Go prints `--- FAIL: TestF (0.00s)` and some runners `+++ exited with 1 +++`; read as
+    a file header, that line named a path the unit never changed and an honest mutant was refused
+    in both engines. A later `--- ` is now a header only with a `+++ ` after it, and a hunk holds
+    the lines its header counts. A real second file section is still read and still refused.
+    Driven through main() so both engines run it (an executed hand control under an oracle scope,
+    which reads the quoted diff on both the static and the executed leg)."""
+
+    def _argv(self, artifact_text):
+        self.git("checkout", "-q", "--orphan", f"unit-ar74-{next(_SRC_SEQ)}")
+        self.git("rm", "-rfq", "--ignore-unmatch", ".")
+        self.git("clean", "-fdxq")
+        self.write("app.py", "def f():\n    return 2\n")
+        self.write("other.py", "x = 1\n")
+        base = self.commit("correct, untested production")
+        self.write("tests/test_app.py", "import unittest\nimport app\n"
+                   "class Behavior(unittest.TestCase):\n"
+                   "    def test_f(self):\n        self.assertEqual(app.f(), 2)\n")
+        head = self.commit("characterization")
+        cmd = f"{shlex.quote(sys.executable)} -m unittest discover -s tests"
+        art = self.artifact(artifact_text)
+        review = self.artifact(f"local review of {head}: APPROVED\n", "docs/reports/u/review.txt")
+        source = self.write("frozen.json", json.dumps({"criterion_ids": ["AC-1"], "oracle_scope": {
+            "kind": "characterization", "base_sha": base, "head_sha": head,
+            "criterion_ids": ["AC-1"], "paths": {"app.py": [2]},
+            "artifact_sha256": self.pin(art)["sha256"]}}))
+        digest = self.digest(source)
+        path = self.write("manifest.json", json.dumps({
+            "unit": "characterization", "base_sha": base, "head_sha": head,
+            "contract": {"source": source, "digest": digest, "criterion_ids": ["AC-1"]},
+            "criteria": _crit("AC-1"), "lighting": "lit",
+            "intent": {"goal": "characterize f", "ruled_out": "production edit", "why": "f is correct"},
+            "reviewer_mode": "same-vendor-fresh", "review": {"artifact": review},
+            "negative_control": {"tool": "hand", "artifact": art, "result": "RED", "command": cmd},
+            "artifacts": [self.pin(art), self.pin(review)],
+            "commands": [{"cmd": cmd, "cmd_sha256": hashlib.sha256(cmd.encode()).hexdigest(),
+                          "exit": 0, "wtree": self.git("rev-parse", f"{head}^{{tree}}")}]}))
+        return ["--manifest", path, "--contract-source", source, "--contract-digest", digest,
+                "--unit-class", "mutation", "--lighting", "lit", "--no-gh", "--execute-nc",
+                "--nc-command", cmd]
+
+    DIFF = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-    return 2\n+    return 1\n"
+
+    def test_runner_lines_right_after_the_diff_are_not_read_as_headers(self):
+        for label, tail in (
+            ("go test", "--- FAIL: TestF (0.00s)\n    app_test.go:9: got 1, want 2\nFAIL\n"),
+            ("exit banner", "+++ exited with 1 +++\n"),
+            ("dashes", "-------- captured output --------\nAssertionError: 1 != 2\n"),
+            ("indented trace", "    raise AssertionError\nAssertionError\n"),
+        ):
+            with self.subTest(tail=label):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv("RED criterion mutant\n" + self.DIFF + tail))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("FAIL: TestF", out)
+
+    def test_a_real_second_file_section_is_still_read_and_refused(self):
+        decoy = "--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._argv("RED criterion mutant\n" + self.DIFF + decoy + "FAILED\n"))
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("every mutant path must match the authorized path set", out)
+
+
+class HandDiffExtractionCountsHunks(unittest.TestCase):
+    """#811 AR-74, in process: the exact text the extractor keeps, the same table the native
+    engine's `ar74_runner_lines_after_a_hand_diff_are_not_part_of_it` test holds."""
+
+    def test_the_extracted_diff_ends_where_its_hunks_end(self):
+        diff = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-    return 2\n+    return 1\n"
+        for tail in ("--- FAIL: TestF (0.00s)\n    app_test.go:9: got 1\nFAIL\n",
+                     "+++ exited with 1 +++\n", "-------- captured output --------\n",
+                     "    raise AssertionError\n"):
+            with self.subTest(tail=tail):
+                self.assertEqual(verify._extract_diff(f"RED mutant\n{diff}{tail}"), diff)
+        sql = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- note\n select 1\n"
+        self.assertEqual(verify._extract_diff(f"{sql}--- FAIL\n"), sql)
+        two = diff + "--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-x\n+y\n"
+        self.assertEqual(verify._extract_diff(f"{two}FAILED\n"), two)
+        loose = "--- a/x\n+++ b/x\n@@ bad @@\n-a\n+b\n c\n"
+        self.assertEqual(verify._extract_diff(loose), loose)
+        self.assertEqual(verify._extract_diff("--- a/x\nprose\n"), "--- a/x\n")
+
+
 class ManifestNumbersAreReadAsTheNativeEngineReadsThem(unittest.TestCase):
     """#811 AR-73, in process: a bare `-0` reads as the double -0.0 and an integer past 64 bits as
     a double, as serde_json reads them, so a field that must be the integer 0 (a command's
