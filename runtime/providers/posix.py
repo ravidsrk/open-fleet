@@ -968,6 +968,17 @@ def _cwd_under(cwd: str, wanted: list[str]) -> bool:
     return any(cwd == r or cwd.startswith(r.rstrip("/") + "/") for r in wanted)
 
 
+def _cwd_of(entry: Path) -> str | None:
+    """The cwd of the process at /proc/<pid> `entry`, None when it cannot be read. A process whose
+    main thread has exited has none of its own; a thread of it that still runs answers (AR-117)."""
+    for link in (entry / "cwd", *sorted((entry / "task").glob("*/cwd"))):
+        try:
+            return os.readlink(link)
+        except OSError:
+            continue
+    return None
+
+
 def _group_members_under(pgid: int, roots: tuple[Path, ...]) -> list[int] | None:
     """Live pids in process group `pgid` whose cwd lies under one of `roots`.
 
@@ -985,12 +996,12 @@ def _group_members_under(pgid: int, roots: tuple[Path, ...]) -> list[int] | None
     for entry in entries:
         try:
             fields = (entry / "stat").read_text().rsplit(")", 1)[-1].split()
-            if fields[0] == "Z" or int(fields[2]) != pgid:
+            if (fields[0] in ("Z", "X") and int(fields[17]) <= 1) or int(fields[2]) != pgid:
                 continue
-            cwd = os.readlink(entry / "cwd")
         except (OSError, ValueError, IndexError):
             continue
-        if _cwd_under(cwd, wanted):
+        cwd = _cwd_of(entry)
+        if cwd is not None and _cwd_under(cwd, wanted):
             out.append(int(entry.name))
     return out
 
@@ -3614,7 +3625,9 @@ if {repr(self.backend)} == "cmux":
                 return True
             try:
                 stat = Path(f"/proc/{pid}/stat").read_text()
-                if stat.rsplit(")", 1)[-1].split()[0] == "Z":
+                fields = stat.rsplit(")", 1)[-1].split()
+                # Z with another thread still running is a main thread that exited (AR-117).
+                if fields[0] in ("Z", "X") and not (fields[17].isdigit() and int(fields[17]) > 1):
                     return False
             except (OSError, IndexError):
                 pass
