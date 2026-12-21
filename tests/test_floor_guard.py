@@ -1932,6 +1932,62 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
         self.assertEqual(r.returncode, 1, f"a retired waiver granted again: {r.stdout}")
         self.assertNotIn("waived", r.stdout)
 
+    def test_a_retirement_whose_signature_nothing_verifies_still_retires(self):
+        # #811 AR-114: the base pins no key, so a one-way `superseded` (or `deny`) carrying a
+        # signature was dropped as unverifiable and the older unsigned grant granted again. The
+        # newest one-way line on a waiver id must itself stand, or the id grants nothing.
+        seed = os.urandom(32)
+        for name, later in (
+                ("signed superseded", self._signed_row(seed, ts="2026-09-11T00:00:00Z",
+                                                       answer="superseded")),
+                ("signed deny", self._signed_row(seed, ts="2026-09-11T00:00:00Z", answer="deny")),
+                ("garbage signature", grant_row(self.ID, answer="superseded",
+                                                ts="2026-09-11T00:00:00Z",
+                                                source=f"[source=human:lia sig={'ab' * 64}]")),
+                ("unsourced superseded", grant_row(self.ID, answer="superseded", source="",
+                                                   ts="2026-09-11T00:00:00Z"))):
+            with self.subTest(case=name):
+                land_on_base(self.repo, {"docs/DECISIONS.md":
+                                         grant_row(self.ID) + "\n" + later + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1,
+                                 f"{name}: a retired waiver granted again: {r.stdout}")
+        # An unverifiable line OLDER than the grant does not out-rank it: the grant stands.
+        land_on_base(self.repo, {"docs/DECISIONS.md": self._signed_row(
+            seed, ts="2026-09-09T00:00:00Z", answer="superseded") + "\n" + grant_row(self.ID)
+            + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
+    def test_under_a_pinned_key_a_retirement_that_does_not_verify_still_retires(self):
+        # #811 AR-114: the same with a key pinned: an unsigned, foreign-signed or corrupted
+        # retirement was dropped by standing() and the signed grant before it granted again.
+        seed = os.urandom(32)
+        genuine = self._signed_row(seed, ts="2026-09-11T00:00:00Z", answer="superseded")
+        corrupted = genuine[:genuine.index("sig=") + 4] + "f" * 128 + genuine[genuine.index("]"):]
+        for name, later in (
+                ("unsigned one-way superseded", grant_row(self.ID, answer="superseded",
+                                                          ts="2026-09-11T00:00:00Z")),
+                ("superseded signed by another key", self._signed_row(
+                    os.urandom(32), ts="2026-09-11T00:00:00Z", answer="superseded")),
+                ("superseded with a corrupted signature", corrupted),
+                ("deny signed by another key", self._signed_row(
+                    os.urandom(32), ts="2026-09-11T00:00:00Z", answer="deny"))):
+            with self.subTest(case=name):
+                land_on_base(self.repo, {**self._pin(seed), "docs/DECISIONS.md":
+                                         self._signed_row(seed) + "\n" + later + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1,
+                                 f"{name}: a retired waiver granted again: {r.stdout}")
+        # A grant written before the pin and re-signed at its own stamp (decisions.py docstring)
+        # still grants: the signed line is the newest one-way line and it stands.
+        land_on_base(self.repo, {**self._pin(seed), "docs/DECISIONS.md":
+                                 grant_row(self.ID) + "\n" + self._signed_row(seed) + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
     def test_a_pinned_base_key_requires_a_signature_that_verifies(self):
         seed = os.urandom(32)
         cases = (("unsigned", grant_row(self.ID), 1),
