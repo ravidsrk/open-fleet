@@ -23,6 +23,11 @@ pub const EXIT_CANNOT_RUN: i32 = 2;
 pub const HOOK_EXIT_PASS: i32 = 0;
 pub const HOOK_EXIT_BLOCK: i32 = 2;
 
+/// The floor hook's own deadline (#811 AR-45): a run that has not finished by then ends as
+/// could-not-run (exit 2, a block), inside the host timeout `open-fleet init` writes (120 s),
+/// so a slow tree is never a hook the host killed without a decision.
+pub const HOOK_DEADLINE_SECS: u64 = 100;
+
 const MOVE_SIMILARITY: f64 = 0.5;
 const SUBSTANTIVE_LEN: usize = 6;
 const DISCOVERY_PREFIXES: &[&str] = &["test", "Test"];
@@ -176,40 +181,112 @@ pub fn collect_diff(repo: &Path, mb: &str) -> Result<String, String> {
     }
 
     let mut chunks = vec![String::from_utf8_lossy(&tracked.stdout).into_owned()];
-    let dn = if cfg!(windows) { "NUL" } else { "/dev/null" };
-
+    // #811 AR-45: each untracked file is read in-process and rendered as the all-added patch
+    // `git diff --no-index -- /dev/null <file>` prints, instead of one git process per file (about
+    // 2 ms each: ten thousand untracked files outran the hook's time limit).
     for raw_name in others.stdout.split(|&b| b == 0) {
         if raw_name.is_empty() {
             continue;
         }
-        #[cfg(unix)]
-        let name_os = {
-            use std::os::unix::ffi::OsStringExt;
-            OsString::from_vec(raw_name.to_vec())
-        };
-        #[cfg(not(unix))]
-        let name_os = OsString::from(String::from_utf8_lossy(raw_name).into_owned());
-
-        let mut u_args: Vec<OsString> = DIFF_RENDERING.iter().map(OsString::from).collect();
-        u_args.push(OsString::from("diff"));
-        u_args.push(OsString::from("--no-index"));
-        u_args.extend(DIFF_OPTIONS.iter().map(OsString::from));
-        u_args.push(OsString::from("--"));
-        u_args.push(OsString::from(dn));
-        u_args.push(name_os);
-
-        let r = custody
-            .run(&u_args, &blanks)
-            .map_err(|_| "untracked diff acquisition failed to run".to_string())?;
-        if (r.code != 0 && r.code != 1) || (r.code == 1 && r.stdout.is_empty()) {
-            return Err(format!(
-                "untracked diff acquisition failed (exit {})",
-                r.code
-            ));
-        }
-        chunks.push(String::from_utf8_lossy(&r.stdout).into_owned());
+        chunks.push(untracked_patch(repo, raw_name)?);
     }
     Ok(chunks.join("\n"))
+}
+
+/// A path as git writes it in a diff header: C-quoted when it holds a byte git quotes (a control
+/// byte, DEL, `"`, `\`, or any non-ASCII byte under the default `core.quotePath`).
+fn quote_header_path(raw: &[u8]) -> String {
+    if !raw
+        .iter()
+        .any(|&b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\' || b >= 0x80)
+    {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    let mut out = String::from("\"");
+    for &b in raw {
+        match b {
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            0x0b => out.push_str("\\v"),
+            0x0c => out.push_str("\\f"),
+            b'\r' => out.push_str("\\r"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b if !(0x20..0x7f).contains(&b) => out.push_str(&format!("\\{b:03o}")),
+            b => out.push(b as char),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The all-added patch of one untracked file, as `git diff --no-index --text --unified=0 --
+/// /dev/null <file>` renders it: a symlink's content is its target with no final newline (mode
+/// 120000), an empty file has no hunk, a missing final newline gets git's marker. A file that is
+/// gone, or that is neither a regular file nor a symlink, is could-not-run (#811 AR-45).
+fn untracked_patch(repo: &Path, raw_name: &[u8]) -> Result<String, String> {
+    #[cfg(unix)]
+    let rel = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(raw_name).to_os_string()
+    };
+    #[cfg(not(unix))]
+    let rel = OsString::from(String::from_utf8_lossy(raw_name).into_owned());
+    let path = repo.join(&rel);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| format!("untracked diff acquisition failed: {err}"))?;
+    let (mode, content) = if meta.file_type().is_symlink() {
+        let target = fs::read_link(&path)
+            .map_err(|err| format!("untracked diff acquisition failed: {err}"))?;
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = target.to_string_lossy().replace('\\', "/").into_bytes();
+        ("120000", bytes)
+    } else {
+        match gitexec::read_regular_file_nofollow(&path) {
+            Ok(Some(bytes)) => ("100644", bytes),
+            Ok(None) => {
+                return Err("untracked diff acquisition failed: the file vanished".to_string())
+            }
+            Err(err) => return Err(format!("untracked diff acquisition failed: {err}")),
+        }
+    };
+    let mut a_name = b"a/".to_vec();
+    a_name.extend_from_slice(raw_name);
+    let mut b_name = b"b/".to_vec();
+    b_name.extend_from_slice(raw_name);
+    let (a_q, b_q) = (quote_header_path(&a_name), quote_header_path(&b_name));
+    let mut out = format!("diff --git {a_q} {b_q}\nnew file mode {mode}\n");
+    if content.is_empty() {
+        return Ok(out);
+    }
+    let text = String::from_utf8_lossy(&content);
+    let body = text.strip_suffix('\n');
+    let lines: Vec<&str> = body.unwrap_or(&text).split('\n').collect();
+    let tab = if b_q.contains(' ') { "\t" } else { "" };
+    let count = if lines.len() == 1 {
+        String::new()
+    } else {
+        format!(",{}", lines.len())
+    };
+    out.push_str(&format!(
+        "--- /dev/null\n+++ {b_q}{tab}\n@@ -0,0 +1{count} @@\n"
+    ));
+    for line in &lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    if body.is_none() {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    Ok(out)
 }
 
 pub fn unquote_c(text: &str) -> Result<String, String> {
@@ -1496,6 +1573,18 @@ fn hook_cannot_run(err: &str, stop_hook_active: bool) -> i32 {
 /// any other failure to run exits 2, except on a stop that already continued once
 /// (`stop_hook_active`), where it warns and exits 0, so it never loops on its own failure.
 pub fn run_hook(cfg: &FloorConfig, stop_hook_active: bool) -> i32 {
+    run_hook_within(
+        cfg,
+        stop_hook_active,
+        std::time::Duration::from_secs(HOOK_DEADLINE_SECS),
+    )
+}
+
+fn run_hook_within(
+    cfg: &FloorConfig,
+    stop_hook_active: bool,
+    deadline: std::time::Duration,
+) -> i32 {
     match inside_work_tree(&cfg.repo) {
         Ok(true) => {}
         Ok(false) => return HOOK_EXIT_PASS,
@@ -1506,10 +1595,21 @@ pub fn run_hook(cfg: &FloorConfig, stop_hook_active: bool) -> i32 {
         json: false,
         ..cfg.clone()
     };
-    match evaluate_inner(&hook_cfg) {
-        Ok(report) if report.exit_code == EXIT_CLEAN => HOOK_EXIT_PASS,
-        Ok(_) => HOOK_EXIT_BLOCK,
-        Err(err) => hook_cannot_run(&err, stop_hook_active),
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(evaluate_inner(&hook_cfg));
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(report)) if report.exit_code == EXIT_CLEAN => HOOK_EXIT_PASS,
+        Ok(Ok(_)) => HOOK_EXIT_BLOCK,
+        Ok(Err(err)) => hook_cannot_run(&err, stop_hook_active),
+        Err(_) => hook_cannot_run(
+            &format!(
+                "the floor did not finish within {} s",
+                deadline.as_secs_f64()
+            ),
+            stop_hook_active,
+        ),
     }
 }
 
@@ -1981,5 +2081,84 @@ mod tests {
         let (added, removed) = parse_diff(diff).unwrap();
         assert_eq!(added[0].0, "tests/test_a.py ");
         assert_eq!(removed[0].0, "tests/test_a.py");
+    }
+
+    /// #811 AR-45: a floor hook past its own deadline blocks as could-not-run (once), never a
+    /// silent pass; a zero deadline is always missed.
+    #[test]
+    fn ar45_a_floor_hook_past_its_deadline_blocks_as_could_not_run() {
+        let repo = repo_with_assertion("ar45-deadline");
+        let cfg = hook_cfg(&repo);
+        let zero = std::time::Duration::ZERO;
+        assert_eq!(run_hook_within(&cfg, false, zero), HOOK_EXIT_BLOCK);
+        assert_eq!(run_hook_within(&cfg, true, zero), HOOK_EXIT_PASS);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// #811 AR-45: an untracked file read in-process renders exactly as `git diff --no-index`
+    /// renders it (git's `index` line aside, which the parser never reads), and a FIFO or a
+    /// directory is could-not-run at once instead of a git process that blocks.
+    #[cfg(unix)]
+    #[test]
+    fn ar45_untracked_patches_match_git_and_refuse_what_is_not_a_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir("ar45");
+        git_in(&dir, &["init", "-q"]);
+        let files: &[(&[u8], &[u8])] = &[
+            (b"plain.txt", b"a\nb\n"),
+            (b"one.txt", b"only\n"),
+            (b"nonl.txt", b"a\nb"),
+            (b"empty.txt", b""),
+            (b"crlf.txt", b"a\r\nb\r\n"),
+            (b"nul.bin", b"x\0y\n"),
+            (b"bad.txt", b"\xff\xfe\nok\n"),
+            (b"sp ace.txt", b"z\n"),
+            (b"trail.txt ", b"z\n"),
+            (b"\xc3\xbcn\xc3\xafx.txt", b"z\n"),
+            (b"nl\nname.txt", b"z\n"),
+            (b"tab\tname.txt", b"z\n"),
+            (b"qu\"o\\te.txt", b"q\n"),
+            (b"\xc3\xbc sp.txt", b"z\n"),
+            (b"blank-lines.txt", b"\n\n\n"),
+        ];
+        for (name, body) in files {
+            fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), body).expect("write");
+        }
+        std::os::unix::fs::symlink("plain.txt", dir.join("link")).expect("symlink");
+        for (name, _) in files
+            .iter()
+            .copied()
+            .chain(std::iter::once((&b"link"[..], &b""[..])))
+        {
+            let git = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(DIFF_RENDERING)
+                .args(["-c", "core.quotePath=true", "diff", "--no-index"])
+                .args(DIFF_OPTIONS)
+                .arg("--")
+                .arg("/dev/null")
+                .arg(std::ffi::OsStr::from_bytes(name))
+                .output()
+                .expect("run git");
+            let want: String = String::from_utf8_lossy(&git.stdout)
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("index "))
+                .collect();
+            let got = untracked_patch(&dir, name).expect("patch");
+            assert_eq!(got, want, "{:?}", String::from_utf8_lossy(name));
+            assert_eq!(parse_diff(&got).is_ok(), parse_diff(&want).is_ok());
+        }
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        assert!(untracked_patch(&dir, b"fifo").is_err());
+        fs::create_dir_all(dir.join("sub")).expect("mkdir");
+        assert!(untracked_patch(&dir, b"sub/").is_err());
+        assert!(untracked_patch(&dir, b"gone.txt").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
