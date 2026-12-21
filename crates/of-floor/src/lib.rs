@@ -1000,11 +1000,25 @@ pub fn scan(
                 break;
             }
         }
+        let mut skipped = false;
         for (name, pat) in rules::skips() {
             if pat.is_match(text) {
                 flag_finding(&mut findings, "test-made-easier", path, *line, name);
+                skipped = true;
                 break;
             }
+        }
+        if !skipped
+            && rules::PYTEST_CONFIG_FILES.contains(&path.rsplit('/').next().unwrap_or(""))
+            && rules::pytest_deselect_re().is_match(text)
+        {
+            flag_finding(
+                &mut findings,
+                "test-made-easier",
+                path,
+                *line,
+                "pytest-deselect",
+            );
         }
         for (name, pat) in rules::stubs() {
             if pat.is_match(text) {

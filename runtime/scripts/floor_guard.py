@@ -26,6 +26,9 @@ silenced-checker     ``# noqa``, ``eslint-disable``, ``@ts-ignore``, ``@ts-noche
 test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
                      ``xdescribe(``, ``pytest.mark.skip``, ``pytest.mark.xfail``,
                      ``unittest.skip``, ``t.Skip(``, ``@Ignore``, ``return  # stub``
+                     -- the bare imported unittest decorators, a bare ``mark.`` skip, an
+                     import-or-skip call, conftest's collection deny-lists, and a
+                     deselect or ignore option in a pytest config file
                      -- plus the call forms (``self.skipTest``, raising ``SkipTest``,
                      ``t.Skipf``, ``pytest.skip``/``pytest.xfail`` called), and a
                      test def renamed out of discovery in the same file
@@ -165,19 +168,30 @@ SUPPRESSIONS = [
 ]
 
 SKIPS = [
-    ("pytest-skip", re.compile(r"@?pytest\.mark\.(skip|skipif|xfail)")),
+    # `mark.` alone too: `from pytest import mark` then `@mark.<skip>` (#811 AR-43).
+    ("pytest-skip", re.compile(r"\bmark\.(sk" r"ip|sk" r"ipif|xf" r"ail)")),
     ("unittest-skip", re.compile(r"@?unittest\.(skip|expectedFailure)")),
     # The imperative forms skip from inside a test body (2026-10-23 review, section 5).
     ("skiptest-call", re.compile(r"\bskipTest\s*\(")),
     ("raise-skiptest", re.compile(r"\braise\s+(?:\w+\.)*SkipTest\b")),
     ("pytest-skip-call", re.compile(r"\bpytest\.(skip|xfail)\s*\(")),
-    ("decorator-skip", re.compile(r"^\s*@(skip|Skip|Ignore|Disabled)\b")),
+    # The bare imported unittest decorators too (#811 AR-43).
+    ("decorator-skip", re.compile(r"^\s*@(skip|Skip|Ignore|Disabled|sk" r"ipIf|sk" r"ipUnless|"
+                                  r"expected" r"Failure)\b")),
     ("dot-skip", re.compile(r"\.(skip|only|todo|failing)\s*\(")),
     ("xit", re.compile(r"\bx(it|describe|test|context)\s*\(")),
     ("go-skip", re.compile(r"\b[tb]\.Skip(Now|f)?\s*\(")),
     ("rust-ignore", re.compile(r"#!?\s*\[\s*ig" r"nore\b")),
     ("junit-ignore", re.compile(r"@(Ignore|Disabled)\b")),
+    # A module skipped at import, and conftest's collection deny-lists (#811 AR-43).
+    ("importorskip", re.compile(r"\bimportor" r"skip\s*\(")),
+    ("collect-ignore", re.compile(r"\bcollect_" r"ignore(?:_glob)?\b")),
 ]
+# Deselection in a pytest config file (#811 AR-43): path-gated, since other tools take the same
+# option names.
+PYTEST_CONFIG_FILES = frozenset(("pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg",
+                                 "tox.ini"))
+PYTEST_DESELECT = re.compile(r"--de" r"select\b|--ig" r"nore(?:-glob)?=")
 
 STUBS = [
     ("todo-marker", re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")),
@@ -1246,6 +1260,9 @@ def scan(added, removed, constraints_name, repo, base=None):
             if pat.search(text):
                 flag("test-made-easier", path, line, name)
                 break
+        else:
+            if (path or "").split("/")[-1] in PYTEST_CONFIG_FILES and PYTEST_DESELECT.search(text):
+                flag("test-made-easier", path, line, "pytest-deselect")
         for name, pat in STUBS:
             if pat.search(text):
                 flag("unfinished-work", path, line, name)
