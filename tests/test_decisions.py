@@ -1822,5 +1822,48 @@ class TestAppendEndsAnUnterminatedLastLineAR08(DecisionsBase):
         self.assertNotIn(b"\n\n2026-09-02", self.log.read_bytes())
 
 
+class TestOneTimestampGrammarAR09(DecisionsBase):
+    """#811 AR-09: the engines read different stamp grammars, so a retirement one honoured the
+    other ignored. One explicit grammar now; everything outside it is unreadable in both."""
+
+    READABLE = ("2026-09-01T10:30Z", "2026-09-01T10:30", "2026-09-01 10:30:00Z",
+                "2026-09-01T10:30:00.5+05:30", "2026-09-01T10:30:00+0530",
+                "2026-09-01T10:30:00.123456789-02:00", "2026-09-01")
+    UNREADABLE = ("2026-09-01T10:30:60Z", "2026-09-01  10:30Z", "2026-09-01T10Z",
+                  "2026-09-01T10:30:00+05", "2026-09-01X10:30Z", "2026-02-30",
+                  "2026-09-01T24:00Z", "2026-09-01T10:30:00,5Z", "2026-09-01T10:30+24:00")
+
+    def test_check_reads_exactly_the_grammar(self):
+        for ts, readable in [(t, True) for t in self.READABLE] + [(t, False)
+                                                                 for t in self.UNREADABLE]:
+            with self.subTest(ts=ts):
+                self.seed([f"{ts} · gate-g9 · mechanical · retry · transient failure · t-1"])
+                r = self.run_dec("check")
+                self.assertEqual(r.returncode, 0 if readable else 1, r.stdout + r.stderr)
+                self.assertEqual("not a readable timestamp" in r.stdout + r.stderr, not readable)
+
+    def test_a_minute_precision_retirement_retires(self):
+        self.seed([
+            "2026-09-01T00:00:00Z · gate-m9 · taste · option-a · first pass · t-1",
+            "2026-09-02T10:30Z · gate-m9 · taste · superseded · dropped · t-1",
+        ])
+        r = self.run_dec("active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("gate-m9", r.stdout)
+
+    def test_minute_precision_and_offset_stamps_order_as_instants(self):
+        self.seed([
+            "2026-09-02T10:30Z · gate-o9 · taste · option-later · ten thirty utc · t-1",
+            "2026-09-02T12:00+0200 · gate-o9 · taste · option-earlier · ten utc · t-1",
+        ])
+        r = self.run_dec("active")
+        self.assertIn("option-later", r.stdout, r.stdout)
+        self.assertNotIn("option-earlier", r.stdout)
+
+    def test_every_stamp_in_the_repository_ledger_is_readable(self):
+        r = self.run_dec("check", log=ROOT / "docs" / "DECISIONS.md")
+        self.assertNotIn("not a readable timestamp", r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

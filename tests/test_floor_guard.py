@@ -1775,6 +1775,31 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
         r = run_guard(self.repo, "--base", "main")
         self.assertEqual(r.returncode, 1, f"a retired waiver granted again: {r.stdout}")
 
+    def test_a_minute_precision_retirement_retires_the_grant(self):
+        # #811 AR-09: `2026-09-11T10:30Z` was readable to one engine and not the other, so the
+        # native floor kept granting a waiver the reference floor had retired.
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+            self.ID, answer="superseded", ts="2026-09-11T10:30Z", klass="mechanical",
+            source="", why="the parser landed") + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_a_waiver_with_an_unreadable_stamp_grants_nothing(self):
+        # #811 AR-09: an unreadable record was dropped on its own, so an unreadable retirement
+        # left the grant standing. Any unreadable stamp on the waiver id now fails closed.
+        for bad in ("2026-09-11T10:30:60Z", "2026-09-11T10Z"):
+            with self.subTest(ts=bad):
+                land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+                    self.ID, answer="superseded", ts=bad, klass="mechanical", source="",
+                    why="the parser landed") + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout)
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID, ts="2026-09-10T08:00Z")
+                                 + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
     def test_a_pinned_base_key_requires_a_signature_that_verifies(self):
         seed = os.urandom(32)
         cases = (("unsigned", grant_row(self.ID), 1),

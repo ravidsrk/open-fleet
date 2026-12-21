@@ -1122,6 +1122,11 @@ def _waiver_records(waivers, decisions, grant_pub, verified_only=True):
         record = decisions.parse_line(line)
         if record is not None and record["id"].strip().startswith(_WAIVER_ID_PREFIX):
             records.append(record)
+    # A waiver id with any record whose stamp cannot be read grants nothing: dropping only that
+    # record could drop the retirement and leave the grant standing (#811 AR-09, fail closed).
+    unreadable = {r["id"].strip() for r in records
+                  if decisions._instant(r.get("ts", "")) == decisions._UNDATED}
+    records = [r for r in records if r["id"].strip() not in unreadable]
     if verified_only:
         records = decisions.standing(records, grant_pub)
     return decisions.active(records)
