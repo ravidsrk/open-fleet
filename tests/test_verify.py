@@ -8308,3 +8308,50 @@ class AdversarialVerifyCustodyAndSigHardening(MutationFixture):
         # Genuine assertion failure using ✗ with no stillborn marker still passes.
         ok_good, _ = verify._failure_signature("  ✗ add returns sum\n    Expected: 3\n    Received: 1\n", "")
         self.assertTrue(ok_good)
+
+
+class AStaleReviewWithAForgedTreeIsRedOnTheCLI(RepoCase):
+    """#811 AR-64: freshness relaxes a head move only when `pr.reviewed_wtree` equals BOTH the
+    reviewed commit's tree and the head's. A manifest that copies the head's tree into
+    `reviewed_wtree` while the reviewed commit holds older content is a stale review: exit 2.
+    Weakening the binding to `wtree == head tree` survived every other test in this module.
+    CLI-driven, so the verify parity oracle runs it against the native engine too."""
+
+    def _verify(self, base, head, reviewed, wtree):
+        digest = self.digest("contract.md")
+        self.write("manifest.json", json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head,
+            "criteria": [{"id": "AC-1", "addressed": True}],
+            "contract": {"digest": digest, "criterion_ids": ["AC-1"]},
+            "pr": {"reviewed_sha": reviewed, "reviewed_wtree": wtree}}))
+        argv = [sys.executable, str(ROOT / "runtime" / "scripts" / "verify.py"),
+                "--manifest", "manifest.json", "--contract-source", f"contract.md@{base}",
+                "--contract-digest", digest, "--unit-class", "report-only"]
+        return subprocess.run(argv, cwd=self.repo, capture_output=True, text=True, timeout=120)
+
+    def test_a_head_tree_copied_into_reviewed_wtree_does_not_freshen_an_older_review(self):
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report, as reviewed\n")
+        reviewed = self.commit("reviewed")
+        self.write("docs/r.md", "# report, changed after the review\n")
+        head = self.commit("head")
+        head_tree = self.git("rev-parse", "HEAD^{tree}")
+        self.assertNotEqual(self.git("rev-parse", f"{reviewed}^{{tree}}"), head_tree)
+        forged = self._verify(base, head, reviewed, head_tree)
+        self.assertEqual(forged.returncode, 2, forged.stdout + forged.stderr)
+        self.assertIn("stale review", forged.stderr)
+
+    def test_a_content_identical_head_move_stays_fresh_on_the_cli(self):
+        # Positive control: the same unit with the review on a commit of the head's own tree.
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report\n")
+        reviewed = self.commit("reviewed")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--amend", "-qm", "amended")
+        head = self.git("rev-parse", "HEAD")
+        self.assertNotEqual(reviewed, head)
+        honest = self._verify(base, head, reviewed, self.git("rev-parse", "HEAD^{tree}"))
+        self.assertNotIn("stale review", honest.stdout + honest.stderr)
+        self.assertEqual(honest.returncode, 0, honest.stdout + honest.stderr)
+
