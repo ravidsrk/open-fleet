@@ -553,8 +553,18 @@ pub fn standing(records: &[DecisionRecord], grant_pub: Option<&[u8; 32]>) -> Vec
         if is_standing_malformed(r) {
             continue;
         }
-        if r.class == "one-way" && !grant_problems(r, grant_pub).is_empty() {
-            continue;
+        // With a key pinned, a one-way line stands only if its signature verifies. With none
+        // pinned the marker is a record-format check, as in the reference engine: only a line
+        // carrying a signature nothing can verify is dropped (#811 AR-35). Dropping every line
+        // with a grant problem dropped an unsourced one-way retirement and kept the grant.
+        if r.class == "one-way" {
+            let drop = match grant_pub {
+                Some(_) => !grant_problems(r, grant_pub).is_empty(),
+                None => human_grant_of(r).1.is_some(),
+            };
+            if drop {
+                continue;
+            }
         }
         survivors.push((pos, r));
     }
@@ -775,8 +785,23 @@ mod tests {
             ));
         }
 
+        // #811 AR-35: unpinned, a one-way line is dropped only if it carries a signature, as the
+        // reference engine does; these lines carry none, so every one is still listed (none is a
+        // valid grant: grant_problems() refuses each, which is what the floor guard checks).
         let kept = standing(&all, None);
-        assert_eq!(kept, vec![mech, legit_ow]);
+        assert_eq!(kept, all);
+    }
+
+    #[test]
+    fn ar35_unpinned_only_a_signed_one_way_line_is_dropped() {
+        let grant = mk_record("w", "one-way", "allow", "ok [source=human:lia]");
+        let mut retire = mk_record("w", "one-way", "superseded", "shipped");
+        retire.ts = "2026-09-12T00:00:00Z".to_string();
+        let why = format!("no [source=human:lia sig={}]", "0".repeat(128));
+        let mut signed = mk_record("w", "one-way", "deny", &why);
+        signed.ts = "2026-09-13T00:00:00Z".to_string();
+        let kept = standing(&[grant.clone(), retire.clone(), signed], None);
+        assert_eq!(kept, vec![grant, retire]);
     }
 
     #[test]

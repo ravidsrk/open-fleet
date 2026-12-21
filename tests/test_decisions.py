@@ -480,6 +480,28 @@ class TestActive(DecisionsBase):
         self.assertEqual(r.stdout.strip(), "")
 
 
+class TestUnpinnedOneWayLinesReadAlikeAR35(DecisionsBase):
+    """#811 AR-35: with no key pinned, the reference engine drops a one-way line only if it carries
+    a signature nothing can verify; the native engine dropped every one-way line with any grant
+    problem, so a one-way retirement written without a human source retired a grant in one engine
+    and not the other. Driven through the CLI, so the decisions oracle holds both engines to it."""
+
+    def test_an_unsourced_one_way_retirement_retires_the_grant(self):
+        self.seed([
+            "2026-09-10T00:00:00Z · door-7 · one-way · allow · deploy to prod [source=human:lia] · t-1",
+            "2026-09-11T00:00:00Z · door-7 · one-way · superseded · the release shipped · t-1",
+        ])
+        r = self.run_dec("active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("door-7", r.stdout, f"a retired grant is still active: {r.stdout}")
+
+    def test_an_unsourced_one_way_line_is_listed_as_it_always_was(self):
+        self.seed(["2026-09-10T00:00:00Z · door-8 · one-way · allow · deploy to prod · t-1"])
+        r = self.run_dec("active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("door-8", r.stdout)
+
+
 class TestTally(DecisionsBase):
     def _zeros(self, lens, n, then=None):
         lines = [f"2026-09-{i + 1:02d}T00:00:00Z · lens-tally:{lens} · mechanical · 0 · "
