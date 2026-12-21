@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Sentinel recorded when a nested body cannot be parsed/split cleanly.
@@ -400,11 +401,32 @@ pub fn emit_decision(
     headless_strict: bool,
     goose_mode: bool,
 ) -> i32 {
-    let (stdout_line, stderr_line, code) =
-        format_decision(kind, reason, strict, headless_strict, goose_mode);
-    println!("{stdout_line}");
-    if let Some(err) = stderr_line {
-        eprintln!("{err}");
+    let decision = format_decision(kind, reason, strict, headless_strict, goose_mode);
+    emit_decision_to(&mut io::stdout().lock(), &mut io::stderr(), decision)
+}
+
+/// Write a formatted decision (AR-72). A decision that cannot be written in full (a reader gone,
+/// a full device) is a refusal: exit 2 with the reason on stderr, never a panic (exit 101).
+/// Writes to stderr never panic either. (A stdout closed before start is not seen here: the
+/// runtime reopens a closed standard descriptor on the null device before `main`.)
+pub fn emit_decision_to<O: Write, E: Write>(
+    out: &mut O,
+    err: &mut E,
+    (stdout_line, stderr_line, code): (String, Option<String>, i32),
+) -> i32 {
+    let written = writeln!(out, "{stdout_line}").and_then(|()| out.flush());
+    if let Err(why) = written {
+        let _ = writeln!(
+            err,
+            "deny-hook: the hook decision could not be written to stdout ({why}). Fail-closed: refusing tool call."
+        );
+        if let Some(line) = stderr_line {
+            let _ = writeln!(err, "{line}");
+        }
+        return 2;
+    }
+    if let Some(line) = stderr_line {
+        let _ = writeln!(err, "{line}");
     }
     code
 }
@@ -415,6 +437,74 @@ mod tests {
 
     fn parse(line: &str) -> Value {
         serde_json::from_str(line).expect("decision line is JSON")
+    }
+
+    /// AR-72: a decision whose write fails (reader gone, full device) exits 2
+    /// with the reason on stderr in every lane, and a healthy write keeps the lane's own code.
+    #[test]
+    fn a_decision_that_cannot_be_written_is_a_refusal() {
+        struct Failing(io::ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(self.0))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct FailingFlush(Vec<u8>);
+        impl Write for FailingFlush {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+        }
+        let lanes = [
+            (DecisionKind::Deny, true, false, false),
+            (DecisionKind::Deny, false, false, false),
+            (DecisionKind::Ask, false, false, false),
+            (DecisionKind::Deny, false, false, true),
+            (DecisionKind::Ask, false, true, false),
+        ];
+        for (kind, strict, headless, goose) in lanes {
+            let lane = format!("{kind:?} strict={strict} headless={headless} goose={goose}");
+            let dec = || format_decision(kind, "why", strict, headless, goose);
+
+            let mut err = Vec::new();
+            let code = emit_decision_to(&mut Failing(io::ErrorKind::BrokenPipe), &mut err, dec());
+            let err = String::from_utf8(err).expect("utf8");
+            assert_eq!(code, 2, "a broken pipe must refuse: {lane}");
+            assert!(
+                err.contains("could not be written to stdout"),
+                "{lane}: {err}"
+            );
+            assert!(err.contains("Fail-closed"), "{lane}: {err}");
+
+            let mut err = Vec::new();
+            let code = emit_decision_to(&mut FailingFlush(Vec::new()), &mut err, dec());
+            assert_eq!(code, 2, "a failed flush (full device) must refuse: {lane}");
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let (line, want_err, want_code) = dec();
+            let code = emit_decision_to(&mut out, &mut err, dec());
+            assert_eq!(
+                code, want_code,
+                "a healthy write keeps the lane's code: {lane}"
+            );
+            assert_eq!(String::from_utf8(out).expect("utf8"), format!("{line}\n"));
+            let want_err = want_err.map(|e| format!("{e}\n")).unwrap_or_default();
+            assert_eq!(String::from_utf8(err).expect("utf8"), want_err, "{lane}");
+        }
+        let code = emit_decision_to(
+            &mut Failing(io::ErrorKind::BrokenPipe),
+            &mut Failing(io::ErrorKind::BrokenPipe),
+            format_decision(DecisionKind::Deny, "why", true, false, false),
+        );
+        assert_eq!(code, 2, "a broken stderr too must not panic");
     }
 
     #[test]
