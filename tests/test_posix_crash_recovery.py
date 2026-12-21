@@ -1245,7 +1245,7 @@ class TestFenceClosesTheGate(CrashRecoveryBase):
     def test_a_fence_after_a_claim_leaves_the_gate_to_the_monitor_that_ran(self):
         prov = self.restart()
         self.insert_dispatch(prov, "disp_ran")
-        monitor = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        monitor = subprocess.Popen(["sleep", "30"], start_new_session=True, cwd=self.base / "state" / "lanes" / "disp_ran")
         self.addCleanup(monitor.wait)
         self.addCleanup(monitor.kill)
         self.assertTrue(prov.state.claim_monitor("disp_ran", monitor.pid))
