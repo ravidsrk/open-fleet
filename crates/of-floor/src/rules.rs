@@ -240,10 +240,33 @@ pub fn assertions_re() -> &'static Regex {
             r"ect\s*\(|\bsho",
             r"uld\b|self\.ass",
             r"ert|\bt\.Err",
-            "or)"
+            // #811 AR-40: JUnit/xUnit `assertEquals(`, Go `t.Fatalf(`/`require.Equal(`, the
+            // pytest helpers and mock `.assert_called...(`.
+            r"or|\bass",
+            r"ert[A-Z]\w*\s*\(|\b[tb]\.(?:Error|Fatal|Fail)\w*\s*\(|\b(?:require|ass",
+            r"ert)\.\w+\s*\(|\bpytest\.(?:raises|warns|approx)\b|\.ass",
+            r"ert_\w+\s*\()"
         ))
         .expect("regex")
     })
+}
+
+/// An assertion macro, the form a Rust unit test asserts with (#811 AR-40).
+pub fn rust_assert_macro_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"\b(?:debug_)?ass",
+            r"ert(?:_eq|_ne|_matches)?\s*!"
+        ))
+        .expect("regex")
+    })
+}
+
+/// The line that opens a Rust unit-test module in a source file (#811 AR-40).
+pub fn cfg_test_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\b").expect("regex"))
 }
 
 pub fn test_path_re() -> &'static Regex {
