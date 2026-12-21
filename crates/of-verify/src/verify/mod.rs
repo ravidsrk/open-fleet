@@ -2099,6 +2099,13 @@ fn check_symbol_on_base(ctx: &VerifyCtx, symbol: Option<&str>, base: Option<&str
     Vec::new()
 }
 
+/// `s` stripped as Python's `str.strip()` strips: Unicode whitespace plus the information
+/// separators U+001C..U+001F, which `str.isspace` counts and `char::is_whitespace` does not
+/// (AR-34, #811). Mirrors verify.py `check_intent`'s `.strip()`.
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
 fn check_intent(m: &Value, is_mut: bool) -> Vec<String> {
     if !is_mut {
         return Vec::new();
@@ -2110,7 +2117,7 @@ fn check_intent(m: &Value, is_mut: bool) -> Vec<String> {
             !intent
                 .and_then(|o| o.get(*k))
                 .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
+                .map(|s| !py_strip(s).is_empty())
                 .unwrap_or(false)
         })
         .collect();
@@ -4131,6 +4138,22 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar34_an_intent_of_information_separators_is_empty() {
+        // Python's str.strip() removes U+001C..U+001F; `trim()` did not, so the engines disagreed.
+        for blank in ["\u{1c}", "\u{1f}", " \u{1d}\t", "   ", "\t\n", "\u{85}"] {
+            let m = json!({"intent": {"goal": blank, "ruled_out": "r", "why": "w"}});
+            let errs = check_intent(&m, true);
+            assert_eq!(errs.len(), 1, "{blank:?}: {errs:?}");
+            assert!(errs[0].contains("'goal'"), "{errs:?}");
+        }
+        let zero_width = json!({"intent": {"goal": "\u{200b}", "ruled_out": "r", "why": "w"}});
+        assert!(
+            check_intent(&zero_width, true).is_empty(),
+            "U+200B is not whitespace to either engine"
+        );
+    }
 
     #[test]
     fn ar30_auto_nc_counts_txt_manifests_as_production() {
