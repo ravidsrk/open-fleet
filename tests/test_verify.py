@@ -8356,6 +8356,108 @@ class AStaleReviewWithAForgedTreeIsRedOnTheCLI(RepoCase):
         self.assertEqual(honest.returncode, 0, honest.stdout + honest.stderr)
 
 
+class MalformedManifestJsonIsOneVerdictOnTheCLI(RepoCase):
+    """#811 AR-73: both engines read the manifest by one JSON rule. On an otherwise GREEN unit, a
+    BOM, UTF-16, NaN/Infinity, a number past the double range, a lone surrogate, nesting deeper
+    than 127, `artifacts` that is not a list, or a non-string `contract.digest` is exit 2, never
+    `verify: OK` in one engine and a refusal in the other, and never a traceback (exit 1).
+    CLI-driven, so the verify parity oracle runs it against the native engine too."""
+
+    def _unit(self):
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report\n")
+        head = self.commit("head")
+        digest = self.digest("contract.md")
+        text = json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head,
+            "criteria": [{"id": "AC-1", "addressed": True}],
+            "contract": {"digest": digest, "criterion_ids": ["AC-1"]},
+            "pr": {"reviewed_sha": head}})
+        return base, digest, text
+
+    def _verify(self, base, digest, raw):
+        self.write("manifest.json", raw)
+        argv = [sys.executable, str(ROOT / "runtime" / "scripts" / "verify.py"),
+                "--manifest", "manifest.json", "--contract-source", f"contract.md@{base}",
+                "--contract-digest", digest, "--unit-class", "report-only"]
+        return subprocess.run(argv, cwd=self.repo, capture_output=True, text=True, timeout=120)
+
+    def test_every_malformed_shape_is_refused_with_exit_2(self):
+        base, digest, text = self._unit()
+        honest = self._verify(base, digest, text.encode("utf-8"))
+        self.assertEqual(honest.returncode, 0, honest.stdout + honest.stderr)
+
+        def note(value):
+            return ('{"note": ' + value + ", " + text[1:]).encode("utf-8")
+
+        unreadable = {
+            "bom": b"\xef\xbb\xbf" + text.encode("utf-8"),
+            "utf-16": text.encode("utf-16"),
+            "NaN": note("NaN"),
+            "Infinity": note("-Infinity"),
+            "1e400": note("1e400"),
+            "integer past the double range": note("9" * 400),
+            "integer past the digit limit": note("9" * 5000),
+            "lone surrogate": note('"\\ud800"'),
+            "nesting 128 deep": note("[" * 127 + "]" * 127),
+            "nesting far past the recursion limit": note("[" * 100000 + "]" * 100000),
+            "artifacts as an object": note('[], "artifacts": {"path": "docs/r.md"}'),
+            "artifacts as a string": note('[], "artifacts": "docs/r.md"'),
+        }
+        for label, raw in unreadable.items():
+            with self.subTest(shape=label):
+                proc = self._verify(base, digest, raw)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr[-400:])
+                self.assertIn("unreadable/invalid manifest", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        for label, value in (("0", "0"), ("false", "false"), ("an empty list", "[]")):
+            with self.subTest(digest=label):
+                proc = self._verify(base, digest, text.replace(json.dumps(digest), value)
+                                    .encode("utf-8"))
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("contract.digest must be a string", proc.stderr)
+
+    def test_the_shapes_both_engines_read_stay_green(self):
+        base, digest, text = self._unit()
+
+        def note(value):
+            return ('{"note": ' + value + ", " + text[1:]).encode("utf-8")
+
+        readable = {
+            "nesting 127 deep": note("[" * 126 + "]" * 126),
+            "a 64-bit integer": note(str((1 << 64) - 1)),
+            "a large finite double": note("1e308"),
+            "a paired surrogate": note('"\\ud83d\\ude00"'),
+            "artifacts null": note('[], "artifacts": null'),
+            "a null digest": text.replace(json.dumps(digest), "null").encode("utf-8"),
+        }
+        for label, raw in readable.items():
+            with self.subTest(shape=label):
+                proc = self._verify(base, digest, raw)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class ManifestNumbersAreReadAsTheNativeEngineReadsThem(unittest.TestCase):
+    """#811 AR-73, in process: a bare `-0` reads as the double -0.0 and an integer past 64 bits as
+    a double, as serde_json reads them, so a field that must be the integer 0 (a command's
+    `exit`) is refused alike in both engines."""
+
+    def test_negative_zero_and_wide_integers(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m.json"
+            path.write_text('{"exit": -0, "zero": 0, "wide": 18446744073709551616, '
+                            '"top": 18446744073709551615, "low": -9223372036854775808}')
+            m, err = verify.load_manifest(path)
+            self.assertIsNone(err)
+            self.assertIs(type(m["exit"]), float)
+            self.assertEqual(str(m["exit"]), "-0.0")
+            self.assertIs(type(m["zero"]), int)
+            self.assertIs(type(m["wide"]), float)
+            self.assertIs(type(m["top"]), int)
+            self.assertIs(type(m["low"]), int)
+
+
 class VerifyCliParityRows(unittest.TestCase):
     """#811 AR-65: the table of CLI-driven verifier tests that the verify parity oracle
     (scripts/rust_verify_oracle.py) runs against the native engine whatever their source looks
@@ -8375,6 +8477,8 @@ class VerifyCliParityRows(unittest.TestCase):
         ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI."
                   "test_a_head_tree_copied_into_reviewed_wtree_does_not_freshen_an_older_review"),
         ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI.test_a_content_identical_head_move_stays_fresh_on_the_cli"),
+        ("AR-73", "MalformedManifestJsonIsOneVerdictOnTheCLI.test_every_malformed_shape_is_refused_with_exit_2"),
+        ("AR-73", "MalformedManifestJsonIsOneVerdictOnTheCLI.test_the_shapes_both_engines_read_stay_green"),
     )
 
     def test_every_row_names_a_test_that_drives_the_verifier_cli(self):
