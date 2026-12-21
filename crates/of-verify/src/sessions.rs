@@ -954,12 +954,19 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
     let now = utc_now();
 
     if let Some(mut rec) = args.receipt.clone() {
-        let key = rec
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| req_receipt.clone())
-            .unwrap_or_else(|| phase_id.clone());
+        // A receipt only ever records the current phase's evidence (AR-13).
+        let expected_kind = req_receipt.clone().unwrap_or_else(|| phase_id.clone());
+        let key = match rec.get("kind") {
+            None | Some(Value::Null) => expected_kind.clone(),
+            Some(Value::String(k)) if k.is_empty() => expected_kind.clone(),
+            Some(Value::String(k)) => k.clone(),
+            Some(other) => other.to_string(),
+        };
+        if key != expected_kind {
+            return Err(format!(
+                "receipt kind {key:?} does not match phase {phase_id:?}, which takes a {expected_kind:?} receipt"
+            ));
+        }
         rec.insert("ts".to_string(), json!(now));
         state
             .entry("receipts".to_string())
@@ -1005,7 +1012,9 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
             .get("requires_human_gate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if req_gate && matches!(canon.as_str(), "RELEASED" | "DEPLOYED-AND-VERIFIED") {
+        // Whatever `-WITH-` qualifier follows, a release is a release (AR-13).
+        let base_state = canon.split("-WITH-").next().unwrap_or("");
+        if req_gate && matches!(base_state, "RELEASED" | "DEPLOYED-AND-VERIFIED") {
             let approved = state
                 .get("approvals")
                 .and_then(|v| v.as_object())
@@ -1019,6 +1028,19 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
                     "terminal state {canon} is a one-way release/deploy action and requires human gate 'promote' approval"
                 ));
             }
+        }
+        // A clean terminal must be one the session declared allowed; degraded and handoff
+        // names stay governed by chain_check's classification (AR-13).
+        let allowed: BTreeSet<String> = state
+            .get("allowed_terminals")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|t| t.as_str()).map(canonical).collect())
+            .unwrap_or_default();
+        if t_class == "clean" && !allowed.is_empty() && !allowed.contains(&canon) {
+            let listed: Vec<&String> = allowed.iter().collect();
+            return Err(format!(
+                "terminal state {canon} is not in this session's allowed terminals {listed:?}"
+            ));
         }
         let verify_ok = state
             .get("receipts")
@@ -1066,11 +1088,9 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
         }));
     }
 
+    // A refused advance persists nothing, the supplied receipt included (AR-13).
     let blockers = blocking_requirements(&state);
     if !blockers.is_empty() {
-        state.insert("updated_at".to_string(), json!(now));
-        let state_val = Value::Object(state);
-        atomic_write_json(&target_path, &state_val)?;
         return Err(format!(
             "cannot advance past phase {phase_id:?}: {}",
             blockers.join("; ")
@@ -1316,5 +1336,116 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn ar13_catalog_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    }
+
+    fn ar13_start(root: &Path, repo: &Path, sdir: &Path, mission: &str) -> String {
+        let started = start_session(&StartSessionArgs {
+            mission,
+            goal: "Close the session honestly",
+            root,
+            repo,
+            sessions_dir: Some(sdir),
+            base_branch: "",
+            runtime: "auto",
+        })
+        .expect("start");
+        started["session"]["session_id"]
+            .as_str()
+            .expect("sid")
+            .to_string()
+    }
+
+    fn ar13_advance(
+        root: &Path,
+        repo: &Path,
+        sdir: &Path,
+        sid: &str,
+        receipt: Option<Value>,
+        terminal: &str,
+    ) -> Result<Value, String> {
+        advance_session(&AdvanceSessionArgs {
+            session_id: sid,
+            receipt: receipt.map(|r| r.as_object().expect("obj").clone()),
+            terminal_state: terminal,
+            root,
+            repo,
+            sessions_dir: Some(sdir),
+        })
+    }
+
+    fn ar13_to_promote(root: &Path, repo: &Path, sdir: &Path, sid: &str, freeze: bool) {
+        let ok = || Some(json!({"ok": true}));
+        ar13_advance(root, repo, sdir, sid, ok(), "").expect("preflight");
+        if freeze {
+            approve_gate(&ApproveGateArgs {
+                session_id: sid,
+                gate: "freeze",
+                actor: "Ravindra Kumar",
+                rationale: "Spec criteria reviewed and frozen",
+                contract_digest: "",
+                root,
+                repo,
+                sessions_dir: Some(sdir),
+            })
+            .expect("approve");
+            ar13_advance(root, repo, sdir, sid, None, "").expect("freeze");
+        } else {
+            ar13_advance(root, repo, sdir, sid, ok(), "").expect("freeze");
+        }
+        ar13_advance(root, repo, sdir, sid, ok(), "").expect("execute");
+        ar13_advance(root, repo, sdir, sid, ok(), "").expect("verify");
+    }
+
+    #[test]
+    fn degraded_release_terminal_still_needs_the_promote_gate() {
+        let root = ar13_catalog_root();
+        for term in ["RELEASED-WITH-PARKED", "DEPLOYED_AND_VERIFIED-WITH-PARKED"] {
+            let tmp = TempDir::new().expect("tmp");
+            let sdir = tmp.path().join("sessions");
+            let sid = ar13_start(&root, tmp.path(), &sdir, "ship-it");
+            ar13_to_promote(&root, tmp.path(), &sdir, &sid, true);
+            let err = ar13_advance(&root, tmp.path(), &sdir, &sid, None, term)
+                .expect_err("release without promote approval must be refused");
+            assert!(err.contains("'promote'"), "{term}: {err}");
+            let state = load_session(&sid, tmp.path(), Some(&sdir)).expect("load");
+            assert_eq!(state["status"], json!("active"), "{term}");
+            assert!(state["terminal_state"].is_null(), "{term}");
+        }
+    }
+
+    #[test]
+    fn clean_terminal_outside_the_allowed_set_is_refused() {
+        let root = ar13_catalog_root();
+        let tmp = TempDir::new().expect("tmp");
+        let sdir = tmp.path().join("sessions");
+        let sid = ar13_start(&root, tmp.path(), &sdir, "review-it");
+        ar13_to_promote(&root, tmp.path(), &sdir, &sid, false);
+        let err = ar13_advance(&root, tmp.path(), &sdir, &sid, None, "MIGRATED")
+            .expect_err("an undeclared clean terminal must be refused");
+        assert!(err.contains("allowed terminals"), "{err}");
+        let closed = ar13_advance(&root, tmp.path(), &sdir, &sid, None, "GO").expect("GO");
+        assert_eq!(closed["session"]["terminal_state"], json!("GO"));
+        assert_eq!(closed["session"]["status"], json!("completed"));
+    }
+
+    #[test]
+    fn refused_advance_stores_no_receipt_and_kind_must_match() {
+        let root = ar13_catalog_root();
+        let tmp = TempDir::new().expect("tmp");
+        let sdir = tmp.path().join("sessions");
+        let sid = ar13_start(&root, tmp.path(), &sdir, "ship-it");
+        let receipt = Some(json!({"ok": true, "kind": "verify"}));
+        assert!(ar13_advance(&root, tmp.path(), &sdir, &sid, receipt, "").is_err());
+        let state = load_session(&sid, tmp.path(), Some(&sdir)).expect("load");
+        assert!(state["receipts"].get("verify").is_none());
+        assert_eq!(state["current_phase"], json!("preflight"));
+        let failing = Some(json!({"ok": false, "kind": "preflight"}));
+        assert!(ar13_advance(&root, tmp.path(), &sdir, &sid, failing, "").is_err());
+        let state = load_session(&sid, tmp.path(), Some(&sdir)).expect("load");
+        assert_eq!(state["receipts"], json!({}));
     }
 }

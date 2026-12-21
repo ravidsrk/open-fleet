@@ -2144,48 +2144,86 @@ pub(crate) fn peel_wrapper_with_assigns(
     ws: &[String],
     operand_flags: &[&str],
     is_env: bool,
-    mut assigns: Option<&mut Vec<String>>,
+    assigns: Option<&mut Vec<String>>,
 ) -> Result<(Vec<String>, bool), String> {
-    let mut cur: Vec<String> = ws[1..].to_vec();
+    Ok(match peel_wrapper_at(ws, operand_flags, is_env, assigns)? {
+        Peeled::Suffix(i) => (ws[i..].to_vec(), false),
+        Peeled::Owned(v) => (v, false),
+        Peeled::Stopped => (ws.to_vec(), true),
+    })
+}
+
+/// What a prefix peel leaves (AR-26): the input's suffix from an index, a freshly built list
+/// (`env -S` splitting), or a stop (the caller keeps the input whole). Returning an index lets
+/// `plain_words` walk one vector instead of copying the rest of it for every peeled word.
+pub(crate) enum Peeled {
+    Suffix(usize),
+    Owned(Vec<String>),
+    Stopped,
+}
+
+/// Index-walking core of [`peel_wrapper_with_assigns`]; same verdicts, no per-word copy.
+fn peel_wrapper_at(
+    ws: &[String],
+    operand_flags: &[&str],
+    is_env: bool,
+    mut assigns: Option<&mut Vec<String>>,
+) -> Result<Peeled, String> {
+    let mut owned: Option<Vec<String>> = None;
+    let mut pos = 1usize;
     let mut past_opts = false;
-    while !cur.is_empty() {
+    let finish = |owned: Option<Vec<String>>, at: usize| match owned {
+        None => Peeled::Suffix(at),
+        Some(mut v) => {
+            v.drain(..at);
+            Peeled::Owned(v)
+        }
+    };
+    loop {
+        let cur: &[String] = &owned.as_deref().unwrap_or(ws)[pos..];
+        if cur.is_empty() {
+            break;
+        }
         let word = cur[0].clone();
         if !past_opts {
             if matches!(word.as_str(), "-V" | "--help" | "--version") {
-                return Ok((ws.to_vec(), true));
+                return Ok(Peeled::Stopped);
             }
             if word == "--" {
                 if is_env {
                     past_opts = true;
-                    cur = cur[1..].to_vec();
+                    pos += 1;
                     continue;
                 }
-                return Ok((cur[1..].to_vec(), false));
+                return Ok(finish(owned, pos + 1));
             }
             if is_env && matches!(word.as_str(), "-S" | "--split-string") && cur.len() > 1 {
                 let mut next = split_env_string(&cur[1])?;
                 next.extend_from_slice(&cur[2..]);
-                cur = next;
+                owned = Some(next);
+                pos = 0;
                 continue;
             }
             if is_env {
                 if let Some(val) = word.strip_prefix("--split-string=") {
                     let mut next = split_env_string(val)?;
                     next.extend_from_slice(&cur[1..]);
-                    cur = next;
+                    owned = Some(next);
+                    pos = 0;
                     continue;
                 }
                 if let Some(val) = word.strip_prefix("-S") {
                     if !val.is_empty() {
                         let mut next = split_env_string(val)?;
                         next.extend_from_slice(&cur[1..]);
-                        cur = next;
+                        owned = Some(next);
+                        pos = 0;
                         continue;
                     }
                 }
             }
             if operand_flags.contains(&word.as_str()) && cur.len() > 1 {
-                cur = cur[2..].to_vec();
+                pos += 2;
                 continue;
             } else if is_env && word.starts_with('-') {
                 let allowed_exact = matches!(
@@ -2201,10 +2239,10 @@ pub(crate) fn peel_wrapper_with_assigns(
                 if !allowed_exact && !allowed_long_eq {
                     return Err("unsupported env option".to_string());
                 }
-                cur = cur[1..].to_vec();
+                pos += 1;
                 continue;
             } else if word.starts_with('-') {
-                cur = cur[1..].to_vec();
+                pos += 1;
                 continue;
             }
         }
@@ -2214,25 +2252,33 @@ pub(crate) fn peel_wrapper_with_assigns(
             if let Some(ref mut target) = assigns {
                 target.push(word);
             }
-            cur = cur[1..].to_vec();
+            pos += 1;
             continue;
         }
-        return Ok((cur, false));
+        return Ok(finish(owned, pos));
     }
-    Ok((cur, false))
+    Ok(finish(owned, pos))
 }
 
 pub(crate) fn peel_sudo(ws: &[String]) -> (Vec<String>, bool) {
+    match peel_sudo_at(ws) {
+        Some(i) => (ws[i..].to_vec(), false),
+        None => (ws.to_vec(), true),
+    }
+}
+
+/// Index form of [`peel_sudo`] (AR-26): `None` when the peel stops, else where the rest starts.
+fn peel_sudo_at(ws: &[String]) -> Option<usize> {
     let mut i = 1;
     while i < ws.len() {
         let word = ws[i].as_str();
         if matches!(word, "-V" | "--help" | "--version") {
-            return (ws.to_vec(), true);
+            return None;
         }
         if word == "sudo" {
             i += 1;
         } else if word == "--" {
-            return (ws[i + 1..].to_vec(), false);
+            return Some(i + 1);
         } else if word.starts_with("--") {
             if word.contains('=') {
                 i += 1;
@@ -2259,13 +2305,21 @@ pub(crate) fn peel_sudo(ws: &[String]) -> (Vec<String>, bool) {
             }
             i += used;
         } else {
-            return (ws[i..].to_vec(), false);
+            return Some(i);
         }
     }
-    (Vec::new(), false)
+    Some(ws.len())
 }
 
 pub(crate) fn peel_wrapper_word(ws: &[String], head: &str, extended: bool) -> (Vec<String>, bool) {
+    match peel_wrapper_word_at(ws, head, extended) {
+        Some(i) => (ws[i..].to_vec(), false),
+        None => (ws.to_vec(), true),
+    }
+}
+
+/// Index form of [`peel_wrapper_word`] (AR-26).
+fn peel_wrapper_word_at(ws: &[String], head: &str, extended: bool) -> Option<usize> {
     let mut i = 1usize;
     while i < ws.len() {
         let w = ws[i].as_str();
@@ -2280,7 +2334,7 @@ pub(crate) fn peel_wrapper_word(ws: &[String], head: &str, extended: bool) -> (V
             && !w.starts_with("--")
         {
             if w[1..].contains('v') || w[1..].contains('V') {
-                return (ws.to_vec(), true);
+                return None;
             }
             if w[1..].bytes().all(|b| b == b'p') {
                 i += 1;
@@ -2289,7 +2343,7 @@ pub(crate) fn peel_wrapper_word(ws: &[String], head: &str, extended: bool) -> (V
         }
         break;
     }
-    (ws[i..].to_vec(), false)
+    Some(i)
 }
 
 pub(crate) struct ShellInvocation {
@@ -2812,11 +2866,25 @@ pub(crate) fn peel_launcher(
     long_arg: &[&str],
     positional: usize,
 ) -> (Vec<String>, bool) {
+    match peel_launcher_at(ws, short_arg, long_arg, positional) {
+        Some(i) => (ws[i..].to_vec(), false),
+        None => (ws.to_vec(), true),
+    }
+}
+
+/// Index form of [`peel_launcher`] (AR-26). It never reads `ws[0]`, so a caller may pass a
+/// slice whose first word stands in for the launcher name.
+fn peel_launcher_at(
+    ws: &[String],
+    short_arg: &str,
+    long_arg: &[&str],
+    positional: usize,
+) -> Option<usize> {
     let mut i = 1;
     while i < ws.len() {
         let word = ws[i].as_str();
         if matches!(word, "--help" | "--version") {
-            return (ws.to_vec(), true);
+            return None;
         }
         if word == "--" {
             i += 1;
@@ -2842,8 +2910,7 @@ pub(crate) fn peel_launcher(
             break;
         }
     }
-    let start = i.saturating_add(positional).min(ws.len());
-    (ws[start..].to_vec(), false)
+    Some(i.saturating_add(positional).min(ws.len()))
 }
 
 pub(crate) fn is_bash_func_name(name: &str) -> bool {
@@ -2986,10 +3053,17 @@ pub(crate) fn plain_words(
     mode: PeelMode,
     mut assigns: Option<&mut Vec<String>>,
 ) -> Result<Vec<String>, String> {
-    let mut ws = args.to_vec();
+    // AR-26: walk one vector with a start offset; a peel moves `off` instead of copying the
+    // rest of the words, and only a peel that rewrites words replaces `buf`.
+    let mut buf = args.to_vec();
+    let mut off = 0usize;
     let extended = mode != PeelMode::Basic;
 
-    while !ws.is_empty() {
+    loop {
+        let ws: &[String] = &buf[off..];
+        if ws.is_empty() {
+            break;
+        }
         let first = ws[0].clone();
         let is_opener_ch = |c: char| c == '{' || c == '(' || (peel_bang && c == '!');
         let head = if extended {
@@ -2999,23 +3073,19 @@ pub(crate) fn plain_words(
         };
 
         if first.len() == 1 && first.chars().next().is_some_and(is_opener_ch) {
-            ws = ws[1..].to_vec();
+            off += 1;
         } else if first.len() > 1 && first.chars().next().is_some_and(is_opener_ch) {
-            let mut next = Vec::with_capacity(ws.len());
-            next.push(first[1..].to_string());
-            next.extend_from_slice(&ws[1..]);
-            ws = next;
+            buf[off] = first[1..].to_string();
         } else if is_env_assign(&first) {
             if let Some(ref mut target) = assigns {
                 target.push(first);
             }
-            ws = ws[1..].to_vec();
+            off += 1;
         } else if head == "sudo" {
-            let (peeled, stopped) = peel_sudo(&ws);
-            if stopped {
-                return Ok(ws);
+            match peel_sudo_at(ws) {
+                Some(i) => off += i,
+                None => return Ok(ws.to_vec()),
             }
-            ws = peeled;
         } else if extended && is_dynamic_linker(&head) {
             for arg in &ws[1..] {
                 if arg == "--" || !arg.starts_with('-') {
@@ -3032,8 +3102,8 @@ pub(crate) fn plain_words(
                     );
                 }
             }
-            let (peeled, stopped) = peel_launcher(
-                &ws,
+            match peel_launcher_at(
+                ws,
                 "",
                 &[
                     "--library-path",
@@ -3045,11 +3115,10 @@ pub(crate) fn plain_words(
                     "--glibc-hwcaps-mask",
                 ],
                 0,
-            );
-            if stopped {
-                return Ok(ws);
+            ) {
+                Some(i) => off += i,
+                None => return Ok(ws.to_vec()),
             }
-            ws = peeled;
         } else if extended
             && head == "cmake"
             && ws.len() >= 4
@@ -3058,9 +3127,9 @@ pub(crate) fn plain_words(
         {
             if ws[2] == "chdir" {
                 if ws.len() >= 5 {
-                    ws = ws[4..].to_vec();
+                    off += 4;
                 } else {
-                    return Ok(ws);
+                    return Ok(ws.to_vec());
                 }
             } else {
                 // `cmake -E env [--unset=VAR] [--modify=...] [VAR=VAL ...] [--] <cmd...>`
@@ -3089,9 +3158,9 @@ pub(crate) fn plain_words(
                     break;
                 }
                 if ci < ws.len() {
-                    ws = ws[ci..].to_vec();
+                    off += ci;
                 } else {
-                    return Ok(ws);
+                    return Ok(ws.to_vec());
                 }
             }
         } else if extended && head == "flock" {
@@ -3120,30 +3189,33 @@ pub(crate) fn plain_words(
                 fi += 1;
             }
             if flock_has_c_opt {
-                return Ok(ws);
+                return Ok(ws.to_vec());
             }
-            let (peeled, stopped) = peel_launcher(
-                &ws,
+            let Some(fstart) = peel_launcher_at(
+                ws,
                 "wE",
                 &["--wait", "--timeout", "--conflict-exit-code"],
                 1,
-            );
+            ) else {
+                return Ok(ws.to_vec());
+            };
+            let peeled = &ws[fstart..];
             let next_is_c = peeled.first().is_some_and(|w| {
                 w == "-c"
                     || w == "--command"
                     || w.starts_with("--command=")
                     || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c'))
             });
-            if stopped || peeled.is_empty() || next_is_c {
-                return Ok(ws);
+            if peeled.is_empty() || next_is_c {
+                return Ok(ws.to_vec());
             }
-            ws = peeled;
+            off += fstart;
         } else if extended && head == "setarch" {
             let had_leading_flag = ws.get(1).is_some_and(|w| w.starts_with('-'));
-            let (mut peeled, stopped) = peel_launcher(&ws, "", &[], 0);
-            if stopped {
-                return Ok(ws);
-            }
+            let Some(mut sstart) = peel_launcher_at(ws, "", &[], 0) else {
+                return Ok(ws.to_vec());
+            };
+            let peeled = &ws[sstart..];
             let first_is_arch = peeled.first().is_some_and(|w| {
                 matches!(
                     w.as_str(),
@@ -3182,63 +3254,54 @@ pub(crate) fn plain_words(
                 && !peeled[0].starts_with('-')
                 && (first_is_arch || !had_leading_flag)
             {
-                peeled = peeled[1..].to_vec();
-                let (p2, st2) = peel_launcher(
-                    &{
-                        let mut tmp = Vec::with_capacity(1 + peeled.len());
-                        tmp.push("setarch".to_string());
-                        tmp.extend(peeled);
-                        tmp
-                    },
-                    "",
-                    &[],
-                    0,
-                );
-                if st2 {
-                    return Ok(ws);
+                // The arch word stands where `setarch` stood: `peel_launcher_at` never reads
+                // the first word, so peeling `peeled[1..]` behind a `setarch` head is the same.
+                match peel_launcher_at(peeled, "", &[], 0) {
+                    Some(i) => sstart += i,
+                    None => return Ok(ws.to_vec()),
                 }
-                peeled = p2;
             }
-            ws = peeled;
+            off += sstart;
         } else if let Some(op_flags) = wrapper_operands(&head) {
-            let (peeled, stopped) =
-                peel_wrapper_with_assigns(&ws, op_flags, head == "env", assigns.as_deref_mut())?;
-            if stopped {
-                return Ok(ws);
+            match peel_wrapper_at(ws, op_flags, head == "env", assigns.as_deref_mut())? {
+                Peeled::Suffix(i) => off += i,
+                Peeled::Owned(v) => {
+                    buf = v;
+                    off = 0;
+                }
+                Peeled::Stopped => return Ok(ws.to_vec()),
             }
-            ws = peeled;
         } else if is_wrapper_word(&head) {
-            let (peeled, stopped) = peel_wrapper_word(&ws, &head, extended);
-            if stopped {
-                return Ok(ws);
+            match peel_wrapper_word_at(ws, &head, extended) {
+                Some(i) => off += i,
+                None => return Ok(ws.to_vec()),
             }
-            ws = peeled;
         } else if extended
             && (mode != PeelMode::Receipt || is_receipt_launcher(&head))
             && launcher_spec(&head).is_some()
         {
             let (short_arg, long_arg, positional) = launcher_spec(&head).unwrap_or(("", &[], 0));
-            let (peeled, stopped) = peel_launcher(&ws, short_arg, long_arg, positional);
-            if stopped {
-                return Ok(ws);
+            match peel_launcher_at(ws, short_arg, long_arg, positional) {
+                Some(i) => off += i,
+                None => return Ok(ws.to_vec()),
             }
-            ws = peeled;
         } else if extended && is_keyword(&head) {
-            ws = ws[1..].to_vec();
+            off += 1;
         } else if extended && head == "case" {
-            ws = ws[3.min(ws.len())..].to_vec();
+            off += 3.min(ws.len());
         } else if extended && head == "coproc" {
             if ws
                 .get(2)
                 .is_some_and(|w| w.starts_with('{') || w.starts_with('('))
             {
-                ws = ws[2..].to_vec();
+                off += 2;
             } else {
-                ws = ws[1..].to_vec();
+                off += 1;
             }
         } else if extended && head == "function" && ws.len() > 1 {
             if let Some(peeled) = peel_glued_func_subshell(&ws[1..]) {
-                ws = peeled;
+                buf = peeled;
+                off = 0;
             } else {
                 let mut drop = 2usize;
                 if (ws[1].ends_with('(')
@@ -3257,17 +3320,18 @@ pub(crate) fn plain_words(
                 {
                     drop = 4;
                 }
-                ws = ws[drop.min(ws.len())..].to_vec();
+                off += drop.min(ws.len());
             }
-        } else if extended && peel_glued_func_subshell(&ws).is_some() {
-            ws = peel_glued_func_subshell(&ws).unwrap_or_default();
+        } else if let Some(peeled) = extended.then(|| peel_glued_func_subshell(ws)).flatten() {
+            buf = peeled;
+            off = 0;
         } else if extended
             && is_bash_func_name(&first)
             && ws
                 .get(1)
                 .is_some_and(|w| matches!(w.as_str(), "()" | "(){" | "()("))
         {
-            ws = ws[2..].to_vec();
+            off += 2;
         } else if extended
             && is_bash_func_name(&first)
             && ws.get(1).map(String::as_str) == Some("(")
@@ -3275,27 +3339,27 @@ pub(crate) fn plain_words(
                 .get(2)
                 .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
         {
-            ws = ws[3..].to_vec();
+            off += 3;
         } else if extended
             && first.strip_suffix('(').is_some_and(is_bash_func_name)
             && ws
                 .get(1)
                 .is_some_and(|w| matches!(w.as_str(), ")" | "){" | ")("))
         {
-            ws = ws[2..].to_vec();
+            off += 2;
         } else if extended
             && (is_func_brace_head(&first)
                 || (first.len() > 1
                     && first.ends_with(')')
                     && (first.ends_with("()") || !first.contains('('))))
         {
-            ws = ws[1..].to_vec();
+            off += 1;
         } else {
-            return Ok(ws);
+            return Ok(ws.to_vec());
         }
     }
 
-    Ok(ws)
+    Ok(Vec::new())
 }
 
 /// Fallible port of `_command_words` (`L2078–2097`) returning `Result<(assigns, words), String>`.
@@ -3966,5 +4030,41 @@ mod tests {
             coarse_writes("echo hi > 'a.txt' 2>&1 >> /tmp/b"),
             vec!["a.txt", "/tmp/b"]
         );
+    }
+
+    /// AR-26: peeling N stacked prefix words is linear. Each peel used to clone the whole
+    /// remaining word list, so 20 000 prefixes took seconds; the peeled words are unchanged.
+    #[test]
+    fn stacked_prefix_peeling_is_linear_and_keeps_its_result() {
+        let budget =
+            std::time::Duration::from_millis(if cfg!(debug_assertions) { 5000 } else { 500 });
+        let cycles: [&[&str]; 6] = [
+            &["env"],
+            &["nohup"],
+            &["X=1"],
+            &["nice"],
+            &["env", "-u", "HOME"],
+            &["setarch", "x86_64"],
+        ];
+        let tail = ["git", "push", "--force", "origin", "main"];
+        for cycle in cycles {
+            for n in [3usize, 20_000] {
+                let mut ws: Vec<String> = Vec::with_capacity(n * cycle.len() + tail.len());
+                for _ in 0..n {
+                    ws.extend(cycle.iter().map(|s| (*s).to_string()));
+                }
+                ws.extend(tail.iter().map(|s| (*s).to_string()));
+                let t0 = std::time::Instant::now();
+                let mut assigns = Vec::new();
+                let out =
+                    plain_words(&ws, true, PeelMode::Extended, Some(&mut assigns)).expect("peel");
+                let took = t0.elapsed();
+                assert_eq!(out, tail, "{cycle:?} x {n}: wrong peeled words");
+                if cycle == ["X=1"] {
+                    assert_eq!(assigns.len(), n, "{cycle:?} x {n}: assignments lost");
+                }
+                assert!(took < budget, "{cycle:?} x {n} took {took:?}");
+            }
+        }
     }
 }

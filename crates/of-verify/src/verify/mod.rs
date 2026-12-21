@@ -61,6 +61,36 @@ pub const EXECUTABLE_NC_TOOLS: &[&str] = &[
 ];
 const PROSE_SUFFIXES: &[&str] = &[".md", ".markdown", ".rst", ".txt", ".adoc", ".org"];
 
+/// `.txt` is the one prose suffix code also wears: dependency and build manifests
+/// (requirements*.txt, constraints*.txt, CMakeLists.txt) and test oracles (tests/golden.txt). For
+/// the report-only check a `.txt` path is prose only inside a documentation directory, never a
+/// manifest, and never under the tests globs (AR-06, #811). Mirrors verify.py `_is_report_prose`.
+fn is_report_prose(path: &str) -> bool {
+    static DOC_DIR: OnceLock<Regex> = OnceLock::new();
+    static TXT_MANIFEST: OnceLock<Regex> = OnceLock::new();
+    if is_test_path(path) {
+        return false;
+    }
+    let low = path.to_ascii_lowercase();
+    let ext = Path::new(&low)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    if !PROSE_SUFFIXES.contains(&ext.as_str()) {
+        return false;
+    }
+    if ext != ".txt" {
+        return true;
+    }
+    let doc_dir = DOC_DIR.get_or_init(|| Regex::new(r"(^|/)docs?/").expect("regex"));
+    let manifest = TXT_MANIFEST.get_or_init(|| {
+        Regex::new(r"^(requirements[^/]*|constraints[^/]*|cmakelists)\.txt$").expect("regex")
+    });
+    let name = low.rsplit('/').next().unwrap_or(&low);
+    doc_dir.is_match(&low) && !manifest.is_match(name)
+}
+
 fn crit_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -306,6 +336,26 @@ fn criterion_family(token: &str) -> &str {
     }
 }
 
+/// #811 AR-31: a counted family written with a letter or decimal suffix or in another case
+/// (`AC-1a`, `AC-2.1`, `ac-3`). The extractor counts none of them and `crit_shaped_re` misses them,
+/// so they are flagged here, never counted. A `.` continues an id only when a digit follows it.
+/// A lower- or mixed-case token counts only first on its line, after an optional list marker or
+/// table pipe (`- ac-3: …`, `| ac-3 |`); in prose it is a slug or a run id (`fr-747853`).
+fn odd_criterion_shape_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b((?:[A-Za-z][A-Za-z0-9]*-\d+)|(?:[A-Za-z]{2,}\d+))((?:[A-Za-z][A-Za-z0-9]*|\.\d+)*)",
+        )
+        .expect("regex")
+    })
+}
+
+fn criterion_lead_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[ \t]*(?:[-*|]|\d+\.)?[ \t]*").expect("regex"))
+}
+
 fn hidden_criterion_ids(content: &str, counted: &BTreeSet<String>) -> BTreeMap<String, usize> {
     let prefixes: HashSet<&str> = counted.iter().map(|c| criterion_family(c)).collect();
     let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
@@ -318,6 +368,22 @@ fn hidden_criterion_ids(content: &str, counted: &BTreeSet<String>) -> BTreeMap<S
             }
             if prefixes.contains(criterion_family(tok)) {
                 hidden.entry(tok.to_string()).or_insert(ln);
+            }
+        }
+        let lead = criterion_lead_re().find(line).map_or(0, |m| m.end());
+        for caps in odd_criterion_shape_re().captures_iter(line) {
+            let base = &caps[1];
+            let suffix = &caps[2];
+            let tok = format!("{base}{suffix}");
+            let upper = base.to_ascii_uppercase();
+            if counted.contains(&tok) || (suffix.is_empty() && counted.contains(&upper)) {
+                continue;
+            }
+            if base != upper && caps.get(0).map_or(0, |m| m.start()) != lead {
+                continue;
+            }
+            if prefixes.contains(criterion_family(&upper)) {
+                hidden.entry(tok).or_insert(ln);
             }
         }
     }
@@ -1212,7 +1278,9 @@ fn production_changes(ctx: &VerifyCtx, base: &str, head: &str) -> Result<Vec<Str
         );
     }
     let range = format!("{base}..{head}");
-    let (code, out_b, _) = ctx.git_bytes(&["diff", "--name-only", "-z", &range], 20);
+    // --no-renames: `git mv app.py app.txt` lists app.py too, so a rename cannot hide code (AR-06).
+    let (code, out_b, _) =
+        ctx.git_bytes(&["diff", "--name-only", "--no-renames", "-z", &range], 20);
     if code != 0 {
         return Err(
             "cannot diff base_sha..head_sha, so the class claim cannot be measured".to_string(),
@@ -1222,14 +1290,7 @@ fn production_changes(ctx: &VerifyCtx, base: &str, head: &str) -> Result<Vec<Str
     let prod: Vec<String> = out
         .split('\0')
         .filter(|p| !p.is_empty())
-        .filter(|p| {
-            let ext = Path::new(p)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                .unwrap_or_default();
-            !PROSE_SUFFIXES.contains(&ext.as_str())
-        })
+        .filter(|p| !is_report_prose(p))
         .map(|s| s.to_string())
         .collect();
     Ok(prod)
@@ -2074,6 +2135,13 @@ fn check_symbol_on_base(ctx: &VerifyCtx, symbol: Option<&str>, base: Option<&str
     Vec::new()
 }
 
+/// `s` stripped as Python's `str.strip()` strips: Unicode whitespace plus the information
+/// separators U+001C..U+001F, which `str.isspace` counts and `char::is_whitespace` does not
+/// (AR-34, #811). Mirrors verify.py `check_intent`'s `.strip()`.
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
 fn check_intent(m: &Value, is_mut: bool) -> Vec<String> {
     if !is_mut {
         return Vec::new();
@@ -2085,7 +2153,7 @@ fn check_intent(m: &Value, is_mut: bool) -> Vec<String> {
             !intent
                 .and_then(|o| o.get(*k))
                 .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
+                .map(|s| !py_strip(s).is_empty())
                 .unwrap_or(false)
         })
         .collect();
@@ -3578,10 +3646,16 @@ pub struct AutoNcArgs {
 
 fn is_doc_only_path(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    // `.txt` is also worn by dependency and build manifests (requirements*.txt, constraints*.txt,
+    // CMakeLists.txt): it is doc-only on the report-only rule's terms (AR-06), so a PR that edits
+    // one is not skipped as docs (AR-30, #811). Test paths never reach here.
+    if fname.ends_with(".txt") && fname != "license.txt" {
+        return is_report_prose(path);
+    }
     if low.starts_with("docs/") || low.starts_with("changelog.d/") {
         return true;
     }
-    let fname = low.rsplit('/').next().unwrap_or(&low);
     if matches!(
         fname,
         "license"
@@ -3602,11 +3676,7 @@ fn is_doc_only_path(path: &str) -> bool {
     )
 }
 
-fn resolve_auto_nc_commit(
-    ctx: &mut VerifyCtx,
-    spec: &str,
-    allow_origin_fallback: bool,
-) -> Result<String, String> {
+fn resolve_auto_nc_commit(ctx: &mut VerifyCtx, spec: &str) -> Result<String, String> {
     if spec.trim().is_empty() || spec.starts_with('-') || spec.contains('\0') {
         return Err(format!("invalid git ref {spec:?}"));
     }
@@ -3618,17 +3688,55 @@ fn resolve_auto_nc_commit(
             return Ok(sha);
         }
     }
-    if allow_origin_fallback && !spec.starts_with("refs/") && !spec.starts_with("origin/") {
-        let orig_q = format!("refs/remotes/origin/{spec}^{{commit}}");
-        let (orc, oout) = ctx.git_str(&["rev-parse", "--verify", &orig_q], 10);
-        if orc == 0 {
-            let sha = oout.trim().to_string();
-            if is_hex40(&sha) {
-                return Ok(sha);
-            }
+    Err(format!("cannot resolve commit for ref {spec:?}"))
+}
+
+/// Resolve the `--auto-nc` base by exact name only (AR-03). `git rev-parse origin/main` takes
+/// `refs/tags/origin/main` or `refs/heads/origin/main` before `refs/remotes/origin/main`, so a
+/// planted ref at HEAD made base == head and a tautological test a clean skip. Accepted: a full
+/// commit id; an exact `refs/...` name; otherwise the remote-tracking branch through
+/// `normalize_base_ref` (as the ancestry check reads it), then, for a name not spelled
+/// `origin/...`, the exact local branch `refs/heads/<name>` (a repo with no remote). A short
+/// name never reaches `rev-parse`.
+fn resolve_auto_nc_base(ctx: &mut VerifyCtx, spec: &str) -> Result<String, String> {
+    if spec.trim().is_empty() || spec.starts_with('-') || spec.contains('\0') {
+        return Err(format!("invalid git ref {spec:?}"));
+    }
+    let (full_ref, _) = normalize_base_ref(spec);
+    let mut candidates = vec![full_ref];
+    if !spec.starts_with("refs/") && !spec.starts_with("origin/") && !is_full_hex_id(spec) {
+        candidates.push(format!("refs/heads/{spec}"));
+    }
+    for name in candidates {
+        let exact = if name.starts_with("refs/remotes/") || is_full_hex_id(&name) {
+            ctx.anchor_commit(&name).0
+        } else {
+            exact_ref_commit(ctx, &name)
+        };
+        if let Some(sha) = exact {
+            return Ok(sha);
         }
     }
     Err(format!("cannot resolve commit for ref {spec:?}"))
+}
+
+fn is_full_hex_id(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The commit an exact, full `refs/...` name points at (peeling a tag), or `None`.
+fn exact_ref_commit(ctx: &VerifyCtx, name: &str) -> Option<String> {
+    if !name.starts_with("refs/") || name.contains('\0') || name.contains('\n') {
+        return None;
+    }
+    let (rc, out) = ctx.git_str(&["show-ref", "--verify", "--hash", "--", name], 10);
+    let oid = out.trim();
+    if rc != 0 || !is_full_hex_id(oid) {
+        return None;
+    }
+    let (prc, pout) = ctx.git_str(&["rev-parse", "--verify", &format!("{oid}^{{commit}}")], 10);
+    let sha = pout.trim().to_string();
+    (prc == 0 && is_full_hex_id(&sha)).then_some(sha)
 }
 
 pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
@@ -3672,11 +3780,11 @@ pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
     } else {
         args.head.trim()
     };
-    let head_sha = match resolve_auto_nc_commit(&mut ctx, head_spec, false) {
+    let head_sha = match resolve_auto_nc_commit(&mut ctx, head_spec) {
         Ok(s) => s,
         Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
     };
-    let base_commit = match resolve_auto_nc_commit(&mut ctx, args.base.trim(), true) {
+    let base_commit = match resolve_auto_nc_base(&mut ctx, args.base.trim()) {
         Ok(s) => s,
         Err(e) => return (2, json!({"ok": false, "status": "error", "error": e})),
     };
@@ -3898,6 +4006,25 @@ pub fn run_auto_nc(args: &AutoNcArgs) -> (i32, Value) {
     (code, payload)
 }
 
+/// The last line `verify --auto-nc` prints. A `skipped_*` status exits 0 but ran no control, so
+/// it says SKIPPED with its reason, never OK (AR-30, #811).
+fn auto_nc_verdict(code: i32, payload: &Value) -> String {
+    if code != 0 {
+        return "verify --auto-nc: FAILED — negative control did not prove the change".to_string();
+    }
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ok");
+    match status.strip_prefix("skipped_") {
+        Some(reason) => format!(
+            "verify --auto-nc: SKIPPED ({}): no control was executed",
+            reason.replace('_', " ")
+        ),
+        None => format!("verify --auto-nc: OK ({status})"),
+    }
+}
+
 fn run_auto_nc_cli(raw: &[OsString]) -> i32 {
     let mut args = AutoNcArgs {
         head: "HEAD".to_string(),
@@ -3985,13 +4112,9 @@ fn run_auto_nc_cli(raw: &[OsString]) -> i32 {
         }
     }
     if code == 0 {
-        let status = payload
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("ok");
-        println!("verify --auto-nc: OK ({status})");
+        println!("{}", auto_nc_verdict(code, &payload));
     } else {
-        eprintln!("verify --auto-nc: FAILED — negative control did not prove the change");
+        eprintln!("{}", auto_nc_verdict(code, &payload));
     }
     code
 }
@@ -4051,6 +4174,109 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar31_suffixed_and_lower_case_ids_are_flagged_not_counted() {
+        let text = "frozen\n- AC-1: sum\n- AC-1a: two\n- AC-1b: three\n- AC-2.1: none\n\
+                    - AC-2.2: nan\n- ac-3: total\n| Ac-4 | t |\n";
+        let counted = extract_criterion_ids(text).expect("ids");
+        let want: BTreeSet<String> = ["AC-1", "AC-2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(counted, want, "the extractor's blind spot has changed");
+        let hidden: Vec<String> = hidden_criterion_ids(text, &counted).into_keys().collect();
+        assert_eq!(
+            hidden,
+            ["AC-1a", "AC-1b", "AC-2.1", "AC-2.2", "Ac-4", "ac-3"],
+            "{hidden:?}"
+        );
+        // A sentence end, a case-only spelling of a counted id, and prose stay unflagged.
+        let prose = "# Contract ac-747853\n- AC-1: sum\n- AC-2: unlike AC-1, branch ac-12-fix.\n\
+                     Read ac-2. Then sha256, utf-8, RFC-7519.\n";
+        let counted = extract_criterion_ids(prose).expect("ids");
+        assert!(hidden_criterion_ids(prose, &counted).is_empty());
+    }
+
+    #[test]
+    fn ar34_an_intent_of_information_separators_is_empty() {
+        // Python's str.strip() removes U+001C..U+001F; `trim()` did not, so the engines disagreed.
+        for blank in ["\u{1c}", "\u{1f}", " \u{1d}\t", "   ", "\t\n", "\u{85}"] {
+            let m = json!({"intent": {"goal": blank, "ruled_out": "r", "why": "w"}});
+            let errs = check_intent(&m, true);
+            assert_eq!(errs.len(), 1, "{blank:?}: {errs:?}");
+            assert!(errs[0].contains("'goal'"), "{errs:?}");
+        }
+        let zero_width = json!({"intent": {"goal": "\u{200b}", "ruled_out": "r", "why": "w"}});
+        assert!(
+            check_intent(&zero_width, true).is_empty(),
+            "U+200B is not whitespace to either engine"
+        );
+    }
+
+    #[test]
+    fn ar30_auto_nc_counts_txt_manifests_as_production() {
+        for code in [
+            "requirements.txt",
+            "requirements-dev.txt",
+            "constraints.txt",
+            "CMakeLists.txt",
+            "src/CMakeLists.txt",
+            "docs/requirements.txt",
+            "notes.txt",
+        ] {
+            assert!(!is_doc_only_path(code), "{code} must count as production");
+        }
+        for doc in [
+            "docs/notes.txt",
+            "LICENSE.txt",
+            "README.md",
+            "docs/guide.md",
+            "logo.png",
+        ] {
+            assert!(is_doc_only_path(doc), "{doc} stays doc-only");
+        }
+    }
+
+    #[test]
+    fn ar30_a_skipped_auto_nc_says_no_control_ran() {
+        let skipped = json!({"ok": true, "status": "skipped_no_production_diff"});
+        assert_eq!(
+            auto_nc_verdict(0, &skipped),
+            "verify --auto-nc: SKIPPED (no production diff): no control was executed"
+        );
+        let killed = json!({"ok": true, "status": "ok"});
+        assert_eq!(auto_nc_verdict(0, &killed), "verify --auto-nc: OK (ok)");
+        assert_eq!(
+            auto_nc_verdict(2, &json!({"ok": false, "status": "failed"})),
+            "verify --auto-nc: FAILED — negative control did not prove the change"
+        );
+    }
+
+    #[test]
+    fn ar06_report_prose_excludes_code_wearing_a_txt_suffix() {
+        for code in [
+            "requirements.txt",
+            "requirements-dev.txt",
+            "constraints.txt",
+            "CMakeLists.txt",
+            "src/CMakeLists.txt",
+            "docs/requirements.txt",
+            "tests/golden.txt",
+            "tests/README.md",
+            "notes.txt",
+            "app.py",
+            "src/docs/parser.py",
+        ] {
+            assert!(!is_report_prose(code), "{code} must count as code");
+        }
+        for prose in [
+            "docs/reports/u/findings.txt",
+            "doc/notes.TXT",
+            "docs/report.md",
+            "src/notes.md",
+            "README.rst",
+        ] {
+            assert!(is_report_prose(prose), "{prose} must count as prose");
+        }
+    }
 
     #[test]
     fn w3_11_engine_binary_drift_fails_closed_when_none() {
@@ -4330,6 +4556,104 @@ mod tests {
             val_taut["fatal"].to_string().contains("TAUTOLOGICAL"),
             "expected TAUTOLOGICAL refusal: {val_taut}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_nc_base_is_not_hijacked_by_a_ref_named_like_the_remote_branch() {
+        // AR-03 (#811): `git rev-parse origin/main` prefers refs/tags/origin/main and
+        // refs/heads/origin/main over refs/remotes/origin/main, so a planted ref at HEAD made
+        // base == head and a tautological test passed as `skipped_empty_diff`.
+        use std::process::Command;
+        let py_bin = if Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("of-auto-nc-ref-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "buggy base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &base_sha]);
+        fs::write(
+            dir.join("src/calc.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .expect("write");
+        fs::write(
+            dir.join("tests/test_calc.py"),
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_tautological(self):\n        self.assertEqual(1 + 1, 2)\n\nif __name__ == '__main__':\n    unittest.main()\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "fix with a tautological test"]);
+        let cmd = format!("{py_bin} tests/test_calc.py");
+        let run = |base: &str| {
+            run_auto_nc(&AutoNcArgs {
+                base: base.to_string(),
+                head: "HEAD".to_string(),
+                test_cmd: cmd.clone(),
+                paths: Vec::new(),
+                git_dir: Some(dir.to_string_lossy().into_owned()),
+                json: true,
+            })
+        };
+        let assert_tautological = |label: &str, (rc, val): (i32, Value)| {
+            assert_eq!(rc, 2, "{label}: tautological test must fail closed: {val}");
+            assert!(
+                val["fatal"].to_string().contains("TAUTOLOGICAL"),
+                "{label}: expected TAUTOLOGICAL refusal: {val}"
+            );
+            assert_eq!(val["base_sha"], json!(base_sha), "{label}");
+        };
+
+        // Control: no planted ref.
+        assert_tautological("plain", run("origin/main"));
+        // The local branch `main` is HEAD here; the remote-tracking branch is the base.
+        assert_tautological("main", run("main"));
+        git(&["tag", "origin/main", "HEAD"]);
+        assert_tautological("tag", run("origin/main"));
+        assert_tautological("tag, short name", run("main"));
+        git(&["tag", "-d", "origin/main"]);
+        git(&["branch", "origin/main", "HEAD"]);
+        assert_tautological("branch", run("origin/main"));
+        assert_tautological("full ref", run("refs/remotes/origin/main"));
 
         let _ = fs::remove_dir_all(&dir);
     }

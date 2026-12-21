@@ -677,7 +677,199 @@ fn compare_single_cell(bcell: &str, acell: &str, default_dir: Direction) -> Opti
     None
 }
 
+/// How `after_text` lowers `before_text` (same-key constraints lines), or None: a measure that
+/// got weaker, else a tolerance that was exactly 0 and is now not (#811 AR-10).
 pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
+    let (detail, before, after) = version_lowering(before_text, after_text);
+    if detail.is_some() {
+        return detail;
+    }
+    value_lowering(&before, &after)
+        .or_else(|| zero_raised(&before, &after))
+        .or_else(|| comparator_carve_out(&before, &after))
+}
+
+/// A lower number written after a comparator on a one-cell line (`coverage 80` ->
+/// `coverage 80 (>= 60 on legacy)`): the word after the new number reads as its unit, so the
+/// measure comparison, which looks inside one unit at a time, never sets it beside the floor it
+/// undercuts. The same scan as `floor_guard.py` `_value_lowering` runs over `_comparator_numbers`
+/// (#811 AR-112).
+fn comparator_carve_out(before_text: &str, after_text: &str) -> Option<String> {
+    let b_cells = cells(before_text);
+    let a_cells = cells(after_text);
+    if b_cells.len() != 1 || a_cells.len() != 1 {
+        return None;
+    }
+    let before = numbers(&b_cells[0]);
+    let a_meas = parse_measures(&a_cells[0], Direction::Floor);
+    let gone = before
+        .iter()
+        .filter(|v| !a_meas.iter().any(|m| m.raw_val == **v))
+        .count();
+    let fresh = a_meas
+        .iter()
+        .filter(|m| !before.contains(&m.raw_val))
+        .count();
+    // Numbers that moved one for one were compared as a restatement, as the reference does.
+    if fresh == 0 || (gone != 0 && gone == fresh) {
+        return None;
+    }
+    for old in &before {
+        for new in &a_meas {
+            if new.has_comparator && !before.contains(&new.raw_val) && new.raw_val < *old {
+                return Some(format!("{} -> {}", fmt_g(*old), fmt_g(new.raw_val)));
+            }
+        }
+    }
+    None
+}
+
+/// A dotted token: `3.11`, `8.30.1`. Read as a decimal, `8.30.1` was 8.3 (#811 AR-36).
+fn dotted_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[0-9]+(?:\.[0-9]+)+").expect("regex"))
+}
+
+/// The dotted tokens of a folded line, outside dates, issue refs and upper-case row ids.
+fn dotted_tokens(folded: &str) -> Vec<(usize, usize, &str)> {
+    let skip: Vec<(usize, usize)> = not_a_threshold_re()
+        .find_iter(folded)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    dotted_re()
+        .find_iter(folded)
+        .filter(|m| !skip.iter().any(|&(s, e)| s < m.end() && m.start() < e))
+        .map(|m| (m.start(), m.end(), m.as_str()))
+        .collect()
+}
+
+/// Two runs of ASCII digits compared as unbounded integers.
+fn cmp_digits(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Two dotted tokens compared component by component (`8.10.0` > `8.9.1`).
+fn cmp_parts(a: &str, b: &str) -> std::cmp::Ordering {
+    let (pa, pb): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
+    for (x, y) in pa.iter().zip(pb.iter()) {
+        let ord = cmp_digits(x, y);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    pa.len().cmp(&pb.len())
+}
+
+/// `(detail, before, after)` for dotted versions, as `floor_guard.py` `_version_lowering`
+/// (#811 AR-36): three or more components is a version, compared component-wise, and blanked out
+/// of the returned texts when none went down; a two-component token whose decimal and component
+/// orders disagree (`3.9` against `3.11`) is flagged as ambiguous rather than guessed.
+fn version_lowering(before_text: &str, after_text: &str) -> (Option<String>, String, String) {
+    let (b_fold, a_fold) = (normalize_text(before_text), normalize_text(after_text));
+    let (b_tok, a_tok) = (dotted_tokens(&b_fold), dotted_tokens(&a_fold));
+    let b_ver: Vec<_> = b_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() >= 2)
+        .collect();
+    let a_ver: Vec<_> = a_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() >= 2)
+        .collect();
+    let unchanged = (before_text.to_string(), after_text.to_string());
+    if b_ver.len() == a_ver.len() {
+        for (old, new) in b_ver.iter().zip(a_ver.iter()) {
+            if cmp_parts(new.2, old.2) == std::cmp::Ordering::Less {
+                return (
+                    Some(format!("{} -> {}", old.2, new.2)),
+                    unchanged.0,
+                    unchanged.1,
+                );
+            }
+        }
+    }
+    let b_dec: Vec<&str> = b_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() == 1)
+        .map(|t| t.2)
+        .collect();
+    let a_dec: Vec<&str> = a_tok
+        .iter()
+        .filter(|t| t.2.matches('.').count() == 1)
+        .map(|t| t.2)
+        .collect();
+    if b_dec.len() == a_dec.len() {
+        for (old, new) in b_dec.iter().zip(a_dec.iter()) {
+            let (Ok(ov), Ok(nv)) = (old.parse::<f64>(), new.parse::<f64>()) else {
+                continue;
+            };
+            let by_value = nv.partial_cmp(&ov).unwrap_or(std::cmp::Ordering::Equal);
+            if by_value != cmp_parts(new, old) {
+                return (
+                    Some(format!(
+                        "{old} -> {new}: a version or a decimal, the order is ambiguous"
+                    )),
+                    unchanged.0,
+                    unchanged.1,
+                );
+            }
+        }
+    }
+    if !b_ver.is_empty() && b_ver.len() == a_ver.len() {
+        let blank = |folded: &str, spans: &[&(usize, usize, &str)]| {
+            let mut out = folded.to_string();
+            for &&(start, end, _) in spans.iter().rev() {
+                out.replace_range(start..end, " ");
+            }
+            out
+        };
+        return (None, blank(&b_fold, &b_ver), blank(&a_fold, &a_ver));
+    }
+    (None, unchanged.0, unchanged.1)
+}
+
+/// A floor cue: the number is a minimum. The same pattern as `floor_guard.py` `_FLOOR_CUE`.
+fn floor_cue_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)>=|≥|\b(?:min|minimum|at\s+least|floor|lower\s+bound|no\s+(?:less|lower|fewer)\s+than)\b",
+        )
+        .expect("regex")
+    })
+}
+
+/// A number that was exactly 0 and is now not (`0 failures` -> `9 failures`), outside a floor
+/// cue, cell by cell: no number went down, so the measure comparison is silent (#811 AR-10).
+fn zero_raised(before_text: &str, after_text: &str) -> Option<String> {
+    let b_cells = cells(before_text);
+    let a_cells = cells(after_text);
+    for (i, bcell) in b_cells.iter().enumerate() {
+        let acell = a_cells.get(i).map(|s| s.as_str()).unwrap_or("");
+        let (b_folded, a_folded) = (normalize_text(bcell), normalize_text(acell));
+        if floor_cue_re().is_match(&b_folded) || floor_cue_re().is_match(&a_folded) {
+            continue;
+        }
+        let before = numbers(&b_folded);
+        let after = numbers(&a_folded);
+        let zeros = |v: &[f64]| v.iter().filter(|x| **x == 0.0).count();
+        if zeros(&after) >= zeros(&before) {
+            continue;
+        }
+        let mut fresh = after.clone();
+        for value in &before {
+            if let Some(pos) = fresh.iter().position(|x| x == value) {
+                fresh.remove(pos);
+            }
+        }
+        if let Some(raised) = fresh.iter().find(|x| **x != 0.0) {
+            return Some(format!("0 -> {}", fmt_g(*raised)));
+        }
+    }
+    None
+}
+
+fn value_lowering(before_text: &str, after_text: &str) -> Option<String> {
     let b_cells = cells(before_text);
     let a_cells = cells(after_text);
 
@@ -730,6 +922,38 @@ pub fn lowering(before_text: &str, after_text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar36_dotted_versions_compare_by_component() {
+        let low = |b: &str, a: &str| lowering(b, a);
+        assert_eq!(
+            low("- S1: pinned 8.30.1", "- S1: pinned 8.4.0").as_deref(),
+            Some("8.30.1 -> 8.4.0")
+        );
+        assert_eq!(
+            low("- S1: pinned 8.30.1", "- S1: pinned 8.9.1").as_deref(),
+            Some("8.30.1 -> 8.9.1")
+        );
+        assert_eq!(low("- S2: pinned 8.9.1", "- S2: pinned 8.10.0"), None);
+        assert_eq!(low("- S2: pinned 8.9.1", "- S2: pinned 9.0.0"), None);
+        assert_eq!(
+            low("- S3: python >= 3.11", "- S3: python >= 3.9").as_deref(),
+            Some("3.11 -> 3.9: a version or a decimal, the order is ambiguous")
+        );
+        assert_eq!(
+            low("- S4: python >= 3.9", "- S4: python >= 3.10").as_deref(),
+            Some("3.9 -> 3.10: a version or a decimal, the order is ambiguous")
+        );
+        assert_eq!(
+            low("- S5: score >= 1.0", "- S5: score >= 0.9").as_deref(),
+            Some("1 -> 0.9")
+        );
+        assert_eq!(low("- S5: score >= 1.0", "- S5: score >= 1.5"), None);
+        assert_eq!(
+            cmp_digits("00099999999999999999999", "100000000000000000000"),
+            std::cmp::Ordering::Less
+        );
+    }
 
     #[test]
     fn fullwidth_pipes_normalize_across_cells_row_key_and_shape_key() {
@@ -791,6 +1015,46 @@ mod tests {
             lowering("latency <= 500µs", "latency <= 1ms").as_deref(),
             Some("500μs -> 1ms")
         );
+    }
+
+    #[test]
+    fn a_zero_tolerance_raised_is_flagged_and_a_raised_zero_floor_is_not() {
+        for (before, after, want) in [
+            (
+                "| D8 | eval | false-done 0, skipped 0 | x |",
+                "| D8 | eval | false-done 3, skipped 0 | x |",
+                "0 -> 3",
+            ),
+            ("- D4: 0 unwaived leaks", "- D4: 5 unwaived leaks", "0 -> 5"),
+            (
+                "| D1 | tests | (0 failures, 0 errors) | x |",
+                "| D1 | tests | (9 failures, 0 errors) | x |",
+                "0 -> 9",
+            ),
+            (
+                "| C8 | t | exit 0 | x |",
+                "| C8 | t | exit 1 | x |",
+                "0 -> 1",
+            ),
+        ] {
+            assert_eq!(
+                lowering(before, after).as_deref(),
+                Some(want),
+                "{before:?} -> {after:?}"
+            );
+        }
+        assert_eq!(
+            lowering("| C | cov | >= 0% | x |", "| C | cov | >= 80% | x |"),
+            None
+        );
+        assert_eq!(
+            lowering(
+                "| C | cov | at least 0 | x |",
+                "| C | cov | at least 5 | x |"
+            ),
+            None
+        );
+        assert_eq!(lowering("- D4: 0 leaks", "- D4: 0 leaks (3 scans)"), None);
     }
 
     #[test]
@@ -865,5 +1129,34 @@ mod tests {
             "- D9: the human froze 85% against an UNMEASURED dimension (3 modules)"
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_lower_number_after_a_comparator_undercuts_the_floor_beside_it() {
+        assert_eq!(
+            lowering("- N08: coverage 80", "- N08: coverage 80 (>= 60 on legacy)").as_deref(),
+            Some("80 -> 60")
+        );
+        assert_eq!(
+            lowering(
+                "- N12: coverage >= 80",
+                "- N12: coverage >= 80, >= 60 legacy"
+            )
+            .as_deref(),
+            Some("80 -> 60")
+        );
+        // A reworded line and a raised floor stay silent.
+        assert_eq!(
+            lowering("- N08: coverage 80", "- N08: line coverage 80"),
+            None
+        );
+        assert_eq!(
+            lowering("- N08: coverage >= 80", "- N08: coverage >= 85"),
+            None
+        );
+        assert_eq!(
+            lowering("- N08: coverage 80", "- N08: coverage 80 (>= 90 on core)"),
+            None
+        );
     }
 }

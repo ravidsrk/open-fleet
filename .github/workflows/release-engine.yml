@@ -10,7 +10,103 @@ permissions:
   contents: read
 
 jobs:
+  guard:
+    # #811 AR-25: this workflow published the engine binary, the Homebrew formula and the npm
+    # packages from ANY `engine-v*` tag (lightweight, off main, before CI) with none of the guards
+    # release.yml and publish-dist.yml carry. Every other job needs this one. Same limit as the
+    # siblings: on a tag push GitHub runs the tagged commit's copy of this file, so these steps
+    # stop accidents and other writers' runs, not a writer who also edits this file; that is the
+    # tag ruleset's job (docs/ops.md#publishing-releases).
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Only the release maintainer publishes
+        # As release.yml and publish-dist.yml: the account that pushed or dispatched AND the one
+        # that started this attempt (a re-run's triggering_actor) must both be the owner.
+        env:
+          RELEASE_MAINTAINER: ${{ github.repository_owner }}
+          RUN_ACTOR: ${{ github.actor }}
+          RUN_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_MAINTAINER" ] || [ "$RUN_ACTOR" != "$RELEASE_MAINTAINER" ] \
+             || [ "$RUN_TRIGGERING_ACTOR" != "$RELEASE_MAINTAINER" ]; then
+            echo "::error::only the release maintainer '$RELEASE_MAINTAINER' publishes; this run is by '$RUN_ACTOR' (attempt by '$RUN_TRIGGERING_ACTOR'), see docs/ops.md#publishing-releases"
+            exit 1
+          fi
+          echo "release maintainer '$RELEASE_MAINTAINER' started this run"
+      - name: The tag is a release version, checked before anything fetches it
+        # Only engine-vMAJOR.MINOR.PATCH passes, and the raw value is never echoed back (a newline
+        # in it would start a workflow command). A dispatch from a branch fails here: engine
+        # releases run from a tag only.
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^engine-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '::error::not an engine release tag (engine-vMAJOR.MINOR.PATCH), so nothing was fetched: %q\n' "$TAG"
+            exit 1
+          fi
+          printf 'tag=%s\nref=refs/tags/%s\n' "$TAG" "$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tag.outputs.ref }}
+          fetch-depth: 0  # the tag object and origin/main must resolve locally
+          persist-credentials: false
+      - name: The tag is annotated, on main, at this run's commit, and names ENGINE_VERSION
+        # The other jobs check out github.sha, so it must be the tag's commit; a branch named
+        # like a tag does not pass. The version check moved up from the publish step.
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          RUN_REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$RUN_REF" != "refs/tags/$TAG" ]; then
+            printf '::error::this run is not on the tag it names: %q\n' "$RUN_REF"
+            exit 1
+          fi
+          test "$(git cat-file -t "refs/tags/$TAG")" = "tag"   # docs/ops.md: lightweight tags are refused
+          cut="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          test "$(git rev-parse HEAD)" = "$cut"                # the checkout IS the tag's commit
+          test "$(git rev-parse "$RUN_SHA^{commit}")" = "$cut" # the commit the other jobs build
+          git merge-base --is-ancestor "$cut" origin/main      # a tag off main is not a release
+          VERSION="$(tr -d ' \t\r\n' < ENGINE_VERSION)"
+          if [ "$TAG" != "engine-v$VERSION" ]; then
+            echo "::error::tag $TAG does not match ENGINE_VERSION ($VERSION)"
+            exit 1
+          fi
+          echo "engine release $TAG at $cut passed the guard"
+
+  test:
+    # The test gate: the tag push can start before the merge's own rust-engine run has finished
+    # (engine-v1.1.1 published 43 s after its merge), so the workspace tests and the parity
+    # oracles run here, at the tagged commit, before anything publishes.
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ubuntu-latest's root-owned /usr/bin/python3, as in rust-engine.yml (#750 C19 custody).
+      - name: Cargo workspace tests
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+      - name: Rust parity oracles against the release binary
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p of-cli
+          for oracle in scripts/rust_*_oracle.py; do
+            echo "::group::$oracle"
+            python3 -I "$oracle"
+            echo "::endgroup::"
+          done
+
   build:
+    needs: guard
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -96,7 +192,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/engine-v')
-    needs: build
+    needs: [guard, test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -171,14 +267,16 @@ jobs:
           fi
           ls -la dist/
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" dist/* --clobber
+            # Never --clobber (#811 AR-25): a re-pushed tag replaced published assets. An asset
+            # that already exists fails the upload; a bad release is fixed by a new version.
+            gh release upload "$TAG_NAME" dist/*
           else
             gh release create "$TAG_NAME" dist/* --title "open-fleet engine v$VERSION" --generate-notes
           fi
 
   publish-npm:
     if: startsWith(github.ref, 'refs/tags/engine-v')
-    needs: [build, publish]
+    needs: [guard, test, build, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -192,10 +290,13 @@ jobs:
       - name: Publish @open-fleet/cli and platform packages (when NPM_TOKEN is set)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret not configured; skipping npm publish cleanly."
+            # A warning on the run and in its summary, not a silent green skip (#811 AR-25).
+            echo "::warning::NPM_TOKEN secret not configured; the npm packages were NOT published for $TAG_NAME"
+            echo "- npm: NOT published for \`$TAG_NAME\` (NPM_TOKEN secret not configured)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > .npmrc

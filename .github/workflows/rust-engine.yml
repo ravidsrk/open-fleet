@@ -216,3 +216,35 @@ jobs:
           "$BIN" demo --json | grep -q '"verifier_caught_gamed_manifest": true'
           "$BIN" init --with-hooks --dry-run --json
           "$BIN" init --no-hooks --dry-run --json
+
+  rust-gates:
+    # The aggregate context for this workflow (#811 AR-21), on validate.yml's `gates` pattern. A
+    # need that fails SKIPS a plain dependent, and GitHub counts a skipped required check as
+    # success, so `needs:` alone would let a red engine merge. always() runs rust-gates whatever
+    # its needs did, cancelled runs included, and the step fails unless EVERY need succeeded —
+    # failure, cancelled and skipped all fail it. It needs every other job of this workflow; it
+    # blocks a merge only once branch protection names it (docs/ops.md#merge-gate).
+    needs: [verify, musl, cross-platform]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every needed job succeeded (a failed, cancelled or skipped need fails rust-gates)
+        # toJSON(needs) carries every job in `needs:`, so a need added later is covered without
+        # editing this step; an empty map fails too, rather than passing vacantly.
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          bad = {job: (v or {}).get("result") for job, v in needs.items()
+                 if (v or {}).get("result") != "success"}
+          for job, result in sorted(bad.items()):
+              print(f"::error::needed job '{job}' ended '{result}'; rust-gates fails so the merge stays blocked")
+          if not needs:
+              print("::error::rust-gates sees no needed jobs; refusing to pass vacantly")
+          if bad or not needs:
+              sys.exit(1)
+          print("every needed job succeeded: " + ", ".join(sorted(needs)))
+          PY

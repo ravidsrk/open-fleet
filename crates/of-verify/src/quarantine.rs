@@ -133,6 +133,15 @@ pub fn parse_quarantine(data: &Value) -> (Vec<QuarantineEntry>, Vec<String>) {
             ));
             continue;
         }
+        // #811 AR-32: names match exactly, so `mission:Ship-It` or "mission:ship-it " blocked
+        // nothing while every gate said clean. Only the canonical catalog spelling is an entry.
+        if !is_valid_name(name) {
+            errors.push(format!(
+                "{where_s}: component name must be lower-case kebab-case, exactly as the catalog spells it — any other spelling matches nothing (got {:?})",
+                val_as_py_str(comp_val, "")
+            ));
+            continue;
+        }
         let ref_val = map.get("ref");
         let ref_s = match ref_val {
             None => "*".to_string(),
@@ -209,6 +218,15 @@ pub fn load_quarantine(root: &Path) -> (Vec<QuarantineEntry>, Vec<String>, bool)
             )
         }
     };
+    // #811 AR-32: serde_json keeps the last of two equal keys, so a second `quarantined` list (or
+    // a second `component` in one entry) silently replaced the first and hid its entries.
+    if let Err(err) = serde_json::from_str::<NoDuplicateKeys>(&text) {
+        return (
+            Vec::new(),
+            vec![format!("{}: cannot parse ({err})", path.display())],
+            true,
+        );
+    }
     let data: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(err) => {
@@ -221,6 +239,60 @@ pub fn load_quarantine(root: &Path) -> (Vec<QuarantineEntry>, Vec<String>, bool)
     };
     let (entries, errors) = parse_quarantine(&data);
     (entries, errors, true)
+}
+
+/// A JSON document read only to refuse a repeated key in any object (#811 AR-32).
+struct NoDuplicateKeys;
+
+impl<'de> serde::Deserialize<'de> for NoDuplicateKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Walk;
+        impl<'de> serde::de::Visitor<'de> for Walk {
+            type Value = NoDuplicateKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<NoDuplicateKeys>()?.is_some() {}
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate key '{key}'")));
+                    }
+                    map.next_value::<NoDuplicateKeys>()?;
+                }
+                Ok(NoDuplicateKeys)
+            }
+        }
+        de.deserialize_any(Walk)
+    }
 }
 
 pub fn ref_matches(ref_s: &str, commit: &str) -> bool {
@@ -582,6 +654,38 @@ pub fn run_cli(args: &QuarantineArgs) -> i32 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn ar32_non_canonical_names_and_duplicate_keys_are_refused() {
+        let entry = |c: &str| {
+            serde_json::json!({"quarantined": [{"component": c, "ref": "*", "reason": "r",
+                "date": "2026-10-14", "by": "human:maintainer"}]})
+        };
+        for bad in [
+            "mission:Ship-It",
+            "mission:ship-it ",
+            "pack:GSTACK",
+            "mission:ship_it",
+            "mission:ship--it",
+        ] {
+            let (entries, errors) = parse_quarantine(&entry(bad));
+            assert!(entries.is_empty(), "{bad:?} was accepted");
+            assert!(errors[0].contains("lower-case kebab-case"), "{errors:?}");
+        }
+        let (entries, errors) = parse_quarantine(&entry("mission:ship-it"));
+        assert_eq!((entries.len(), errors.len()), (1, 0));
+        for text in [
+            r#"{"quarantined": [{"component": "mission:ship-it"}], "quarantined": []}"#,
+            r#"{"quarantined": [{"component": "mission:ship-it", "component": "mission:x"}]}"#,
+        ] {
+            let tmp = TempDir::new().expect("tmp");
+            fs::create_dir_all(tmp.path().join("runtime")).expect("mkdir");
+            fs::write(tmp.path().join("runtime/quarantine.json"), text).expect("write");
+            let (entries, errors, present) = load_quarantine(tmp.path());
+            assert!(present && entries.is_empty(), "{text}");
+            assert!(errors[0].contains("duplicate key"), "{errors:?}");
+        }
+    }
 
     fn make_fixture(root: &Path, quarantined_json: &str) {
         fs::create_dir_all(root.join("runtime")).expect("mkdir");

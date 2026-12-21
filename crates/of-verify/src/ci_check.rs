@@ -2,6 +2,7 @@
 //! composable PR verification runner using native `of_floor` + `diff_scope` + `verify`.
 
 use crate::diff_scope::scope_to_json;
+use crate::verify::authority::run_bounded;
 use crate::verify::{run_auto_nc, AutoNcArgs};
 use of_floor::{evaluate as eval_floor, write_sarif_file, FloorConfig};
 use serde_json::{json, Value};
@@ -10,6 +11,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const RISK_LENS_FLAGS: &[&str] = &["SECURITY", "AUTH", "MIGRATIONS", "PERF", "A11Y"];
 
@@ -274,17 +276,9 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         if !args.github_repo.trim().is_empty() {
             cmd.env("GITHUB_REPOSITORY", args.github_repo.trim());
         }
-        match cmd.output() {
-            Ok(o) => {
-                let code = o.status.code().unwrap_or(1);
+        match run_verify_child(&mut cmd, Duration::from_secs(VERIFY_CHILD_TIMEOUT_S)) {
+            Ok((code, out)) => {
                 let ok = code == 0;
-                let out = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-                .trim()
-                .to_string();
                 (
                     ok,
                     json!({
@@ -343,6 +337,20 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         if lines.is_empty() {
             lines.push(format!("auto-nc: {status_detail}"));
         }
+        // A `skipped_*` outcome exits 0 but ran no control: it is reported `skipped`, never
+        // `pass`, and says so first (AR-30, #811). The overall verdict is unchanged.
+        let skip_reason = status_detail
+            .strip_prefix("skipped_")
+            .filter(|_| ok)
+            .map(|r| r.replace('_', " "));
+        if let Some(reason) = &skip_reason {
+            lines.insert(0, format!("SKIPPED ({reason}): no control was executed"));
+        }
+        let status = match (&skip_reason, ok) {
+            (Some(_), _) => "skipped",
+            (None, true) => "pass",
+            (None, false) => "fail",
+        };
         (
             ok,
             json!({
@@ -350,7 +358,8 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "mode": "auto-nc",
                 "ok": ok,
                 "returncode": code,
-                "status": if ok { "pass" } else { "fail" },
+                "status": status,
+                "skip_reason": skip_reason,
                 "auto_nc_status": status_detail,
                 "reverted_paths": payload.get("reverted_paths").cloned().unwrap_or_else(|| json!([])),
                 "output": lines.join("\n"),
@@ -375,6 +384,29 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
     });
     write_github_outputs(&res);
     Ok(res)
+}
+
+/// How long the `verify` leg may run, as the Python twin's `_run_script` allows (AR-33, #811).
+const VERIFY_CHILD_TIMEOUT_S: u64 = 180;
+
+/// Run the `verify` child under `run_bounded`: `(returncode, stdout + stderr)`, 124 with a
+/// `timed out` line when it, or a process it left holding a pipe, outlasts `timeout`.
+fn run_verify_child(cmd: &mut Command, timeout: Duration) -> std::io::Result<(i32, String)> {
+    let (status, out, err) = run_bounded(cmd, None, timeout)?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    Ok(match status {
+        Some(st) => (st.code().unwrap_or(1), text.trim().to_string()),
+        None => (
+            124,
+            format!("{}\ntimed out after {}s", text.trim(), timeout.as_secs())
+                .trim()
+                .to_string(),
+        ),
+    })
 }
 
 pub fn render_step_summary(result: &Value) -> String {
@@ -629,5 +661,103 @@ mod tests {
         assert_eq!(sarif["runs"][0]["results"], json!([]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar30_a_skipped_auto_nc_is_reported_skipped_not_pass() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "of-ci-auto-nc-skipped-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        // Only new files, with a test that can never fail: no control can run.
+        std::fs::write(dir.join("app.py"), "def f():\n    return 1\n").expect("write");
+        std::fs::create_dir_all(dir.join("tests")).expect("mkdir");
+        std::fs::write(
+            dir.join("tests/test_app.py"),
+            "def test_f():\n    assert True\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "new files"]);
+
+        let args = CiCheckArgs {
+            base: base_sha,
+            repo: dir.clone(),
+            auto_nc: true,
+            test_cmd: "pytest -q".to_string(),
+            ..CiCheckArgs::default()
+        };
+        let res = run_ci_verify(&args).expect("ci_verify");
+        assert_eq!(
+            res["verify"]["auto_nc_status"],
+            json!("skipped_new_files_only"),
+            "{res}"
+        );
+        assert_eq!(res["verify"]["status"], json!("skipped"), "{res}");
+        assert_eq!(
+            res["ok"],
+            json!(true),
+            "a skip does not fail the check: {res}"
+        );
+        let out = res["verify"]["output"].as_str().unwrap_or("");
+        assert!(
+            out.starts_with("SKIPPED (new files only): no control was executed"),
+            "{out}"
+        );
+        let summary = render_step_summary(&res);
+        assert!(summary.contains("| `verify` | `SKIPPED` |"), "{summary}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ar33_the_verify_child_is_bounded() {
+        let started = std::time::Instant::now();
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", "echo started; sleep 30"]);
+        let (code, out) = run_verify_child(&mut slow, Duration::from_secs(1)).expect("spawn");
+        assert_eq!(code, 124, "{out}");
+        assert!(
+            out.contains("started") && out.contains("timed out after 1s"),
+            "{out}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "the bound was not kept"
+        );
+        let mut quick = Command::new("/bin/sh");
+        quick.args(["-c", "echo fine; echo warn >&2; exit 2"]);
+        assert_eq!(
+            run_verify_child(&mut quick, Duration::from_secs(20)).expect("spawn"),
+            (2, "fine\n\nwarn".to_string())
+        );
     }
 }

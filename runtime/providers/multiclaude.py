@@ -135,13 +135,17 @@ def worker_settings(profile: str, worktree: str) -> dict[str, Any]:
         return {
             "permissions": {"deny": list(RO_DENIED_TOOLS)},
             "hooks": {"PreToolUse": [{"matcher": "|".join(RO_DENIED_TOOLS),
-                                      "hooks": [{"type": "command", "command": RO_HOOK_COMMAND}]}]},
+                                      "hooks": [{"type": "command", "command": RO_HOOK_COMMAND,
+                                                 "timeout": 30, "onFailure": "block"}]}]},
         }
     q = shlex.quote
     cmd = (f"OPEN_FLEET_UNIT_WORKTREE={q(worktree)} ORCA_UNIT_WORKTREE={q(worktree)} "
            f"OPEN_FLEET_SANDBOX_PROFILE={q(profile)} ORCA_SANDBOX_PROFILE={q(profile)} sh {q(str(DENY_HOOK))}")
+    # AR-02: a timed-out, crashed or missing hook blocks the call (Claude Code 2.1.295+); the hook
+    # ends its own evaluation at 10 s.
     return {"hooks": {"PreToolUse": [{"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
-                                      "hooks": [{"type": "command", "command": cmd}]}]}}
+                                      "hooks": [{"type": "command", "command": cmd, "timeout": 30,
+                                                 "onFailure": "block"}]}]}}
 
 
 def merge_settings(ours: dict[str, Any], original: dict[str, Any] | None) -> dict[str, Any]:

@@ -54,9 +54,13 @@
 # empty, 0|false|no|off; any other spelling BLOCKS.
 #
 # Exit: 0 = verified (allow) · 2 = a required invariant failed OR nothing to verify (BLOCK).
+# Every exit 2 also writes `verify-gate: BLOCKING` on stdout (#811 AR-29): Claude Code reads an
+# exit 2 with blank stdout and a stderr saying `No such file` or `can't open` as a missing hook
+# script, which does not block.
 # Enterprise note: `allowManagedHooksOnly` can disable plugin hooks — see docs/verify-gate.md
 # for the MCP-Task / CI / SDK-subprocess fallbacks that run the SAME verify.py.
 set -eu
+trap '_gate_rc=$?; if [ "$_gate_rc" -eq 2 ]; then echo "verify-gate: BLOCKING (exit 2): the reason is on stderr"; fi; exit "$_gate_rc"' EXIT
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # git and python3 are resolved ONCE, to absolute paths, the way verify.py pins its authorities

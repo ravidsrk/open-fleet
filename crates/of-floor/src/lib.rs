@@ -17,6 +17,12 @@ pub const EXIT_CLEAN: i32 = 0;
 pub const EXIT_FINDINGS: i32 = 1;
 pub const EXIT_CANNOT_RUN: i32 = 2;
 
+/// Exit codes of `open-fleet hook --mode floor`, the installed Stop/TaskCompleted hook (AR-04).
+/// The host blocks those events only on exit 2 and feeds stderr back to the model; any other
+/// code lets the turn end. `open-fleet floor` keeps 0/1/2 for CI.
+pub const HOOK_EXIT_PASS: i32 = 0;
+pub const HOOK_EXIT_BLOCK: i32 = 2;
+
 const MOVE_SIMILARITY: f64 = 0.5;
 const SUBSTANTIVE_LEN: usize = 6;
 const DISCOVERY_PREFIXES: &[&str] = &["test", "Test"];
@@ -255,11 +261,20 @@ pub fn unquote_c(text: &str) -> Result<String, String> {
             ));
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    // A path whose bytes are not UTF-8 is refused, not decoded lossily: the mangled name exists
+    // nowhere, so a surviving test that lost an assertion read as deleted (#811 AR-38).
+    String::from_utf8(out).map_err(|_| format!("diff header path is not valid UTF-8: {text:?}"))
 }
 
 pub fn strip_prefix(raw: &str) -> Result<String, String> {
-    let path = unquote_c(raw.trim())?;
+    // git appends one TAB to a header path that holds a space. Only that TAB goes: trim() also
+    // took a trailing space that is part of the name (#811 AR-38). An unquoted path holding
+    // U+FFFD is a name the lossy read of git's output lost bytes from: refused.
+    let raw = raw.strip_suffix('\t').unwrap_or(raw);
+    if raw.contains('\u{fffd}') && !raw.starts_with('"') {
+        return Err(format!("diff header path is not valid UTF-8: {raw:?}"));
+    }
+    let path = unquote_c(raw)?;
     if let Some(rest) = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")) {
         return Ok(rest.to_string());
     }
@@ -493,8 +508,14 @@ fn charge_moved_assertions(
             .push(t.as_str());
     }
     let mut kept: HashMap<String, usize> = HashMap::new();
+    // A name with a part that starts or ends in whitespace (`tests/test_a.py `) is one no test
+    // runner discovers: an assertion moved there does not run, so it is not kept (#811 AR-38).
+    // Whitespace is Python's str.isspace(): Unicode White_Space plus U+001C..U+001F.
+    let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
     for (p, _, t) in added {
-        if rules::test_path_re().is_match(p) {
+        if rules::test_path_re().is_match(p)
+            && p.split('/').all(|part| part.trim_matches(space) == part)
+        {
             *kept.entry(t.trim().to_string()).or_insert(0) += 1;
         }
     }
@@ -1206,9 +1227,83 @@ pub fn run_with_options(
     }
 }
 
+/// True when the hook input (the host's JSON on stdin) says the stop already continued once
+/// because of a Stop hook (`"stop_hook_active": true`).
+pub fn hook_input_stop_active(input: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(input)
+        .ok()
+        .and_then(|v| {
+            v.get("stop_hook_active")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+fn inside_work_tree(start: &Path) -> Result<bool, String> {
+    let out = gitexec::run_git_repo(start, &["rev-parse", "--is-inside-work-tree"], &[])?;
+    Ok(out.code == 0 && String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+fn hook_cannot_run(err: &str, stop_hook_active: bool) -> i32 {
+    if stop_hook_active {
+        eprintln!(
+            "floor-guard: WARNING: could not run, and this stop already continued once; letting it end unchecked: {err}"
+        );
+        HOOK_EXIT_PASS
+    } else {
+        eprintln!("floor-guard: could not run: {err}");
+        HOOK_EXIT_BLOCK
+    }
+}
+
+/// The installed Stop/TaskCompleted hook (AR-04): findings exit 2 with the violations on
+/// stderr; a clean tree, or a directory that is no git work tree (nothing to guard), exits 0;
+/// any other failure to run exits 2, except on a stop that already continued once
+/// (`stop_hook_active`), where it warns and exits 0, so it never loops on its own failure.
+pub fn run_hook(cfg: &FloorConfig, stop_hook_active: bool) -> i32 {
+    match inside_work_tree(&cfg.repo) {
+        Ok(true) => {}
+        Ok(false) => return HOOK_EXIT_PASS,
+        Err(err) => return hook_cannot_run(&err, stop_hook_active),
+    }
+    let hook_cfg = FloorConfig {
+        quiet: true,
+        json: false,
+        ..cfg.clone()
+    };
+    match evaluate_inner(&hook_cfg) {
+        Ok(report) if report.exit_code == EXIT_CLEAN => HOOK_EXIT_PASS,
+        Ok(_) => HOOK_EXIT_BLOCK,
+        Err(err) => hook_cannot_run(&err, stop_hook_active),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ini_reader_refuses_what_strict_configparser_refuses() {
+        let base = "[metadata]\nname = x\n\n[flake8]\nmax-line-length = 100\n";
+        assert!(rules::ini_guarded_sections(Some(base)).is_ok());
+        for broken in [
+            format!("{base}\n[metadata]\nname = z\n"),
+            base.replace("name = x\n", "name = x\nName = y\n"),
+            format!("{base}max-line-length = 100\n"),
+        ] {
+            assert!(
+                rules::ini_guarded_sections(Some(&broken)).is_err(),
+                "{broken:?}"
+            );
+        }
+        // configparser keeps sections that differ in case apart, and merges a repeated DEFAULT.
+        for fine in [
+            format!("{base}\n[Metadata]\nname = z\n"),
+            "[DEFAULT]\na = 1\n\n[DEFAULT]\nb = 2\n".to_string(),
+        ] {
+            assert!(rules::ini_guarded_sections(Some(&fine)).is_ok(), "{fine:?}");
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
@@ -1521,5 +1616,135 @@ mod tests {
             42
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?}");
+    }
+
+    /// A repo on `main` whose one test file has an assertion, committed.
+    fn repo_with_assertion(label: &str) -> PathBuf {
+        let dir = temp_dir(label);
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        fs::write(
+            dir.join("tests/test_a.py"),
+            "def test_a():\n    assert 1 == 1\n",
+        )
+        .expect("w");
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-qm", "init"]);
+        dir
+    }
+
+    fn hook_cfg(repo: &Path) -> FloorConfig {
+        FloorConfig {
+            base: None,
+            constraints: "CONSTRAINTS.md".to_string(),
+            waivers: "docs/DECISIONS.md".to_string(),
+            repo: repo.to_path_buf(),
+            quiet: true,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn the_floor_hook_blocks_a_stop_on_findings_and_passes_a_clean_tree() {
+        // AR-04 (#811): the host blocks a Stop/TaskCompleted only on exit 2; findings exited 1.
+        let dir = repo_with_assertion("hook-findings");
+        assert_eq!(run_hook(&hook_cfg(&dir), false), HOOK_EXIT_PASS, "clean");
+        fs::write(dir.join("tests/test_a.py"), "def test_a():\n    pass\n").expect("w");
+        assert_eq!(
+            run_hook(&hook_cfg(&dir), false),
+            HOOK_EXIT_BLOCK,
+            "findings"
+        );
+        assert_eq!(
+            run_hook(&hook_cfg(&dir), true),
+            HOOK_EXIT_BLOCK,
+            "findings block even on a continued stop"
+        );
+        // The CI command keeps its own codes.
+        assert_eq!(run(&hook_cfg(&dir)), EXIT_FINDINGS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_floor_hook_passes_outside_a_git_work_tree() {
+        // AR-04 (#811): "not inside a git work tree" exited 2 and refused every Stop.
+        let dir = temp_dir("hook-nogit");
+        assert_eq!(run_hook(&hook_cfg(&dir), false), HOOK_EXIT_PASS);
+        assert_eq!(
+            run(&hook_cfg(&dir)),
+            EXIT_CANNOT_RUN,
+            "the CI command is unchanged"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_floor_hook_that_cannot_run_blocks_once_then_lets_a_continued_stop_end() {
+        // A repo with no base ref (no origin, no main/master) cannot be checked.
+        let dir = temp_dir("hook-nobase");
+        git_in(&dir, &["init", "-q", "-b", "work"]);
+        fs::write(dir.join("f.txt"), "x\n").expect("w");
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-qm", "init"]);
+        assert_eq!(run_hook(&hook_cfg(&dir), false), HOOK_EXIT_BLOCK);
+        assert_eq!(run_hook(&hook_cfg(&dir), true), HOOK_EXIT_PASS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_stop_hook_active_flag_is_read_from_the_hook_input() {
+        assert!(hook_input_stop_active(
+            br#"{"hook_event_name":"Stop","stop_hook_active":true}"#
+        ));
+        assert!(!hook_input_stop_active(
+            br#"{"hook_event_name":"Stop","stop_hook_active":false}"#
+        ));
+        assert!(!hook_input_stop_active(
+            br#"{"hook_event_name":"TaskCompleted"}"#
+        ));
+        assert!(!hook_input_stop_active(b"not json"));
+        assert!(!hook_input_stop_active(b""));
+        assert!(!hook_input_stop_active(br#"{"stop_hook_active":"true"}"#));
+    }
+
+    #[test]
+    fn ar38_header_paths_keep_a_trailing_space_and_refuse_bytes_that_are_not_utf8() {
+        assert_eq!(
+            strip_prefix("b/tests/test_a.py \t").unwrap(),
+            "tests/test_a.py "
+        );
+        assert_eq!(
+            strip_prefix("a/tests/my test.py\t").unwrap(),
+            "tests/my test.py"
+        );
+        assert_eq!(
+            strip_prefix("\"a/tests/t\\303\\251st x.py\"\t").unwrap(),
+            "tests/t\u{e9}st x.py"
+        );
+        assert!(strip_prefix("\"b/tests/test_\\377.py\"").is_err());
+        assert!(strip_prefix("b/tests/test_\u{fffd}.py").is_err());
+        let diff = "--- a/tests/test_a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n\
+                    --- /dev/null\n+++ b/tests/test_a.py \t\n@@ -0,0 +1 @@\n+x\n";
+        let (added, removed) = parse_diff(diff).unwrap();
+        assert_eq!(added[0].0, "tests/test_a.py ");
+        assert_eq!(removed[0].0, "tests/test_a.py");
     }
 }

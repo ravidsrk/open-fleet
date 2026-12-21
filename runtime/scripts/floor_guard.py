@@ -21,6 +21,8 @@ silenced-checker     ``# noqa``, ``eslint-disable``, ``@ts-ignore``, ``@ts-noche
                      ``# type: ignore``, ``pragma: no cover``, ``biome-ignore``,
                      ``istanbul ignore``, ``nosemgrep``, ``gitleaks:allow``,
                      ``#[allow(``, ``nolint``, ``Stryker disable``, ``prettier-ignore``
+                     (in the native engine's spellings too: any case, the file-level
+                     ruff/flake8 forms, inner and spaced Rust attributes)
 test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
                      ``xdescribe(``, ``pytest.mark.skip``, ``pytest.mark.xfail``,
                      ``unittest.skip``, ``t.Skip(``, ``@Ignore``, ``return  # stub``
@@ -31,13 +33,19 @@ test-made-easier     ``@skip``, ``.skip(``, ``.only(``, ``.todo(``, ``xit(``,
 unfinished-work      ``TODO``/``FIXME``/``XXX``, ``NotImplementedError``,
                      ``not implemented``, an empty ``catch``/``except: pass``,
                      a ``TODO``-return (``return None  # TODO``)
+                     -- an empty block may hold only comments or span consecutive
+                     added lines
 assertion-removed    a REMOVED line carrying ``assert``, ``expect(``, ``should``,
                      ``self.assert``, ``t.Error`` in a path that looks like a test
                      and still exists at HEAD. A deleted test file is not this rule
                      -- unless half its lines reappear elsewhere in the diff (a
                      rename or move under ``--no-renames``): then each assertion not
-                     re-added in a test path is charged to the destination
+                     re-added in a test path is charged to the destination; the
+                     Rust assertion macros (``assert_eq!`` and kin) count too
 threshold-lowered    a numbered row of the constraints file whose number went DOWN,
+                     or loosened without going down: a number that was exactly 0
+                     and is not now (outside a floor cue), or a number under a
+                     ceiling cue (``<=``, ``at most``, ``max``) that went UP,
                      matched in order by the row/bullet key left of the first ``|``
                      or ``:`` -- a numbered row deleted, re-keyed (``D1`` -> ``D1b``)
                      or with its number worded away is the same move
@@ -131,7 +139,9 @@ EXIT_CANNOT_RUN = 2
 # (pattern name, compiled regex). The name is what gets reported; the matched
 # text never is.
 SUPPRESSIONS = [
-    ("noqa", re.compile(r"#\s*noqa")),
+    # Literals split so this file never trips its own rules; the same forms as the native engine
+    # (#811 AR-11): upper case, the file-level `ruff:`/`flake8:` spellings.
+    ("noqa", re.compile("(?i)#" r"\s*(?:(?:ruff|flake8):\s*)?no" "qa")),
     ("type-ignore", re.compile(r"#\s*type:\s*ignore")),
     ("pragma-no-cover", re.compile(r"pragma:\s*no\s*cover")),
     ("eslint-disable", re.compile(r"eslint-disable")),
@@ -140,7 +150,7 @@ SUPPRESSIONS = [
     ("istanbul-ignore", re.compile(r"istanbul\s+ignore")),
     ("nosemgrep", re.compile(r"nosemgrep")),
     ("gitleaks-allow", re.compile(r"gitleaks:allow")),
-    ("rust-allow", re.compile(r"#\[allow\(")),
+    ("rust-allow", re.compile(r"#!?\s*\[\s*al" r"low\s*\(")),
     ("golangci-nolint", re.compile(r"//\s*nolint")),
     ("stryker-disable", re.compile(r"Stryker\s+disable")),
     ("prettier-ignore", re.compile(r"prettier-ignore")),
@@ -158,20 +168,25 @@ SKIPS = [
     ("dot-skip", re.compile(r"\.(skip|only|todo|failing)\s*\(")),
     ("xit", re.compile(r"\bx(it|describe|test|context)\s*\(")),
     ("go-skip", re.compile(r"\b[tb]\.Skip(Now|f)?\s*\(")),
-    ("rust-ignore", re.compile(r"#\[ignore")),
+    ("rust-ignore", re.compile(r"#!?\s*\[\s*ig" r"nore\b")),
     ("junit-ignore", re.compile(r"@(Ignore|Disabled)\b")),
 ]
 
 STUBS = [
     ("todo-marker", re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")),
     ("not-implemented", re.compile(r"(NotImplementedError|not\s+implemented|unimplemented!)")),
-    ("empty-catch", re.compile(r"catch\s*(\([^)]*\))?\s*\{\s*\}")),
+    ("empty-catch", re.compile("cat" r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*(?:\n|$)\s*)*\}")),
     ("swallowed-except", re.compile(r"except[^:]*:\s*pass\b")),
-    ("stub-return", re.compile(r"return\s+(None|null|nil|\{\}|\[\]|\"\"|'')\s*(#|//)\s*(TODO|stub)")),
+    ("stub-return", re.compile(r"(?i)return\s+(None|null|nil|\{\}|\[\]|\"\"|'')\s*(#|//)\s*(TO" "DO|st" "ub)")),
     ("pass-stub", re.compile(r"\bpass\s*(#|//)\s*stub")),
 ]
 
-ASSERTIONS = re.compile(r"(\bassert\b|\bexpect\s*\(|\bshould\b|self\.assert|\bt\.Error)")
+ASSERTIONS = re.compile(r"(\b(?:debug_)?assert(?:_eq|_ne|_matches)?\s*!|\bassert\b|\bexpect\s*\(|"
+                        r"\bshould\b|self\.assert|\bt\.Error)")
+# Multi-line forms (native `multiline_empty_catch_re`, `except_header_re`, `pass_only_re`).
+_MULTILINE_EMPTY_CATCH = re.compile("cat" r"ch\s*(?:\([^)]*\))?\s*\{\s*(?:/\*[\s\S]*?\*/\s*|//[^\n]*\n\s*)*\}")
+_EXCEPT_HEADER = re.compile(r"^\s*exc" r"ept(?:\*|\b)[^#\n]*:\s*(?:#.*)?$")
+_PASS_ONLY = re.compile(r"^\s*pa" r"ss\b\s*(?:#.*)?$")
 TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__)/|\.(test|spec)\.|_test\.|(^|/)test_[^/]*$")
 # Binary media no checker, linter or test runner ever reads as code. The diff is taken with
 # --text (P1-6), so an image or archive renders as bytes, and a random run of bytes spelled a
@@ -510,12 +525,23 @@ def unquote_c(text):
             i += 4
         else:
             raise ValueError(f"malformed C-quoted path in a diff header: {text[:80]!r}")
-    return out.decode("utf-8", "replace")
+    # A path whose bytes are not UTF-8 is refused, not decoded with "replace": the mangled name
+    # exists nowhere, so a surviving test that lost an assertion read as deleted (#811 AR-38).
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"diff header path is not valid UTF-8: {text[:80]!r}") from None
 
 
 def strip_prefix(path):
-    # git appends a TAB to a header path that holds a space; strip() takes it with the rest.
-    path = unquote_c(path.strip())
+    # git appends one TAB to a header path that holds a space. Only that TAB goes: strip() also
+    # took a trailing space that is part of the name, so `test_a.py ` read as `test_a.py`, and a
+    # rename to it that dropped an assertion read as an unchanged file (#811 AR-38). An unquoted
+    # path holding U+FFFD is a name git's output lost bytes from (core.quotePath off): refused.
+    path = path[:-1] if path.endswith("\t") else path
+    if "\ufffd" in path and not path.startswith('"'):
+        raise ValueError(f"diff header path is not valid UTF-8: {path[:80]!r}")
+    path = unquote_c(path)
     if path.startswith(("a/", "b/")):
         return path[2:]
     if path == "/dev/null":
@@ -635,6 +661,151 @@ def shape_key(text):
 
 
 def lowering(before_text, after_text):
+    """How `after_text` lowers `before_text` (same-key constraints lines), or None: a dotted
+    version that went down (`_version_lowering`), else a number that went down
+    (`_value_lowering`), else a tolerance or ceiling that went up (`_loosening`), else what the
+    native engine's measure comparison reads as weaker (`_measure_lowering`, #811 AR-112)."""
+    detail, before_text, after_text = _version_lowering(before_text, after_text)
+    if detail:
+        return detail
+    return (_value_lowering(before_text, after_text) or _loosening(before_text, after_text)
+            or _measure_lowering(before_text, after_text))
+
+
+# A dotted token: `3.11`, `8.30.1`. Read as a decimal, `8.30.1` was 8.3 and then 1 (#811 AR-36).
+_DOTTED = re.compile(r"[0-9]+(?:\.[0-9]+)+")
+
+
+def _dotted_tokens(folded):
+    """[(span, text)] of the dotted tokens of an NFKC-folded line, outside dates, issue refs and
+    upper-case row ids (`_NOT_A_THRESHOLD`, which `numbers()` sets aside too)."""
+    skip = [m.span() for m in _NOT_A_THRESHOLD.finditer(folded)]
+    return [(m.span(), m.group(0)) for m in _DOTTED.finditer(folded)
+            if not any(s < m.end() and m.start() < e for s, e in skip)]
+
+
+def _version_lowering(before_text, after_text):
+    """(detail, before, after) for dotted versions (#811 AR-36). A token of three or more
+    components is a version, compared component-wise: `8.30.1` -> `8.4.0` is a downgrade and
+    `8.9.1` -> `8.10.0` an upgrade. When both lines carry the same number of versions and none
+    went down, the versions are blanked out of the texts returned, so the decimal reading below
+    never sees `8.10.0` as 8.1. A two-component token is a decimal or a version and nothing on the
+    line says which: when its decimal order and its component order disagree (`3.9` against
+    `3.11`) the change is flagged as ambiguous rather than guessed."""
+    b_fold = unicodedata.normalize("NFKC", before_text)
+    a_fold = unicodedata.normalize("NFKC", after_text)
+    b_tok, a_tok = _dotted_tokens(b_fold), _dotted_tokens(a_fold)
+
+    def parts(token):
+        return tuple(int(p) for p in token.split("."))
+
+    b_ver = [t for t in b_tok if t[1].count(".") >= 2]
+    a_ver = [t for t in a_tok if t[1].count(".") >= 2]
+    if len(b_ver) == len(a_ver):
+        for (_bs, old), (_as, new) in zip(b_ver, a_ver, strict=True):
+            if parts(new) < parts(old):
+                return f"{old} -> {new}", before_text, after_text
+    b_dec = [t for _s, t in b_tok if t.count(".") == 1]
+    a_dec = [t for _s, t in a_tok if t.count(".") == 1]
+    if len(b_dec) == len(a_dec):
+        for old, new in zip(b_dec, a_dec, strict=True):
+            by_value = (float(new) > float(old)) - (float(new) < float(old))
+            by_part = (parts(new) > parts(old)) - (parts(new) < parts(old))
+            if by_value != by_part:
+                return (f"{old} -> {new}: a version or a decimal, the order is ambiguous",
+                        before_text, after_text)
+    if b_ver and len(b_ver) == len(a_ver):
+        def blank(folded, spans):
+            for (start, end), _t in reversed(spans):
+                folded = folded[:start] + " " + folded[end:]
+            return folded
+        return None, blank(b_fold, b_ver), blank(a_fold, a_ver)
+    return None, before_text, after_text
+
+
+# A floor cue (the number is a minimum; the native engine's `floor_cue_re`), and the direction
+# cues the native engine reads a ceiling from (`dir_cue_re`, `label_dir_re`) (#811 AR-10).
+_FLOOR_CUE = re.compile(r">=|≥|\b(?:min|minimum|at\s+least|floor|lower\s+bound|"
+                        r"no\s+(?:less|lower|fewer)\s+than)\b", re.IGNORECASE)
+_DIR_CUE = re.compile(r"(<=|≤|<|>=|≥|>|\b(?:max|maximum|at\s+most|under|below|ceiling|upper\s+bound|"
+                      r"no\s+(?:more|greater|higher)\s+than|min|minimum|at\s+least|above|over|floor|"
+                      r"lower\s+bound|no\s+(?:less|lower|fewer)\s+than)\b)", re.IGNORECASE)
+_LABEL_DIR = re.compile(r"(<=|≤|<|>=|≥|>|\b(?:max|maximum|at\s+most|ceiling|upper\s+bound|min|minimum|"
+                        r"at\s+least|floor|lower\s+bound)\b)", re.IGNORECASE)
+
+
+def _last_direction(text, cue_re):
+    """True (ceiling), False (floor) or None: the direction of the last cue in `text`, an arrow
+    (`->`, `<-`) not counted -- the native engine's `last_direction_in`."""
+    found = None
+    for m in cue_re.finditer(text):
+        tok = m.group(0)
+        if (tok == ">" and text[:m.start()].endswith("-")) or (
+                tok == "<" and text[m.end():].startswith("-")):
+            continue
+        low = tok.lower()
+        found = low in ("<=", "≤", "<", "max", "maximum", "ceiling", "under", "below") or (
+            low.startswith(("at most", "upper", "no more", "no greater", "no higher")))
+    return found
+
+
+def _directed_numbers(cell, ceiling_default):
+    """[(value, unit, is_ceiling)] for the numbers of `cell`: a number is under a ceiling when the
+    last direction cue before it is a ceiling cue, else the row's default (native parity)."""
+    folded = _NOT_A_THRESHOLD.sub(" ", unicodedata.normalize("NFKC", cell))
+    out, prev_end, ceiling = [], 0, ceiling_default
+    for m in _NUMBER_UNIT.finditer(folded):
+        direction = _last_direction(folded[prev_end:m.start()], _DIR_CUE)
+        if direction is not None:
+            ceiling = direction
+        out.append((float(m.group(1)), (m.group(2) or "").lower(), ceiling))
+        prev_end = m.end()
+    return out
+
+
+def _loosening(before_text, after_text):
+    """A loosening `_value_lowering` cannot see, since no number went down (#811 AR-10): a number
+    that was exactly 0 and is now not (`0 failures` -> `9 failures`), outside a floor cue; or a
+    number under a ceiling cue (`at most 3` -> `at most 30`) that went up. Cell by cell."""
+    b_cells, a_cells = cells(before_text), cells(after_text)
+    for i, bcell in enumerate(b_cells):
+        acell = a_cells[i] if i < len(a_cells) else ""
+        if not (_FLOOR_CUE.search(bcell) or _FLOOR_CUE.search(acell)):
+            before, after = numbers(bcell), numbers(acell)
+            fresh = list(after)
+            for value in before:
+                if value in fresh:
+                    fresh.remove(value)
+            if after.count(0.0) < before.count(0.0):
+                raised = [v for v in fresh if v != 0]
+                if raised:
+                    return f"0 -> {raised[0]:g}"
+        default = bool(_last_direction(" ".join(b_cells[:i]), _LABEL_DIR)) if len(b_cells) > 1 else False
+        b_dir, a_dir = _directed_numbers(bcell, default), _directed_numbers(acell, default)
+        if len(b_dir) == len(a_dir):
+            for (old, _u, ceiling), (new, _v, _c) in zip(b_dir, a_dir, strict=True):
+                if ceiling and new > old:
+                    return f"{old:g} -> {new:g}"
+            continue
+        a_units = [(v, u) for v, u, _c in a_dir]
+        fresh = list(a_units)
+        gone = []
+        for old, unit, ceiling in b_dir:
+            if (old, unit) in fresh:
+                fresh.remove((old, unit))
+            else:
+                gone.append((old, unit, ceiling))
+        for old, unit, ceiling in gone:
+            if not ceiling:
+                continue
+            candidates = [v for v, u in fresh if u == unit] or [v for v, _ in fresh]
+            raised = [v for v in candidates if v > old]
+            if raised:
+                return f"{old:g} -> {min(raised):g}"
+    return None
+
+
+def _value_lowering(before_text, after_text):
     """How `after_text` lowers `before_text` (same-key constraints lines), or None.
 
     Cell by cell for table rows (2026-10-26 review): compared as one flat list of numbers, a
@@ -715,6 +886,234 @@ def lowering(before_text, after_text):
     for acell in a_cells[len(b_cells):]:
         if numbers(acell) and (_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell)):
             return f"a floor-shaped number was added: {numbers(acell)[0]:g}"
+    return None
+
+
+# The native engine's measure comparison (crates/of-floor/src/thresholds.rs `value_lowering`),
+# ported: it reads each number with its unit (bytes and durations on one scale), its direction
+# (floor or ceiling) and its position, where the checks above compare bare values. Run after
+# them, it only ever adds a finding: two floors swapped on one line, a unit widened under an
+# unchanged number, a ceiling raised while its clause moved, a second number under `min`/`max`.
+_M_NUMBER_UNIT = re.compile(r"(-)?(\d+(?:\.\d+)?|\.\d+)([ \t]?)(%|[A-Za-zµμ]+)?")
+_M_FLOOR_WORDS = re.compile(
+    r">=|<=|≥|≤|\bfloor\b|\bceiling\b|\bthreshold\b|\beffective\b|\bmin(?:imum)?\b|"
+    r"\bmax(?:imum)?\b|\bat least\b|\bat most\b|\bunder\b|\bbelow\b|"
+    r"\bno (?:lower|less|fewer|higher|more|greater)\b", re.IGNORECASE)
+_M_COMPARATOR_NUMERIC = re.compile(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*-?(?:\d|\.\d)")
+_M_TRAILING_COMPARATOR = re.compile(r"(?:>=|<=|≥|≤|>|<)\s*=?\s*$")
+_M_LEADING_NUMBER = re.compile(r"^[ \t]+-?(?:\d|\.\d)")
+_M_BYTES = {"b": 1.0, "byte": 1.0, "bytes": 1.0, "kb": 1e3, "kib": 1024.0, "mb": 1e6,
+            "mib": 1048576.0, "gb": 1e9, "gib": 1073741824.0, "tb": 1e12,
+            "tib": 1099511627776.0}
+_M_DURATION = {**dict.fromkeys(("ns", "nsec", "nsecs"), 1.0),
+               **dict.fromkeys(("us", "µs", "μs", "usec", "usecs"), 1e3),
+               **dict.fromkeys(("ms", "msec", "msecs"), 1e6),
+               **dict.fromkeys(("s", "sec", "secs", "second", "seconds"), 1e9),
+               **dict.fromkeys(("m", "min", "mins", "minute", "minutes"), 6e10),
+               **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), 3.6e12)}
+
+
+def _m_fold(text):
+    return unicodedata.normalize("NFKC", text.replace("\uff5c", "|").replace("\u2212", "-"))
+
+
+def _m_cells(text):
+    folded = _m_fold(text).strip()
+    if folded.startswith("|"):
+        return [c.strip() for c in folded.strip("|").split("|")]
+    return [folded]
+
+
+def _m_classify(unit):
+    """(dimension, scale) of a lower-cased unit: bytes and durations share a scale."""
+    if unit == "":
+        return "", 1.0
+    if unit == "%":
+        return "%", 1.0
+    if unit in _M_BYTES:
+        return "bytes", _M_BYTES[unit]
+    if unit in _M_DURATION:
+        return "duration", _M_DURATION[unit]
+    return ("other", unit), 1.0
+
+
+def _m_known_unit(raw_unit):
+    if raw_unit in ("B", "%"):
+        return True
+    low = "".join(ch.lower() if ch.isascii() else ch for ch in raw_unit)
+    return low != "b" and (low in _M_BYTES or low in _M_DURATION)
+
+
+def _m_parse(text, ceiling):
+    """The measures of a cell: dicts of value, unit, dim, norm, ceiling, comparator."""
+    cleaned = _NOT_A_THRESHOLD.sub(" ", _m_fold(text))
+    out, prev_end = [], 0
+    for m in _M_NUMBER_UNIT.finditer(cleaned):
+        number = m.group(2)
+        prev = cleaned[m.start() - 1] if m.start() else ""
+        prev_is_ident = prev != "" and prev.isascii() and (prev.isalnum() or prev == "_")
+        if (number.startswith(".") and prev_is_ident) or not number.isascii():
+            continue
+        value = float(number)
+        if m.group(1) and not prev_is_ident and value != 0.0:
+            value = -value
+        unit = ""
+        if m.group(4) and not (m.group(3) and _M_LEADING_NUMBER.match(cleaned[m.end():])
+                               and not _m_known_unit(m.group(4))):
+            unit = m.group(4).lower()
+        between = cleaned[prev_end:m.start()]
+        direction = _last_direction(between, _DIR_CUE)
+        if direction is not None:
+            ceiling = direction
+        dim, scale = _m_classify(unit)
+        out.append({"value": value, "unit": unit, "dim": dim, "norm": value * scale,
+                    "ceiling": ceiling,
+                    "comparator": bool(_M_TRAILING_COMPARATOR.search(between))})
+        prev_end = m.end()
+    return out
+
+
+def _m_g(value):
+    if value == 0:
+        return "0"
+    if value == int(value) and abs(value) < 1e6:
+        return str(int(value))
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def _m_weaker(old, new):
+    before, after = ((old["norm"], new["norm"]) if old["dim"] == new["dim"]
+                     else (old["value"], new["value"]))
+    return after > before if old["ceiling"] else after < before
+
+
+def _m_same(a, b):
+    return a["dim"] == b["dim"] and abs(a["norm"] - b["norm"]) <= 1e-12 * max(abs(a["norm"]), 1.0)
+
+
+def _m_change(old, new):
+    if old["unit"] != new["unit"] and (old["unit"] or new["unit"]):
+        return f"{_m_g(old['value'])}{old['unit']} -> {_m_g(new['value'])}{new['unit']}"
+    return f"{_m_g(old['value'])} -> {_m_g(new['value'])}"
+
+
+def _m_flipped(bcell, acell):
+    b_ge, a_ge = len(_GE_COMP.findall(bcell)), len(_GE_COMP.findall(acell))
+    b_le, a_le = len(_LE_COMP.findall(bcell)), len(_LE_COMP.findall(acell))
+    return (b_ge > 0 and a_ge < b_ge and a_le > b_le) or (b_le > 0 and a_le < b_le and a_ge > b_ge)
+
+
+def _m_pick(old, weaker, key, lowest):
+    """One of `weaker` by `key`: the lowest, or the highest (the native tie order)."""
+    ranked = sorted(weaker, key=lambda m: m[key])
+    return ranked[0] if lowest else ranked[-1]
+
+
+def _m_compare_cell(bcell, acell, ceiling):
+    """How `acell` weakens `bcell`, or None (native `compare_single_cell`)."""
+    bcell, acell = _m_fold(bcell), _m_fold(acell)
+    if _m_flipped(bcell, acell):
+        return "comparator direction flipped"
+    b_meas, a_meas = _m_parse(bcell, ceiling), _m_parse(acell, ceiling)
+    if b_meas and _COMPARATOR.search(bcell) and not _M_COMPARATOR_NUMERIC.search(acell):
+        return "criterion no longer compares against a number"
+    if not b_meas:
+        return None
+    if not a_meas:
+        return f"{_m_g(b_meas[0]['value'])} -> (no number)"
+    if len(b_meas) == len(a_meas) and all(b["dim"] == a["dim"]
+                                          for b, a in zip(b_meas, a_meas, strict=True)):
+        for old, new in zip(b_meas, a_meas, strict=True):
+            if _m_weaker(old, new):
+                return _m_change(old, new)
+        return None
+    a_constraint = bool(_M_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell))
+    dims = []
+    for m in b_meas:
+        if m["dim"] not in dims:
+            dims.append(m["dim"])
+    for dim in dims:
+        olds = [m for m in b_meas if m["dim"] == dim]
+        news = [m for m in a_meas if m["dim"] == dim]
+        if not news:
+            if len(b_meas) == 1 and len(a_meas) == 1:
+                if _m_weaker(olds[0], a_meas[0]):
+                    return _m_change(olds[0], a_meas[0])
+                continue
+            if len(a_meas) < len(b_meas):
+                return f"{_m_g(olds[0]['value'])} -> (no number)"
+            weaker = [new for new in a_meas if _m_weaker(olds[0], new)]
+            if weaker:
+                return _m_change(olds[0], _m_pick(olds[0], weaker, "value", olds[0]["ceiling"]))
+            continue
+        used, gone = [False] * len(news), []
+        for old in olds:
+            match = next((i for i, new in enumerate(news) if not used[i] and _m_same(old, new)),
+                         None)
+            if match is None:
+                gone.append(old)
+            else:
+                used[match] = True
+        fresh = [new for i, new in enumerate(news) if not used[i]]
+
+        def appended(olds=olds, fresh=fresh, dim=dim):
+            for old in olds:
+                for new in fresh:
+                    if new["comparator"] and _m_weaker(old, new):
+                        return _m_change(old, new)
+                weaker = [new for new in fresh if _m_weaker(old, new)]
+                if weaker and (dim != "" or a_constraint):
+                    return _m_change(old, _m_pick(old, weaker, "norm", not old["ceiling"]))
+            return None
+
+        if not gone:
+            detail = appended() if fresh else None
+            if detail:
+                return detail
+            continue
+        if not fresh:
+            return f"{_m_g(gone[0]['value'])} -> (no number)"
+        if len(gone) == len(fresh):
+            for old, new in zip(gone, fresh, strict=True):
+                if _m_weaker(old, new):
+                    return _m_change(old, new)
+            continue
+        for old in gone:
+            weaker = [new for new in fresh if _m_weaker(old, new)]
+            if weaker:
+                return _m_change(old, _m_pick(old, weaker, "norm", old["ceiling"]))
+        detail = appended()
+        if detail:
+            return detail
+    return None
+
+
+def _measure_lowering(before_text, after_text):
+    """The native engine's `value_lowering`: cell by cell, a row's label cells giving the
+    default direction (`max memory | 100 MB` is a ceiling)."""
+    b_cells, a_cells = _m_cells(before_text), _m_cells(after_text)
+    if len(b_cells) == 1 and len(a_cells) == 1:
+        return _m_compare_cell(b_cells[0], a_cells[0], False)
+    for i, bcell in enumerate(b_cells):
+        acell = a_cells[i] if i < len(a_cells) else ""
+        if _m_flipped(bcell, acell):
+            return "comparator direction flipped"
+        ceiling = False
+        for label in b_cells[:i]:
+            direction = _last_direction(label, _LABEL_DIR)
+            if direction is not None:
+                ceiling = direction
+        b_meas, a_meas = _m_parse(bcell, ceiling), _m_parse(acell, ceiling)
+        if b_meas:
+            detail = _m_compare_cell(bcell, acell, ceiling)
+            if detail:
+                return detail
+        if len(a_meas) > len(b_meas) and (_M_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell)):
+            return f"a floor-shaped number was added: {_m_g(a_meas[len(b_meas)]['value'])}"
+    for acell in a_cells[min(len(b_cells), len(a_cells)):]:
+        measures = _m_parse(acell, False)
+        if measures and (_M_FLOOR_WORDS.search(acell) or _COMPARATOR.search(acell)):
+            return f"a floor-shaped number was added: {_m_g(measures[0]['value'])}"
     return None
 
 
@@ -868,10 +1267,69 @@ def scan(added, removed, constraints_name, repo, base=None):
     _flag_structural_guard_surface(added, removed, repo, base, findings, flag)
     added = [row for row in added if not media(row[0])]
     removed = [row for row in removed if not media(row[0])]
+    _flag_multiline_stubs(added, findings, flag)
     _charge_moved_assertions(in_deleted_files, added, removed, flag)
     _flag_undiscoverable_renames(added, removed, flag)
     _flag_lowered_rows(added, removed, constraints_name, flag, repo)
     return findings
+
+
+def _indent_width(line):
+    width = 0
+    for ch in line:
+        if ch == " ":
+            width += 1
+        elif ch == "\t":
+            width += 4
+        else:
+            break
+    return width
+
+
+def _flag_multiline_stubs(added, findings, flag):
+    """unfinished-work across consecutive added lines (#811 AR-11, the native engine's
+    `flag_multiline_stubs`): an empty or comment-only `catch` block spread over lines, and an
+    `except ...:` whose block is only the no-op statement, blank and comment lines aside."""
+    runs = []
+    for path, line, text in added:
+        if runs and runs[-1][0] == path and runs[-1][1][-1][0] + 1 == line:
+            runs[-1][1].append((line, text))
+        else:
+            runs.append((path, [(line, text)]))
+    seen = {(f["path"], f["line"], f["detail"]) for f in findings if f["rule"] == "unfinished-work"}
+    for path, lines in runs:
+        if len(lines) < 2:
+            continue
+        joined = "\n".join(t for _, t in lines)
+        for m in _MULTILINE_EMPTY_CATCH.finditer(joined):
+            if "\n" not in m.group(0):
+                continue
+            lineno = lines[joined.count("\n", 0, m.start())][0]
+            if (path, lineno, "empty-catch") not in seen:
+                seen.add((path, lineno, "empty-catch"))
+                flag("unfinished-work", path, lineno, "empty-catch")
+        for i, (exc_line, exc_text) in enumerate(lines):
+            if not _EXCEPT_HEADER.match(exc_text):
+                continue
+            exc_indent = _indent_width(exc_text)
+            j = i + 1
+            while j < len(lines) and (not lines[j][1].strip() or lines[j][1].strip().startswith("#")):
+                j += 1
+            if j >= len(lines):
+                continue
+            body_line, body_text = lines[j]
+            if _indent_width(body_text) <= exc_indent or not _PASS_ONLY.match(body_text):
+                continue
+            k = j + 1
+            while k < len(lines) and (not lines[k][1].strip() or lines[k][1].strip().startswith("#")):
+                k += 1
+            if k < len(lines) and _indent_width(lines[k][1]) > exc_indent:
+                continue
+            if (path, body_line, "pass-stub") in seen:
+                continue
+            if (path, exc_line, "swallowed-except") not in seen:
+                seen.add((path, exc_line, "swallowed-except"))
+                flag("unfinished-work", path, exc_line, "swallowed-except")
 
 
 def _lines_by_path(rows):
@@ -900,7 +1358,10 @@ def _charge_moved_assertions(in_deleted_files, added, removed, flag):
         return
     added_by_path = _lines_by_path(added)
     removed_by_path = _lines_by_path(removed)
-    kept = Counter(t.strip() for p, _n, t in added if TEST_PATH.search(p or ""))
+    # A name with a part that starts or ends in whitespace (`tests/test_a.py `) is one no test
+    # runner discovers: an assertion moved there does not run, so it is not kept (#811 AR-38).
+    kept = Counter(t.strip() for p, _n, t in added if TEST_PATH.search(p or "")
+                   and all(part == part.strip() for part in p.split("/")))
     for path, dropped in in_deleted_files.items():
         old = _substantive(removed_by_path.get(path, []))
         total = sum(old.values())
@@ -1016,9 +1477,12 @@ def load_waivers(path):
     if not p.exists():
         return []
     try:
-        return [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        text = p.read_text(encoding="utf-8", errors="replace")
     except OSError as err:
         raise GuardError(f"waiver file {path} is unreadable: {err}") from err
+    # Split as load_base_waivers splits (#811 AR-37): LF only, one trailing CR dropped.
+    lines = (ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n"))
+    return [ln for ln in lines if ln.strip()]
 
 
 def read_at(repo, ref, rel):
@@ -1059,7 +1523,13 @@ def load_base_waivers(repo, ref, rel):
     the change cannot have written it: a waiver lands on the base branch first, through the
     review that branch requires. A ledger the ref does not carry is no waivers."""
     text = read_at(repo, ref, rel)
-    return [] if text is None else [ln for ln in text.splitlines() if ln.strip()]
+    if text is None:
+        return []
+    # #811 AR-37: lines as git and the native engine read them (LF, one trailing CR dropped).
+    # str.splitlines() also broke on U+001C..U+001E, VT, FF, NEL, U+2028/9 and a bare CR, so a
+    # complete waiver hidden behind one inside another record's why field read as its own line.
+    lines = (ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n"))
+    return [ln for ln in lines if ln.strip()]
 
 
 def base_grant_pubkey(repo, ref, decisions):
@@ -1122,15 +1592,43 @@ def _waiver_records(waivers, decisions, grant_pub, verified_only=True):
         record = decisions.parse_line(line)
         if record is not None and record["id"].strip().startswith(_WAIVER_ID_PREFIX):
             records.append(record)
+    # A waiver id with any record whose stamp cannot be read grants nothing: dropping only that
+    # record could drop the retirement and leave the grant standing (#811 AR-09, fail closed).
+    # The same for a record holding a line-break character, which standing() drops as malformed
+    # (#811 AR-37): read as one line, a `superseded` written with one must still retire.
+    unreadable = {r["id"].strip() for r in records
+                  if decisions._instant(r.get("ts", "")) == decisions._UNDATED
+                  or decisions._has_line_break(r.get("raw", ""))}
+    records = [r for r in records if r["id"].strip() not in unreadable]
     if verified_only:
-        records = decisions.standing(records, grant_pub)
+        stood = decisions.standing(records, grant_pub)
+        # The newest one-way line on a waiver id must itself stand, or the id grants nothing:
+        # standing() drops a one-way line whose signature nothing verifies (no key pinned, or
+        # the pinned key does not verify it), and dropping only that line dropped the
+        # retirement and left the older grant standing (#811 AR-114; fail closed, as AR-09 did for an
+        # unreadable stamp).
+        kept = {id(r) for r in stood}
+        newest = {}
+        for position, record in enumerate(records):
+            if record["class"] != "one-way":
+                continue
+            key = decisions.recency(record, position)
+            if record["id"] not in newest or key > newest[record["id"]][0]:
+                newest[record["id"]] = (key, record)
+        blocked = {ident for ident, (_key, record) in newest.items() if id(record) not in kept}
+        records = [r for r in stood if r["id"] not in blocked]
     return decisions.active(records)
 
 
 def _scoped_allows(finding, records):
     """The standing `allow` records whose id scope covers this finding's rule and path."""
     for record in records:
-        if record["answer"].strip().lower() not in _WAIVER_GRANTS:
+        # The answer field as written, padded only by space or tab (#811 AR-37): parse_line()'s
+        # str.strip() also takes U+001C..U+001F and Unicode spaces, so `allow\x1f` granted here
+        # and not in the native engine. The raw line splits into the same fields parse_line saw.
+        fields = record.get("raw", "").split("\u00b7")
+        answer = fields[3].strip(" \t") if len(fields) > 3 else ""
+        if answer.lower() not in _WAIVER_GRANTS:
             continue
         rule, _sep, scope = record["id"].strip()[len(_WAIVER_ID_PREFIX):].partition(":")
         if rule == finding["rule"] and _path_waived_by(scope, finding["path"]):
