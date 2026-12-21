@@ -650,9 +650,64 @@ def shape_key(text):
 
 
 def lowering(before_text, after_text):
-    """How `after_text` lowers `before_text` (same-key constraints lines), or None: a number that
-    went down (`_value_lowering`), else a tolerance or ceiling that went up (`_loosening`)."""
+    """How `after_text` lowers `before_text` (same-key constraints lines), or None: a dotted
+    version that went down (`_version_lowering`), else a number that went down
+    (`_value_lowering`), else a tolerance or ceiling that went up (`_loosening`)."""
+    detail, before_text, after_text = _version_lowering(before_text, after_text)
+    if detail:
+        return detail
     return _value_lowering(before_text, after_text) or _loosening(before_text, after_text)
+
+
+# A dotted token: `3.11`, `8.30.1`. Read as a decimal, `8.30.1` was 8.3 and then 1 (#811 AR-36).
+_DOTTED = re.compile(r"[0-9]+(?:\.[0-9]+)+")
+
+
+def _dotted_tokens(folded):
+    """[(span, text)] of the dotted tokens of an NFKC-folded line, outside dates, issue refs and
+    upper-case row ids (`_NOT_A_THRESHOLD`, which `numbers()` sets aside too)."""
+    skip = [m.span() for m in _NOT_A_THRESHOLD.finditer(folded)]
+    return [(m.span(), m.group(0)) for m in _DOTTED.finditer(folded)
+            if not any(s < m.end() and m.start() < e for s, e in skip)]
+
+
+def _version_lowering(before_text, after_text):
+    """(detail, before, after) for dotted versions (#811 AR-36). A token of three or more
+    components is a version, compared component-wise: `8.30.1` -> `8.4.0` is a downgrade and
+    `8.9.1` -> `8.10.0` an upgrade. When both lines carry the same number of versions and none
+    went down, the versions are blanked out of the texts returned, so the decimal reading below
+    never sees `8.10.0` as 8.1. A two-component token is a decimal or a version and nothing on the
+    line says which: when its decimal order and its component order disagree (`3.9` against
+    `3.11`) the change is flagged as ambiguous rather than guessed."""
+    b_fold = unicodedata.normalize("NFKC", before_text)
+    a_fold = unicodedata.normalize("NFKC", after_text)
+    b_tok, a_tok = _dotted_tokens(b_fold), _dotted_tokens(a_fold)
+
+    def parts(token):
+        return tuple(int(p) for p in token.split("."))
+
+    b_ver = [t for t in b_tok if t[1].count(".") >= 2]
+    a_ver = [t for t in a_tok if t[1].count(".") >= 2]
+    if len(b_ver) == len(a_ver):
+        for (_bs, old), (_as, new) in zip(b_ver, a_ver, strict=True):
+            if parts(new) < parts(old):
+                return f"{old} -> {new}", before_text, after_text
+    b_dec = [t for _s, t in b_tok if t.count(".") == 1]
+    a_dec = [t for _s, t in a_tok if t.count(".") == 1]
+    if len(b_dec) == len(a_dec):
+        for old, new in zip(b_dec, a_dec, strict=True):
+            by_value = (float(new) > float(old)) - (float(new) < float(old))
+            by_part = (parts(new) > parts(old)) - (parts(new) < parts(old))
+            if by_value != by_part:
+                return (f"{old} -> {new}: a version or a decimal, the order is ambiguous",
+                        before_text, after_text)
+    if b_ver and len(b_ver) == len(a_ver):
+        def blank(folded, spans):
+            for (start, end), _t in reversed(spans):
+                folded = folded[:start] + " " + folded[end:]
+            return folded
+        return None, blank(b_fold, b_ver), blank(a_fold, a_ver)
+    return None, before_text, after_text
 
 
 # A floor cue (the number is a minimum; the native engine's `floor_cue_re`), and the direction

@@ -476,6 +476,65 @@ class TestLoosenedTolerancesAR10(FloorGuardBase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class TestDottedVersionsAR36(FloorGuardBase):
+    """#811 AR-36: a dotted version was read as a decimal. `>= 3.11` -> `>= 3.9` was clean in both
+    engines (3.9 is "more" than 3.11), `8.9.1` -> `8.10.0` was flagged as `8.9 -> 8.1`, and
+    `8.30.1` -> `8.4.0` was flagged by one engine and clean in the other. A token of three or more
+    components is a version and is compared component-wise; a two-component token whose decimal
+    and component orders disagree is flagged as ambiguous rather than guessed."""
+
+    BEFORE = """# CONSTRAINTS
+
+| id | dimension | floor |
+|----|-----------|-------|
+| S1 | scanner | scanner pinned 8.30.1 |
+| S2 | scanner2 | scanner pinned 8.9.1 |
+| S3 | py | python >= 3.11 |
+| S4 | py2 | python >= 3.9 |
+| S5 | score | score >= 1.0 |
+"""
+
+    def _move(self, old, new):
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE)
+        self.commit("constraints")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE.replace(old, new, 1))
+        self.commit("move")
+        return run_guard(self.repo, "--base", "main")
+
+    def test_a_version_downgrade_is_flagged(self):
+        for old, new, line, detail in (("pinned 8.30.1", "pinned 8.4.0", 5, "8.30.1 -> 8.4.0"),
+                                       ("pinned 8.30.1", "pinned 8.9.1", 5, "8.30.1 -> 8.9.1"),
+                                       ("pinned 8.9.1", "pinned 8.9.0", 6, "8.9.1 -> 8.9.0")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"[threshold-lowered] CONSTRAINTS.md:{line} ({detail})", r.stderr)
+
+    def test_a_version_upgrade_is_clean(self):
+        for old, new in (("pinned 8.9.1", "pinned 8.10.0"), ("pinned 8.30.1", "pinned 8.30.2"),
+                         ("pinned 8.30.1", "pinned 9.0.0")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_two_component_change_whose_orders_disagree_is_flagged_as_ambiguous(self):
+        for old, new, detail in ((">= 3.11", ">= 3.9", "3.11 -> 3.9"),
+                                 (">= 3.9", ">= 3.10", "3.9 -> 3.10")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"({detail}: a version or a decimal, the order is ambiguous)",
+                              r.stderr)
+
+    def test_a_decimal_whose_orders_agree_reads_as_before(self):
+        r = self._move("score >= 1.0", "score >= 0.9")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("(1 -> 0.9)", r.stderr)
+        r = self._move("score >= 1.0", "score >= 1.5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class TestNativeFormsInTheReferenceGuardAR11(FloorGuardBase):
     """#811 AR-11: ten bar-lowering forms the native floor flagged were clean in the reference
     floor, the one CI runs. Trigger tokens are split so this file never trips them."""
