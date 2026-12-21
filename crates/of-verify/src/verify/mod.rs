@@ -336,6 +336,26 @@ fn criterion_family(token: &str) -> &str {
     }
 }
 
+/// #811 AR-31: a counted family written with a letter or decimal suffix or in another case
+/// (`AC-1a`, `AC-2.1`, `ac-3`). The extractor counts none of them and `crit_shaped_re` misses them,
+/// so they are flagged here, never counted. A `.` continues an id only when a digit follows it.
+/// A lower- or mixed-case token counts only first on its line, after an optional list marker or
+/// table pipe (`- ac-3: …`, `| ac-3 |`); in prose it is a slug or a run id (`fr-747853`).
+fn odd_criterion_shape_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b((?:[A-Za-z][A-Za-z0-9]*-\d+)|(?:[A-Za-z]{2,}\d+))((?:[A-Za-z][A-Za-z0-9]*|\.\d+)*)",
+        )
+        .expect("regex")
+    })
+}
+
+fn criterion_lead_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[ \t]*(?:[-*|]|\d+\.)?[ \t]*").expect("regex"))
+}
+
 fn hidden_criterion_ids(content: &str, counted: &BTreeSet<String>) -> BTreeMap<String, usize> {
     let prefixes: HashSet<&str> = counted.iter().map(|c| criterion_family(c)).collect();
     let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
@@ -348,6 +368,22 @@ fn hidden_criterion_ids(content: &str, counted: &BTreeSet<String>) -> BTreeMap<S
             }
             if prefixes.contains(criterion_family(tok)) {
                 hidden.entry(tok.to_string()).or_insert(ln);
+            }
+        }
+        let lead = criterion_lead_re().find(line).map_or(0, |m| m.end());
+        for caps in odd_criterion_shape_re().captures_iter(line) {
+            let base = &caps[1];
+            let suffix = &caps[2];
+            let tok = format!("{base}{suffix}");
+            let upper = base.to_ascii_uppercase();
+            if counted.contains(&tok) || (suffix.is_empty() && counted.contains(&upper)) {
+                continue;
+            }
+            if base != upper && caps.get(0).map_or(0, |m| m.start()) != lead {
+                continue;
+            }
+            if prefixes.contains(criterion_family(&upper)) {
+                hidden.entry(tok).or_insert(ln);
             }
         }
     }
@@ -4138,6 +4174,26 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar31_suffixed_and_lower_case_ids_are_flagged_not_counted() {
+        let text = "frozen\n- AC-1: sum\n- AC-1a: two\n- AC-1b: three\n- AC-2.1: none\n\
+                    - AC-2.2: nan\n- ac-3: total\n| Ac-4 | t |\n";
+        let counted = extract_criterion_ids(text).expect("ids");
+        let want: BTreeSet<String> = ["AC-1", "AC-2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(counted, want, "the extractor's blind spot has changed");
+        let hidden: Vec<String> = hidden_criterion_ids(text, &counted).into_keys().collect();
+        assert_eq!(
+            hidden,
+            ["AC-1a", "AC-1b", "AC-2.1", "AC-2.2", "Ac-4", "ac-3"],
+            "{hidden:?}"
+        );
+        // A sentence end, a case-only spelling of a counted id, and prose stay unflagged.
+        let prose = "# Contract ac-747853\n- AC-1: sum\n- AC-2: unlike AC-1, branch ac-12-fix.\n\
+                     Read ac-2. Then sha256, utf-8, RFC-7519.\n";
+        let counted = extract_criterion_ids(prose).expect("ids");
+        assert!(hidden_criterion_ids(prose, &counted).is_empty());
+    }
 
     #[test]
     fn ar34_an_intent_of_information_separators_is_empty() {
