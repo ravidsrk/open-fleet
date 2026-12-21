@@ -38,7 +38,9 @@ fn waiver_records(
     // record could drop the retirement and leave the grant standing (#811 AR-09, fail closed).
     let unreadable: std::collections::HashSet<String> = records
         .iter()
-        .filter(|r| decisions::instant(&r.ts).is_none())
+        // The same for a record holding a line-break character, which standing() drops as
+        // malformed (#811 AR-37): a `superseded` written with one must still retire.
+        .filter(|r| decisions::instant(&r.ts).is_none() || decisions::has_line_break(&r.raw))
         .map(|r| r.id.trim().to_string())
         .collect();
     records.retain(|r| !unreadable.contains(r.id.trim()));
@@ -83,7 +85,15 @@ fn waiver_records(
 fn scoped_allows<'a>(finding: &Finding, records: &'a [DecisionRecord]) -> Vec<&'a DecisionRecord> {
     let mut out = Vec::new();
     for rec in records {
-        if !rec.answer.trim().eq_ignore_ascii_case("allow") {
+        // The answer field as written, padded only by space or tab, as the reference engine
+        // compares it (#811 AR-37): `trim()` also took Unicode spaces, so `allow\u{a0}` granted.
+        let answer = rec
+            .raw
+            .split(decisions::SEP_CHAR)
+            .nth(3)
+            .unwrap_or("")
+            .trim_matches(|c| c == ' ' || c == '\t');
+        if !answer.eq_ignore_ascii_case("allow") {
             continue;
         }
         let rest = &rec.id.trim()[WAIVER_ID_PREFIX.len()..];

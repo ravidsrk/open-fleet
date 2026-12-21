@@ -502,6 +502,28 @@ class TestUnpinnedOneWayLinesReadAlikeAR35(DecisionsBase):
         self.assertIn("door-8", r.stdout)
 
 
+class TestInformationSeparatorsAreLineBreaksAR37(DecisionsBase):
+    """#811 AR-37: U+001C..U+001E end a line for str.splitlines() and for nothing else that reads
+    the ledger, so `check` called a file valid that the reference floor read as two records. Both
+    engines now refuse them where they refuse every other line-break character."""
+
+    def test_check_refuses_a_record_holding_a_separator(self):
+        for sep in ("\x1c", "\x1d", "\x1e"):
+            with self.subTest(sep=repr(sep)):
+                self.seed([f"2026-09-01T00:00:00Z · gate-1 · mechanical · retry · flaky{sep}net · t-1"])
+                r = self.run_dec("check")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("line break", r.stderr)
+
+    def test_append_refuses_a_field_holding_a_separator(self):
+        for sep in ("\x1c", "\x1d", "\x1e"):
+            with self.subTest(sep=repr(sep)):
+                r = self.append("gate-2", "mechanical", "retry", f"flaky{sep}network")
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("line break", r.stderr)
+        self.assertFalse(self.log.exists() and "gate-2" in self.log.read_text(encoding="utf-8"))
+
+
 class TestTally(DecisionsBase):
     def _zeros(self, lens, n, then=None):
         lines = [f"2026-09-{i + 1:02d}T00:00:00Z · lens-tally:{lens} · mechanical · 0 · "

@@ -2113,6 +2113,52 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("1 waived", r.stdout)
 
+    # Every separator str.splitlines() honours inside a line and git does not (#811 AR-37).
+    HIDDEN_BREAKS = ("\x1c", "\x1d", "\x1e", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", "\r")
+
+    def test_a_waiver_hidden_behind_an_invisible_separator_does_not_grant(self):
+        # #811 AR-37: the base ledger was split with str.splitlines(), so a complete waiver
+        # written after one of these characters inside another record's why field read as a line
+        # of its own and granted in the reference engine; git, `decisions check` and the native
+        # engine see one line.
+        for sep in self.HIDDEN_BREAKS:
+            with self.subTest(sep=repr(sep)):
+                carrier = ("2026-09-09T00:00:00Z · lens-tally:perf · mechanical · 0 · no hot path"
+                           + sep + grant_row(self.ID))
+                land_on_base(self.repo, {"docs/DECISIONS.md": carrier + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, f"{sep!r}: a hidden waiver granted: {r.stdout}")
+                self.assertNotIn("waived", r.stdout)
+
+    def test_an_answer_padded_with_an_invisible_character_does_not_grant(self):
+        # #811 AR-37: the answer was compared after str.strip(), which also removes the
+        # information separators and Unicode spaces: `allow\x1f` granted in the reference engine
+        # only, `allow\xa0` in both. Only a space or a tab around `allow` is padding.
+        for answer in ("allow\x1f", "allow\x1c", "allow\xa0", "\u2003allow"):
+            with self.subTest(answer=repr(answer)):
+                land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID, answer=answer)
+                                         + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, f"{answer!r} granted: {r.stdout}")
+        land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID, answer=" \tAllow\t")
+                                 + "\n"})
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 waived", r.stdout)
+
+    def test_a_retirement_carrying_a_line_break_character_still_retires(self):
+        # #811 AR-37: a record holding a line-break character is malformed and standing() drops
+        # it, so a `superseded` written with one left the older grant granting. Read as one line,
+        # as git reads it, a waiver id with such a record now grants nothing (fail closed, as an
+        # unreadable stamp does).
+        for sep in self.HIDDEN_BREAKS:
+            with self.subTest(sep=repr(sep)):
+                land_on_base(self.repo, {"docs/DECISIONS.md": grant_row(self.ID) + "\n" + grant_row(
+                    self.ID, answer="superseded", ts="2026-09-11T00:00:00Z", klass="mechanical",
+                    source="", why="the parser" + sep + "landed") + "\n"})
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, f"{sep!r}: a retired waiver granted: {r.stdout}")
+
     def test_a_pinned_base_key_requires_a_signature_that_verifies(self):
         seed = os.urandom(32)
         cases = (("unsigned", grant_row(self.ID), 1),

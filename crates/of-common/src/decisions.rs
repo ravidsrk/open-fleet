@@ -159,11 +159,21 @@ pub fn has_invisible_cf(text: &str) -> bool {
     text.chars().any(is_unicode_cf)
 }
 
+/// LF, CR, or any Unicode/ASCII vertical line break, U+001C..U+001E included: Python's
+/// `str.splitlines()` ends a line at those too (#811 AR-37).
 pub fn has_line_break(text: &str) -> bool {
     text.chars().any(|c| {
         matches!(
             c,
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{0085}' | '\x0b' | '\x0c'
+            '\n' | '\r'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{0085}'
+                | '\x0b'
+                | '\x0c'
+                | '\x1c'
+                | '\x1d'
+                | '\x1e'
         )
     })
 }
@@ -790,6 +800,19 @@ mod tests {
         // valid grant: grant_problems() refuses each, which is what the floor guard checks).
         let kept = standing(&all, None);
         assert_eq!(kept, all);
+    }
+
+    #[test]
+    fn ar37_information_separators_are_line_breaks() {
+        for sep in ['\x1c', '\x1d', '\x1e', '\x0b', '\u{2028}'] {
+            assert!(has_line_break(&format!("flaky{sep}net")), "{sep:?}");
+            let rec = mk_record("g-1", "mechanical", "retry", &format!("flaky{sep}net"));
+            assert!(
+                !validate_record(&rec, None).is_empty(),
+                "{sep:?} passed check"
+            );
+        }
+        assert!(!has_line_break("flaky\x1fnet"));
     }
 
     #[test]

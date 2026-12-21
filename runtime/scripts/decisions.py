@@ -282,7 +282,9 @@ def _has_invisible_cf(text):
     return any(unicodedata.category(ch) == "Cf" for ch in (text or ""))
 
 
-_LINE_BREAK_CHARS = ("\n", "\r", "\u2028", "\u2029", "\x85", "\x0b", "\x0c")
+# U+001C..U+001E end a line for str.splitlines() too, so a record holding one read as two to a
+# splitlines() reader and as one to git and the native engine (#811 AR-37): refused like the rest.
+_LINE_BREAK_CHARS = ("\n", "\r", "\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")
 
 
 def _has_line_break(text):
