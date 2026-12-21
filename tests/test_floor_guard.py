@@ -601,6 +601,72 @@ class TestNativeFormsInTheReferenceGuardAR11(FloorGuardBase):
                          self.RS_IT.replace("    assert_eq!(add(1, 2), 3);\n", "    add(1, 2);\n"))
         self._assert_flags(r, "assertion-removed", "assertion")
 
+class TestMeasuresReadAlikeInBothEngines(FloorGuardBase):
+    """One constraints line, read as lowered by one engine and as clean by the other: two floors
+    swapped, a unit widened under an unchanged number, a ceiling raised while its clause moved,
+    a second number under `min`/`max`, a lower number after a comparator that a word follows."""
+
+    BEFORE = """# CONSTRAINTS
+
+| id | dimension | floor |
+|----|-----------|-------|
+| T46 | latency | p95 < 200 ms |
+| T03 | reviewers | min 5 reviewers |
+| T07 | size | max 5 MB |
+
+- N26: coverage 85, branch 70
+- N30: bundle at most 500 KB
+- N49: max 5 MB, min 2 reviewers
+- N08: coverage 80
+- N12: line coverage >= 80
+"""
+
+    def _move(self, old, new):
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE)
+        self.commit("constraints")
+        git(self.repo, "branch", "-f", "main")
+        write(self.repo, "CONSTRAINTS.md", self.BEFORE.replace(old, new, 1))
+        self.commit("edit")
+        return run_guard(self.repo, "--base", "main")
+
+    def _flagged(self, rows):
+        for old, new, detail in rows:
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("threshold-lowered", r.stderr)
+                self.assertIn(f"({detail})", r.stderr)
+
+    def test_floors_swapped_on_one_line_are_flagged(self):
+        self._flagged((("coverage 85, branch 70", "coverage 70, branch 85", "85 -> 70"),))
+
+    def test_a_unit_widened_under_an_unchanged_number_is_flagged(self):
+        self._flagged((("p95 < 200 ms", "p95 < 200 s", "200ms -> 200s"),
+                       ("at most 500 KB", "at most 500 MB", "500kb -> 500mb")))
+
+    def test_a_ceiling_raised_while_its_clause_moves_is_flagged(self):
+        self._flagged((("max 5 MB, min 2 reviewers", "min 2 reviewers, max 9 MB", "5 -> 9"),))
+
+    def test_a_second_number_under_a_short_bound_word_is_flagged(self):
+        self._flagged((("min 5 reviewers |", "min 5 reviewers, min 2 on hotfix |",
+                        "a floor-shaped number was added: 2"),
+                       ("| max 5 MB |", "| max 5 MB, max 50 for vendored |",
+                        "a floor-shaped number was added: 50")))
+
+    def test_a_lower_number_after_a_comparator_is_flagged(self):
+        self._flagged((("- N08: coverage 80", "- N08: coverage 80 (>= 60 on legacy)", "80 -> 60"),
+                       ("line coverage >= 80", "line coverage >= 80, >= 60 legacy", "80 -> 60")))
+
+    def test_a_reworded_or_raised_floor_stays_clean(self):
+        for old, new in (("coverage 85, branch 70", "line coverage 85, branch coverage 70"),
+                         ("coverage 85, branch 70", "coverage 90, branch 70"),
+                         ("min 5 reviewers |", "min 6 reviewers |"),
+                         ("- N08: coverage 80", "- N08: coverage 80 (>= 90 on core)")):
+            with self.subTest(old=old, new=new):
+                r = self._move(old, new)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class TestUntrackedAndWaivers(FloorGuardBase):
     def test_untracked_file_is_in_scope(self):
         write(self.repo, "src/new.py", "value = 1  # noqa\n")
