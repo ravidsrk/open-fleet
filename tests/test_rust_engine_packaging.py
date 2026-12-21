@@ -2,11 +2,13 @@
 """Contract tests for the Wave 1 Rust engine workspace, launcher, and npm packaging."""
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -463,3 +465,157 @@ class TheChecksumClaimIsHonestAR59(unittest.TestCase):
         self.assertEqual([ln for ln in code if "--clobber" in ln], [])
         self.assertIn('gh release upload "$TAG_NAME" dist/*', wf)
 
+
+class TheDownloadChecksumIsEnforcedAR66(unittest.TestCase):
+    """#811 AR-66: run the installers' download branch for real, offline. A `curl` shim on PATH
+    (the shell installers) and an injected `https.get` (the npm wrapper) serve the release assets
+    from a local directory and record each URL; nothing reaches the network. A correct digest
+    installs; a tampered binary or an empty `.sha256` is refused and installs nothing. Each
+    refusal fails if the installer's comparison is replaced by `true`."""
+
+    CURL_SHIM = (
+        "#!/bin/sh\n"
+        "# Offline stand-in for curl: serves release assets from $FAKE_RELEASE_DIR.\n"
+        "out=''; url=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) out=\"$2\"; shift 2 ;;\n"
+        "    --proto|--retry|--connect-timeout) shift 2 ;;\n"
+        "    -*) shift ;;\n"
+        "    *) url=\"$1\"; shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "printf '%s\\n' \"$url\" >> \"$FAKE_FETCH_LOG\"\n"
+        "src=\"$FAKE_RELEASE_DIR/${url##*/}\"\n"
+        "[ -f \"$src\" ] || exit 22\n"
+        "cp \"$src\" \"$out\"\n"
+    )
+    HTTPS_SHIM = (
+        "// Offline stand-in for https.get: serves release assets from FAKE_RELEASE_DIR.\n"
+        "const fs = require('fs'); const https = require('https'); const path = require('path');\n"
+        "const { EventEmitter } = require('events'); const { Readable } = require('stream');\n"
+        "https.get = function (url, opts, cb) {\n"
+        "  const u = new URL(String(url));\n"
+        "  fs.appendFileSync(process.env.FAKE_FETCH_LOG, u.toString() + '\\n');\n"
+        "  const file = path.join(process.env.FAKE_RELEASE_DIR, path.basename(u.pathname));\n"
+        "  const req = new EventEmitter();\n"
+        "  process.nextTick(() => {\n"
+        "    const found = fs.existsSync(file);\n"
+        "    const res = Readable.from(found ? [fs.readFileSync(file)] : []);\n"
+        "    res.statusCode = found ? 200 : 404; res.headers = {};\n"
+        "    cb(res);\n"
+        "  });\n"
+        "  return req;\n"
+        "};\n"
+    )
+    ENGINE = b"#!/bin/sh\necho fake-engine-ran \"$@\"\n"
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="of-ar66-")
+        self.addCleanup(td.cleanup)
+        self.tmp = Path(td.name)
+        self.version = (ROOT / "ENGINE_VERSION").read_text(encoding="utf-8").strip()
+        machine = os.uname().machine
+        self.arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+        self.asset = f"open-fleet-{'darwin' if os.uname().sysname == 'Darwin' else 'linux'}-{self.arch}"
+        shims = self.tmp / "shims"
+        shims.mkdir()
+        (shims / "curl").write_text(self.CURL_SHIM, encoding="utf-8")
+        (shims / "curl").chmod(0o755)
+        (self.tmp / "https-shim.js").write_text(self.HTTPS_SHIM, encoding="utf-8")
+        self.log = self.tmp / "fetched.log"
+        self.env = {
+            "PATH": f"{shims}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "HOME": str(self.tmp / "home"),
+            "TMPDIR": str(self.tmp),
+            "FAKE_FETCH_LOG": str(self.log),
+        }
+
+    def release(self, label, binary, digest_text):
+        rel = self.tmp / f"release-{label}"
+        rel.mkdir()
+        (rel / self.asset).write_bytes(binary)
+        (rel / f"{self.asset}.sha256").write_text(digest_text, encoding="utf-8")
+        return rel
+
+    def cases(self):
+        good = hashlib.sha256(self.ENGINE).hexdigest()
+        return {
+            "correct": (self.ENGINE, f"{good}  {self.asset}\n"),
+            "tampered": (self.ENGINE + b"# swapped\n", f"{good}  {self.asset}\n"),
+            "empty-sha256": (self.ENGINE, ""),
+        }
+
+    def run_tool(self, argv, release, **extra):
+        env = {**self.env, "FAKE_RELEASE_DIR": str(release), **extra}
+        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300)
+
+    def test_install_engine_sh_installs_only_a_binary_that_matches_its_digest(self):
+        for label, (binary, digest) in self.cases().items():
+            with self.subTest(case=label):
+                dest = self.tmp / f"bin-{label}"
+                r = self.run_tool(["sh", str(ROOT / "scripts" / "install-engine.sh")],
+                                  self.release(f"inst-{label}", binary, digest),
+                                  OPEN_FLEET_INSTALL_DIR=str(dest))
+                installed = dest / "open-fleet"
+                if label == "correct":
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(installed.read_bytes(), self.ENGINE)
+                    self.assertIn("sha256 verified", r.stdout)
+                else:
+                    self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("checksum mismatch", r.stderr)
+                    self.assertFalse(installed.exists(), "a refused download was installed")
+                    self.assertEqual(sorted(p.name for p in dest.iterdir()) if dest.exists() else [], [])
+        urls = self.log.read_text(encoding="utf-8").split()
+        base = f"https://github.com/ravidsrk/open-fleet/releases/download/engine-v{self.version}/{self.asset}"
+        self.assertEqual(set(urls), {base, f"{base}.sha256"})
+
+    def test_the_posix_launcher_runs_only_a_binary_that_matches_its_digest(self):
+        checkout = self.tmp / "checkout"
+        (checkout / "scripts").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts" / "open-fleet", checkout / "scripts" / "open-fleet")
+        shutil.copy2(ROOT / "ENGINE_VERSION", checkout / "ENGINE_VERSION")
+        for label, (binary, digest) in self.cases().items():
+            with self.subTest(case=label):
+                cache = self.tmp / f"cache-{label}"
+                r = self.run_tool(["sh", str(checkout / "scripts" / "open-fleet"), "doctor"],
+                                  self.release(f"launch-{label}", binary, digest),
+                                  OPEN_FLEET_CACHE_DIR=str(cache))
+                cached = cache / self.version / "open-fleet"
+                if label == "correct":
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.strip(), "fake-engine-ran doctor")
+                    self.assertEqual(cached.read_bytes(), self.ENGINE)
+                else:
+                    self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("SHA-256 verification failed", r.stderr)
+                    self.assertNotIn("fake-engine-ran", r.stdout)
+                    self.assertFalse(cached.exists(), "a refused download was cached")
+
+    def test_the_npm_wrapper_runs_only_a_binary_that_matches_its_digest(self):
+        node = shutil.which("node")
+        pkg = self.tmp / "pkg" / "cli"
+        (pkg / "bin").mkdir(parents=True)
+        shutil.copy2(ROOT / "cli" / "bin" / "open-fleet.js", pkg / "bin" / "open-fleet.js")
+        shutil.copy2(ROOT / "cli" / "package.json", pkg / "package.json")
+        for label, (binary, digest) in (self.cases().items() if node else ()):
+            with self.subTest(case=label):
+                cache = self.tmp / f"npm-cache-{label}"
+                r = self.run_tool([node, "-r", str(self.tmp / "https-shim.js"),
+                                   str(pkg / "bin" / "open-fleet.js"), "doctor"],
+                                  self.release(f"npm-{label}", binary, digest),
+                                  OPEN_FLEET_CACHE_DIR=str(cache))
+                cached = cache / self.version / "open-fleet"
+                if label == "correct":
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.strip(), "fake-engine-ran doctor")
+                    self.assertEqual(cached.read_bytes(), self.ENGINE)
+                else:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("SHA-256 verification failed", r.stderr)
+                    self.assertNotIn("fake-engine-ran", r.stdout)
+                    self.assertFalse(cached.exists(), "a refused download was cached")
+        # Without Node.js on the host only the next-strongest fact holds: the comparison itself.
+        js = (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8")
+        self.assertTrue("if (!expected || expected !== actual) {" in js, "the digest comparison is gone")
