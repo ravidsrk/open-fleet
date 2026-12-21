@@ -572,13 +572,22 @@ fn charge_moved_assertions(
     }
 }
 
+/// Unchanged lines before change line `line` of `path` on its own side: two change lines share
+/// a `--unified=0` hunk exactly when this count is equal (#811 AR-42).
+fn unchanged_before(rows: &[DiffLine], path: &str, line: usize) -> usize {
+    line - rows
+        .iter()
+        .filter(|(p, n, _)| p == path && *n < line)
+        .count()
+}
+
 fn flag_undiscoverable_renames(
     added: &[DiffLine],
     removed: &[DiffLine],
     findings: &mut Vec<Finding>,
 ) {
-    let mut removed_defs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (path, _, text) in removed {
+    let mut removed_defs: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    for (path, line, text) in removed {
         if rules::test_path_re().is_match(path) {
             if let Some(caps) = rules::test_def_re().captures(text) {
                 let name = &caps[1];
@@ -586,7 +595,7 @@ fn flag_undiscoverable_renames(
                     removed_defs
                         .entry(path.clone())
                         .or_default()
-                        .push(name.to_string());
+                        .push((name.to_string(), *line));
                 }
             }
         }
@@ -594,14 +603,16 @@ fn flag_undiscoverable_renames(
     if removed_defs.is_empty() {
         return;
     }
-    let mut added_defs: HashMap<&str, Vec<(String, usize)>> = HashMap::new();
+    let mut added_defs: HashMap<&str, Vec<(String, usize, bool)>> = HashMap::new();
     for (path, line, text) in added {
         if removed_defs.contains_key(path) {
             if let Some(caps) = rules::test_def_re().captures(text) {
-                added_defs
-                    .entry(path.as_str())
-                    .or_default()
-                    .push((caps[1].to_string(), *line));
+                let func = !text.trim_start().starts_with("class");
+                added_defs.entry(path.as_str()).or_default().push((
+                    caps[1].to_string(),
+                    *line,
+                    func,
+                ));
             }
         }
     }
@@ -610,14 +621,15 @@ fn flag_undiscoverable_renames(
             .get(path.as_str())
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        let still_defined: HashSet<&str> = new.iter().map(|(n, _)| n.as_str()).collect();
-        for name in names {
+        let still_defined: HashSet<&str> = new.iter().map(|(n, _, _)| n.as_str()).collect();
+        for (name, old_line) in names {
             if still_defined.contains(name.as_str()) {
                 continue;
             }
             let prefix: String = name.chars().take(4).collect();
             let name_low = name.to_ascii_lowercase();
-            for (other, line) in new {
+            let mut renamed = false;
+            for (other, line, _) in new {
                 if other != &name
                     && other.to_ascii_lowercase().ends_with(&name_low)
                     && !other.starts_with(&prefix)
@@ -629,9 +641,103 @@ fn flag_undiscoverable_renames(
                         *line,
                         "renamed-out-of-discovery",
                     );
+                    renamed = true;
                     break;
                 }
             }
+            if renamed {
+                continue;
+            }
+            // #811 AR-42: replaced in the same hunk by a function its runner does not collect
+            // (`def test_total` -> `def total_check`). A class is left out: unittest collects a
+            // TestCase subclass whatever its name.
+            let key = unchanged_before(removed, &path, old_line);
+            for (other, line, func) in new {
+                if *func
+                    && !other.starts_with(&prefix)
+                    && unchanged_before(added, &path, *line) == key
+                {
+                    flag_finding(
+                        findings,
+                        "test-made-easier",
+                        &path,
+                        *line,
+                        "renamed-undiscoverable",
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A test file moved to a basename its runner does not collect (#811 AR-42): a deleted file
+/// whose basename is collected and whose substantive lines mostly reappear in one added file,
+/// the destination holding most of them, is flagged there when its basename is not collected.
+fn flag_undiscoverable_moves(
+    added: &[DiffLine],
+    removed: &[DiffLine],
+    gone_cache: &mut HashMap<String, bool>,
+    repo: &Path,
+    findings: &mut Vec<Finding>,
+) {
+    let basename = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+    let mut removed_by_path: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (p, _, t) in removed {
+        removed_by_path
+            .entry(p.as_str())
+            .or_default()
+            .push(t.as_str());
+    }
+    let mut added_by_path: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (p, _, t) in added {
+        added_by_path
+            .entry(p.as_str())
+            .or_default()
+            .push(t.as_str());
+    }
+    for (&path, lines) in &removed_by_path {
+        if !rules::discovery_file_re().is_match(&basename(path))
+            || !path_gone(gone_cache, repo, path)
+        {
+            continue;
+        }
+        let old = substantive_counts(lines);
+        let total: usize = old.values().sum();
+        if total == 0 {
+            continue;
+        }
+        let mut everywhere: HashMap<String, usize> = HashMap::new();
+        let mut best: Option<&str> = None;
+        let mut best_shared = 0usize;
+        for (&other, new_lines) in &added_by_path {
+            if other == path {
+                continue;
+            }
+            let new = substantive_counts(new_lines);
+            for (k, &v) in &new {
+                *everywhere.entry(k.clone()).or_insert(0) += v;
+            }
+            let shared = intersect_sum(&old, &new);
+            if shared > best_shared {
+                best = Some(other);
+                best_shared = shared;
+            }
+        }
+        let Some(dest) = best else {
+            continue;
+        };
+        if (intersect_sum(&old, &everywhere) as f64) < MOVE_SIMILARITY * (total as f64) {
+            continue;
+        }
+        if !rules::discovery_file_re().is_match(&basename(dest)) {
+            flag_finding(
+                findings,
+                "test-made-easier",
+                dest,
+                1,
+                "moved-out-of-discovery",
+            );
         }
     }
 }
@@ -822,6 +928,17 @@ fn flag_multiline_stubs(added: &[DiffLine], findings: &mut Vec<Finding>) {
     }
 }
 
+/// Whether `path` is gone from HEAD and from the work tree: a wholly deleted file.
+fn path_gone(cache: &mut HashMap<String, bool>, repo: &Path, path: &str) -> bool {
+    *cache.entry(path.to_string()).or_insert_with(|| {
+        let spec = format!("HEAD:{path}");
+        let in_head = gitexec::run_git_repo(repo, &["cat-file", "-e", &spec], &[])
+            .map(|o| o.code == 0)
+            .unwrap_or(false);
+        !in_head && !repo.join(path).exists()
+    })
+}
+
 /// The first `#[cfg(test)]` line of `path`'s base blob (lines split on LF, as git numbers
 /// them), or past the end when there is none. A blob that cannot be read counts every removed
 /// macro: fail closed (#811 AR-40).
@@ -931,15 +1048,7 @@ pub fn scan(
         if rules::is_media(path) {
             continue;
         }
-        let mut is_gone = |path: &String| {
-            *gone_cache.entry(path.clone()).or_insert_with(|| {
-                let spec = format!("HEAD:{path}");
-                let in_head = gitexec::run_git_repo(repo, &["cat-file", "-e", &spec], &[])
-                    .map(|o| o.code == 0)
-                    .unwrap_or(false);
-                !in_head && !repo.join(path).exists()
-            })
-        };
+        let mut is_gone = |path: &String| path_gone(&mut gone_cache, repo, path);
         if !rules::test_path_re().is_match(path) {
             // A Rust unit test in a `#[cfg(test)]` module of a source file (#811 AR-40).
             if path.ends_with(".rs")
@@ -981,6 +1090,13 @@ pub fn scan(
     flag_multiline_stubs(&added_code, &mut findings);
     charge_moved_assertions(&in_deleted_files, &added_code, &removed_code, &mut findings);
     flag_undiscoverable_renames(&added_code, &removed_code, &mut findings);
+    flag_undiscoverable_moves(
+        &added_code,
+        &removed_code,
+        &mut gone_cache,
+        repo,
+        &mut findings,
+    );
     flag_lowered_rows(
         &added_code,
         &removed_code,

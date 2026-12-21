@@ -36,7 +36,7 @@ open-fleet floor [--base REF] [--constraints PATH] [--waivers PATH] [--repo DIR]
 
 **Rules enforced (all six):**
 1. `silenced-checker` — linter/checker/coverage/scanner suppression comments/attributes on added lines.
-2. `test-made-easier` — skipped/ignored tests + `renamed-out-of-discovery` (`test_x` → `_test_x` / `TestX` → `testX`).
+2. `test-made-easier` — skipped/ignored tests + `renamed-out-of-discovery` (`test_x` → `_test_x` / `TestX` → `testX`), `renamed-undiscoverable` (a test function replaced in the same hunk by one without the discovery prefix) and `moved-out-of-discovery` (a test file moved to a basename its runner does not collect).
 3. `unfinished-work` — stub markers, empty catches, swallowed exception handlers, stub returns.
 4. `assertion-removed` — deleted assertions in surviving or moved (`>= 50%` substantive line similarity) test files (JUnit, Go, pytest-helper and mock assertion calls included), and assertion macros deleted below the base blob's first `#[cfg(test)]` line of a surviving `.rs` source file.
 5. `threshold-lowered` — lowered, deleted, re-keyed, comparator-flipped, or duplicated numbered rows in constraints files (with Unicode NFKC folding).

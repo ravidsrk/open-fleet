@@ -294,6 +294,15 @@ pub fn test_def_re() -> &'static Regex {
     })
 }
 
+/// A test file's basename as its runner collects it (#811 AR-42): pytest `test_*.py` and
+/// `*_test.py`, `go test` `*_test.go`, jest/vitest/mocha `*.test.*` and `*.spec.*`.
+pub fn discovery_file_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^test_[^/]*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.[^./]+$").expect("regex")
+    })
+}
+
 fn pyproject_guard_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*(?:\[[^\]]*)?tool\.(ruff|coverage)\b").expect("regex"))

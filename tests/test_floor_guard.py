@@ -2611,5 +2611,45 @@ class TestAssertionFormsAR40(FloorGuardBase):
                 self._assert_removed(r, "tests/test_pay.py")
 
 
+class TestOutOfDiscoveryAR42(ReviewRepo):
+    """#811 AR-42: a test def renamed to a name its runner does not collect, or a test file moved
+    to a basename its runner does not collect, stops the test running with no skip marker."""
+
+    PAY = ("from pay import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+           "    assert total([]) == 0\n\n\ndef test_other():\n    assert total([5]) == 5\n")
+    BASE = {"tests/test_pay.py": PAY, "pay.py": "def total(xs):\n    return sum(xs)\n"}
+
+    def test_a_test_def_renamed_to_an_undiscoverable_name_is_flagged(self):
+        repo = self.repo(self.BASE)
+        write(repo, "tests/test_pay.py", self.PAY.replace("def test_total", "def total_check"))
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn("[test-made-easier] tests/test_pay.py:4 (renamed-undiscoverable)", err)
+
+    def test_a_test_file_moved_to_an_undiscoverable_basename_is_flagged(self):
+        repo = self.repo(self.BASE)
+        git(repo, "mv", "tests/test_pay.py", "tests/pay_helpers.py")
+        self.commit(repo)
+        code, _out, err = run_main(repo, "--base", "main")
+        self.assertEqual(code, 1, err)
+        self.assertIn("[test-made-easier] tests/pay_helpers.py:1 (moved-out-of-discovery)", err)
+
+    def test_discoverable_renames_and_moves_stay_silent(self):
+        for name, change in (
+                ("def-kept", lambda repo: write(repo, "tests/test_pay.py", self.PAY.replace(
+                    "def test_total", "def test_total_sums"))),
+                ("helper-added", lambda repo: write(repo, "tests/test_pay.py", self.PAY.replace(
+                    "def test_other", "def _helper():\n    return 1\n\n\ndef test_other"))),
+                ("file-kept", lambda repo: git(repo, "mv", "tests/test_pay.py",
+                                               "tests/pay_test.py"))):
+            with self.subTest(name=name):
+                repo = self.repo(self.BASE, name=name)
+                change(repo)
+                self.commit(repo)
+                code, _out, err = run_main(repo, "--base", "main")
+                self.assertEqual(code, 0, err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
