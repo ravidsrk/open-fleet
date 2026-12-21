@@ -1185,6 +1185,32 @@ class TestRecordIntegrity(Base):
         self.assertEqual(self.cli("report").returncode, 2)
         self.assertEqual(self.cli("report", "--run", "run-b").returncode, 1)
 
+    def test_emit_refuses_to_append_onto_a_torn_or_edited_record(self):
+        # AR-49 (#811): emit chained a new event onto a torn or edited line and exited 0, leaving
+        # a record that verify then failed; the Rust twin refused with exit 3 and wrote nothing.
+        base = chain(unit_stream()[:2])
+        lines = base.splitlines()
+        cases = {
+            "torn": base + '{"basis":"observed","clock":"c@h","da\n',
+            "torn-without-newline": base + '{"basis":"observed","clock":"c@h","da',
+            "edited": "\n".join([lines[0].replace('"ref":"fixture:run.start"', '"ref":"fixture:other"'),
+                                 *lines[1:]]) + "\n",
+            "not-an-object": base + "[1, 2]\n",
+            "no-prev": base + json.dumps({"kind": "run.start"}) + "\n",
+            "schema-invalid": chain([*unit_stream()[:2], dict(unit_stream()[1], kind="task.teleported")]),
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.log.parent.mkdir(parents=True, exist_ok=True)
+                self.log.write_text(text, encoding="utf-8")
+                self.assertEqual(self.cli("verify").returncode, 3, name)
+                proc = self.emit("--event-id", "start-9", data='{"coordinator": "c9"}',
+                                 kind="coordinator.resume")
+                self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+                self.assertIn("FAIL-CLOSED", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(self.log.read_text(encoding="utf-8"), text)
+
 
 class TestCheckAgainstARunReport(Base):
     def report_file(self, rows):
