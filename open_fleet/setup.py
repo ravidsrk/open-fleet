@@ -5,6 +5,7 @@ import os
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -474,9 +475,22 @@ def merge_claude_hooks(
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Replace `path` atomically. A symlinked settings file stays a link: the file it names is
+    replaced, and a dangling link is refused. An existing file keeps its mode; a new one is
+    0600 (AR-63, #811)."""
+    if path.is_symlink():
+        if not path.exists():
+            raise RuntimeError(f"{path} is a dangling symlink; refusing to replace it")
+        path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
+        if mode is not None:
+            os.chmod(tmp_name, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.write("\n")
