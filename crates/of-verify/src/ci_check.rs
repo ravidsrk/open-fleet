@@ -343,6 +343,20 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         if lines.is_empty() {
             lines.push(format!("auto-nc: {status_detail}"));
         }
+        // A `skipped_*` outcome exits 0 but ran no control: it is reported `skipped`, never
+        // `pass`, and says so first (AR-30, #811). The overall verdict is unchanged.
+        let skip_reason = status_detail
+            .strip_prefix("skipped_")
+            .filter(|_| ok)
+            .map(|r| r.replace('_', " "));
+        if let Some(reason) = &skip_reason {
+            lines.insert(0, format!("SKIPPED ({reason}): no control was executed"));
+        }
+        let status = match (&skip_reason, ok) {
+            (Some(_), _) => "skipped",
+            (None, true) => "pass",
+            (None, false) => "fail",
+        };
         (
             ok,
             json!({
@@ -350,7 +364,8 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "mode": "auto-nc",
                 "ok": ok,
                 "returncode": code,
-                "status": if ok { "pass" } else { "fail" },
+                "status": status,
+                "skip_reason": skip_reason,
                 "auto_nc_status": status_detail,
                 "reverted_paths": payload.get("reverted_paths").cloned().unwrap_or_else(|| json!([])),
                 "output": lines.join("\n"),
@@ -627,6 +642,80 @@ mod tests {
         let sarif: Value = serde_json::from_str(&sarif_raw).expect("parse sarif");
         assert_eq!(sarif["version"], json!("2.1.0"));
         assert_eq!(sarif["runs"][0]["results"], json!([]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar30_a_skipped_auto_nc_is_reported_skipped_not_pass() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "of-ci-auto-nc-skipped-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        // Only new files, with a test that can never fail: no control can run.
+        std::fs::write(dir.join("app.py"), "def f():\n    return 1\n").expect("write");
+        std::fs::create_dir_all(dir.join("tests")).expect("mkdir");
+        std::fs::write(
+            dir.join("tests/test_app.py"),
+            "def test_f():\n    assert True\n",
+        )
+        .expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "new files"]);
+
+        let args = CiCheckArgs {
+            base: base_sha,
+            repo: dir.clone(),
+            auto_nc: true,
+            test_cmd: "pytest -q".to_string(),
+            ..CiCheckArgs::default()
+        };
+        let res = run_ci_verify(&args).expect("ci_verify");
+        assert_eq!(
+            res["verify"]["auto_nc_status"],
+            json!("skipped_new_files_only"),
+            "{res}"
+        );
+        assert_eq!(res["verify"]["status"], json!("skipped"), "{res}");
+        assert_eq!(
+            res["ok"],
+            json!(true),
+            "a skip does not fail the check: {res}"
+        );
+        let out = res["verify"]["output"].as_str().unwrap_or("");
+        assert!(
+            out.starts_with("SKIPPED (new files only): no control was executed"),
+            "{out}"
+        );
+        let summary = render_step_summary(&res);
+        assert!(summary.contains("| `verify` | `SKIPPED` |"), "{summary}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
