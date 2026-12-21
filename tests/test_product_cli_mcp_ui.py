@@ -201,6 +201,50 @@ class TestSetupAndDoctor(unittest.TestCase):
                     self.assertFalse((home / ".claude" / "skills" / "ship-it").exists(),
                                      "refused before anything else changed")
 
+    def test_setup_writes_through_symlinked_settings_and_keeps_their_mode(self):
+        # AR-63 (#811): a settings.json or .claude.json kept as a symlink (a dotfiles repo) was
+        # replaced by a regular 0600 file; the dotfiles copy got nothing and the two diverged.
+        import stat as stat_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            dotfiles = Path(tmp) / "dotfiles"
+            (home / ".claude").mkdir(parents=True)
+            dotfiles.mkdir()
+            real_settings = dotfiles / "settings.json"
+            real_settings.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+            real_settings.chmod(0o644)
+            real_mcp = dotfiles / "claude.json"
+            real_mcp.write_text(json.dumps({"keep": 1}), encoding="utf-8")
+            real_mcp.chmod(0o640)
+            (home / ".claude" / "settings.json").symlink_to(real_settings)
+            (home / ".claude.json").symlink_to(real_mcp)
+
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True, wire_mcp=True)
+
+            self.assertTrue((home / ".claude" / "settings.json").is_symlink())
+            self.assertTrue((home / ".claude.json").is_symlink())
+            settings = json.loads(real_settings.read_text(encoding="utf-8"))
+            self.assertEqual(settings["theme"], "dark")
+            self.assertTrue(any("verify-gate.sh --event stop" in h["command"]
+                                for e in settings["hooks"]["Stop"] for h in e["hooks"]))
+            mcp = json.loads(real_mcp.read_text(encoding="utf-8"))
+            self.assertEqual(mcp["keep"], 1)
+            self.assertIn("open-fleet", mcp["mcpServers"])
+            self.assertEqual(stat_mod.S_IMODE(real_settings.stat().st_mode), 0o644)
+            self.assertEqual(stat_mod.S_IMODE(real_mcp.stat().st_mode), 0o640)
+            self.assertEqual(sorted(p.name for p in dotfiles.iterdir()), ["claude.json", "settings.json"])
+
+    def test_setup_refuses_a_dangling_settings_symlink(self):
+        # AR-63 (#811): a link whose target is gone is refused, not replaced by a regular file.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".claude").mkdir(parents=True)
+            link = home / ".claude.json"
+            link.symlink_to(home / "gone" / "claude.json")
+            with self.assertRaises(RuntimeError):
+                OF["setup"].setup_host("claude", root=ROOT, home=home, wire_mcp=True)
+            self.assertTrue(link.is_symlink())
+
     def test_doctor_does_not_count_a_gate_script_that_is_gone(self):
         # AR-61 (#811): a hook naming a verify-gate.sh that no longer exists never runs, so
         # it is not wired; the real gate path is (positive control).
