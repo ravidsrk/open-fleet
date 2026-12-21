@@ -317,6 +317,34 @@ class Cli(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             self.assertIn("no quarantine in force", result.stderr)
 
+    def test_a_non_canonical_component_name_cannot_evaluate(self):
+        # #811 AR-32: `mission:Ship-It` and `"mission:ship-it "` matched nothing, so the entry
+        # sat in the deny-list blocking nothing while every gate said clean. A name that is not
+        # the canonical lower-case kebab form is refused like any other malformed entry.
+        for component in ("mission:Ship-It", "mission:ship-it ", " mission:ship-it",
+                          "playbook:Risk-Review", "pack:GSTACK", "mission:ship_it",
+                          "mission:ship--it", "mission:-ship-it"):
+            with self.subTest(component=component), tempfile.TemporaryDirectory() as tmp:
+                write_catalog(Path(tmp), [entry(component=component)])
+                result = self.run_cli("--root", tmp, "--mission", "ship-it")
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn("component", result.stdout + result.stderr)
+
+    def test_a_duplicate_key_cannot_evaluate(self):
+        # #811 AR-32: JSON keeps the LAST of two equal keys, so a second `quarantined` list (or a
+        # second `component` in one entry) silently replaced the first and hid its entries.
+        hidden = json.dumps([entry(component="playbook:risk-review")])
+        for text in ('{"quarantined": ' + hidden + ', "quarantined": []}',
+                     '{"quarantined": [{"component": "playbook:risk-review", '
+                     '"component": "playbook:other", "ref": "*", "reason": "r", '
+                     '"date": "2026-10-14", "by": "human:maintainer"}]}'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                write_catalog(Path(tmp), [])
+                (Path(tmp) / "runtime" / "quarantine.json").write_text(text)
+                result = self.run_cli("--root", tmp, "--mission", "ship-it")
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn("duplicate key", result.stdout + result.stderr)
+
 
 class MainInProcess(unittest.TestCase):
     """main() through the library door, mirroring the Cli cases above.

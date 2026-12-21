@@ -95,6 +95,17 @@ class ValidatePyRunsEveryGate(unittest.TestCase):
         self.assert_reported(run, "FAIL quarantine",
                              "composes quarantined playbook build-change")
 
+    def test_a_quarantine_entry_that_names_nothing_fails_validate(self):
+        # #811 AR-32: validate.py sees the whole catalog, so an entry naming no mission, playbook
+        # or pinned pack is a typo that blocks nothing; it fails here rather than reading clean.
+        for component in ("mission:ship-itt", "playbook:no-such-playbook", "pack:nope"):
+            with self.subTest(component=component):
+                deny = {"quarantined": [quarantine_entry(component)]}
+                with self.edited("runtime/quarantine.json", lambda _old, d=deny: json.dumps(d)):
+                    run = self._validate()
+                self.assert_reported(run, "FAIL quarantine",
+                                     f"{component} names no component in this catalog")
+
     def test_main_runs_the_load_budget_gate(self):
         def squeeze(text):
             data = json.loads(text)
