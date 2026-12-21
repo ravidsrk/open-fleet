@@ -3506,6 +3506,51 @@ class EveryBaseSpellingIsTheSameBase(RepoCase):
                 self.assertEqual(rc, 2, out)
                 self.assertIn(f"base_sha {self.base_sha[:12]} is not an ancestor of origin/main", out)
 
+    def _other_spellings(self):
+        """AR-121 (#811): spellings that name no branch on origin under the documented rule
+        (docs/verify-gate.md): a commit id, another remote's ref, a short id, a local ref. The Rust
+        engine anchored them where Python skipped the proof, so the exit codes differed."""
+        ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        sibling = self.git(*ident, "commit-tree", f"{self.base_sha}^{{tree}}", "-p", self.base_sha, "-m", "sibling")
+        unrelated = self.git(*ident, "commit-tree", f"{self.head_sha}^{{tree}}", "-m", "unrelated root")
+        self.git("update-ref", "refs/remotes/origin/main", self.head_sha)
+        self.git("update-ref", "refs/remotes/upstream/main", sibling)
+        return (self.head_sha, sibling, unrelated, "refs/remotes/upstream/main", "upstream/main",
+                self.head_sha[:7], "refs/heads/main")
+
+    def test_a_commit_id_or_another_remotes_ref_is_not_a_branch_on_origin(self):
+        for base in self._other_spellings():
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertIn("ancestry check skipped", out)
+
+    def test_a_symbol_is_not_read_on_a_base_that_names_no_branch_on_origin(self):
+        self._other_spellings()
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._argv(self.head_sha, "--symbol", "MARKER"))
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the base does not resolve by its exact name", out)
+
+    def test_a_sound_lane_fails_closed_on_a_base_that_names_no_branch_on_origin(self):
+        self._other_spellings()
+        for base in (self.head_sha, self.base_sha, "main"):
+            with self.subTest(base=base):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv(base, "--provenance", "ci"))
+                out = buf.getvalue() + errbuf.getvalue()
+                if base == "main":  # the control: the documented spelling proves ancestry
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn("a lane claiming soundness", out)
+
 
 class TranscriptFixture(RepoCase):
     """#281 / #386: the verdict leaves verify.py as a SIGNED transcript, not only as stdout text.
