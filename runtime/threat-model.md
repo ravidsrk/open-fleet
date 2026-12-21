@@ -76,7 +76,10 @@ fence, continuously regression-tested against the prompt-injection drill suite
 
 Residue: upstream pack reviews rely on commit-pinned static inspection rather than cryptographic
 provenance attestations; inputs are fenced against instructions (`guard_text.py`) but not
-automatically redacted for embedded credentials before the worker context. *Invariant we owe:*
+automatically redacted for embedded credentials before the worker context. The engine
+installers check a download only against the `.sha256` served by the same release: that catches
+corruption, not a substituted release (the release workflow never overwrites an asset; there is
+no signature, attestation or committed digest yet). *Invariant we owe:*
 everything a run is built from comes from pinned, reviewed sources the worker did not
 choose.
 
