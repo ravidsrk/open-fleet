@@ -135,8 +135,8 @@ mkdir -p "$CACHE_DIR"
 TMP_BIN="$(mktemp "${CACHE_DIR}/.open-fleet.tmp.XXXXXX")"
 TMP_SHA="$(mktemp "${CACHE_DIR}/.open-fleet.sha256.tmp.XXXXXX")"
 cleanup() {
-  [ -n "${TMP_BIN:-}" ] && rm -f "$TMP_BIN"
-  [ -n "${TMP_SHA:-}" ] && rm -f "$TMP_SHA"
+  [ -z "${TMP_BIN:-}" ] || rm -f "$TMP_BIN"
+  [ -z "${TMP_SHA:-}" ] || rm -f "$TMP_SHA"
 }
 trap cleanup EXIT INT TERM
 
