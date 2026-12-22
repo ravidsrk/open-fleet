@@ -263,9 +263,10 @@ pub fn resolve_base(repo: &Path, base: Option<&str>) -> Result<(String, String),
             ));
         }
         let prefix = &res.commit[..res.commit.len().min(12)];
+        // The name in its JSON string form, as the reference prints it (#811 AR-135).
         eprintln!(
-            "diff_scope: NOTE — base {:?} is {local} ({prefix}), not a remote-tracking ref or a full commit id, so advisory; --base origin/<branch> (or a full commit id) is one the change under check cannot move",
-            res.shown
+            "diff_scope: NOTE — base {} is {local} ({prefix}), not a remote-tracking ref or a full commit id, so advisory; --base origin/<branch> (or a full commit id) is one the change under check cannot move",
+            serde_json::Value::from(res.shown.as_str())
         );
     }
     Ok((res.commit, res.shown))
