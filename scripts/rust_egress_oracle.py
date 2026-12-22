@@ -32,6 +32,20 @@ INTERNAL_TOKENS = (
 )
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), each named with its reason in one of two kinds. BINARY_INDEPENDENT: it never
+# starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_ENTRY_POINT = ("an AST check of `egress.py` and a run of a copy of its Python entry point; it never "
+                "starts the engine")
+BINARY_INDEPENDENT = {
+    "TestAnchorAndAbbrevHardening.test_entrypoint_carries_w3_01_guard_and_blocks_stdlib_shadow":
+        _ENTRY_POINT,
+}
+ONE_SIDED = {}
+
+
 def _build(binary, suite, args):
     test_path = _O.ROOT / "tests" / "test_egress.py"
     allowed = _O.collect_ast_methods(
@@ -52,7 +66,8 @@ def _build(binary, suite, args):
             isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and str(cmd[1]) == str(mod.EGRESS)
         ) else cmd, *a, **kw)
     return _O.add_module_tests(
-        suite, mod, skip_classes=("EgressBase",), allowed_methods=allowed, pattern=args.pattern)
+        suite, mod, skip_classes=("EgressBase",), allowed_methods=allowed, pattern=args.pattern,
+        binary_independent=BINARY_INDEPENDENT)
 
 
 def main(argv=None):

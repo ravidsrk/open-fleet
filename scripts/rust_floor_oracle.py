@@ -33,6 +33,41 @@ SKIP_METHODS = frozenset({
 })
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), each named with its reason in one of two kinds. BINARY_INDEPENDENT: it never
+# starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_IN_PROCESS = ("calls the reference engine's functions in process (`floor_guard.scan`, `parse_diff`, "
+               "`strip_prefix`, `unquote_c`, `guard_surface_hit`, `lowering`, or `main` under a mock); "
+               "it never starts the engine")
+BINARY_INDEPENDENT = {
+    "TestDiffAcquisition.test_each_failed_required_read_is_exit_2":
+        _IN_PROCESS,
+    "TestImperativeSkipsSection5.test_a_rename_that_stays_discoverable_or_a_move_stays_silent":
+        _IN_PROCESS,
+    "TestImperativeSkipsSection5.test_a_test_renamed_out_of_discovery_flags":
+        _IN_PROCESS,
+    "TestImperativeSkipsSection5.test_each_call_form_is_test_made_easier":
+        _IN_PROCESS,
+    "TestMovedAndQuotedTestFilesP26.test_a_malformed_quoted_header_cannot_run":
+        _IN_PROCESS,
+    "TestMovedAndQuotedTestFilesP26.test_c_quoted_headers_decode":
+        _IN_PROCESS,
+    "TestOddTestFileNamesAR38.test_a_header_path_keeps_its_spaces_and_refuses_bytes_that_are_not_utf8":
+        _IN_PROCESS,
+    "TestSecurityHardening769.test_coveragerc_colon_delimiters_and_section_headers":
+        _IN_PROCESS,
+    "TestSecurityHardening769.test_human_grant_pubkey_is_guard_surface":
+        _IN_PROCESS,
+    "TestSecurityHardening769.test_lowering_catches_comparator_flips_removals_and_retained_old_numbers":
+        _IN_PROCESS,
+    "TestSecurityHardening769.test_ruff_config_shadowing_and_expanded_keys":
+        _IN_PROCESS,
+}
+ONE_SIDED = {}
+
+
 def _build(binary, suite, args):
     # The help probe is for a real binary. Under --self-check the engine is a stub that prints no
     # help, and failing the probe there built no test at all (#811 AR-68).
@@ -53,7 +88,8 @@ def _build(binary, suite, args):
 
     mod.run_main = run_main
     return _O.add_module_tests(
-        suite, mod, skip_classes=SKIP_CLASSES, skip_methods=SKIP_METHODS, pattern=args.pattern)
+        suite, mod, skip_classes=SKIP_CLASSES, skip_methods=SKIP_METHODS, pattern=args.pattern,
+        binary_independent=BINARY_INDEPENDENT)
 
 
 def main(argv=None):

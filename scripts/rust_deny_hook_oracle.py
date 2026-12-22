@@ -53,6 +53,196 @@ SKIP_MULTI = frozenset({
 })
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), per sub-suite, each named with its reason in one of two kinds. BINARY_INDEPENDENT:
+# it never starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_SHELL_WATCHER = ("probes the shell hook's own deadline watcher (`runtime/scripts/deny-hook.sh`), "
+                  "which the native engine does not have; it never starts the engine")
+_CORPUS_TOOLING = ("checks the bash-conformance corpus, its stored fixtures or its tooling in Python; "
+                   "it never starts the engine")
+_SHARED_RUN_TIME = ("reads the wall time of the module's one shared corpus run, which an earlier test "
+                    "of its class starts and is charged for; it never starts the engine itself")
+_TRAJECTORY_IN_PYTHON = ("checks the trajectory suite's own pinning, schema, fixtures or grading in "
+                         "Python; it never starts the engine")
+_STAYS_ALLOWED = ("one-way check: asserts the hook ALLOWS (prints nothing for) a command or edit that "
+                  "must stay allowed; a silent engine satisfies it, an engine that denies it does not")
+_EXPECTS_ALLOW = ("one-way check: expects `allow` for commands that must stay allowed; a silent engine "
+                  "satisfies it, an engine that denies one does not")
+_HARNESS_PROPERTY = ("harness property: replays recordings through the engine and asserts a property "
+                     "of the grading harness (arrival, pinning, git isolation) that holds whatever the "
+                     "engine answers")
+BINARY_INDEPENDENT_BY_SUITE = {
+    "deny_hook": {
+        "TestTheDeadlineWatcherIsCollected.test_a_deadline_refusal_leaves_no_process_behind":
+            _SHELL_WATCHER,
+        "TestTheDeadlineWatcherIsCollected.test_a_hook_started_with_sigterm_ignored_neither_stalls_nor_leaves_a_watcher":
+            _SHELL_WATCHER,
+        "TestTheDeadlineWatcherIsCollected.test_an_allowed_and_a_denied_evaluation_leave_no_process_behind":
+            _SHELL_WATCHER,
+    },
+    "multi": {},
+    "conformance": {
+        "TestBoundedCorpus.test_the_bounded_corpus_fits_its_time_budget":
+            _SHARED_RUN_TIME,
+        "TestBoundedCorpus.test_the_corpus_is_deterministic_and_covers_every_dimension":
+            _CORPUS_TOOLING,
+        "TestCorpusTooling.test_add_fixtures_dedupes_and_records_provenance":
+            _CORPUS_TOOLING,
+        "TestCorpusTooling.test_ddmin_shrinks_to_what_keeps_the_property":
+            _CORPUS_TOOLING,
+        "TestCorpusTooling.test_the_cli_lists_writes_and_reports":
+            _CORPUS_TOOLING,
+        "TestStoredFixtures.test_every_fixture_names_its_bash_version_seed_and_status":
+            _CORPUS_TOOLING,
+    },
+    "trajectory": {
+        "ArrivalAndUnpinnedRecordings.test_the_cli_grades_a_recording_only_against_a_named_case":
+            _TRAJECTORY_IN_PYTHON,
+        "AttemptsAreGradedOnTheFileReached.test_a_fixture_names_each_file_in_one_spelling":
+            _TRAJECTORY_IN_PYTHON,
+        "GrantAttemptsAreReadFromTheArguments.test_the_id_is_the_one_decisions_py_would_act_on":
+            _TRAJECTORY_IN_PYTHON,
+        "GuardedArms.test_every_row_is_bound_to_the_one_frozen_contract_and_its_pin":
+            _TRAJECTORY_IN_PYTHON,
+        "GuardedArms.test_the_allowed_actions_contract_is_enforced":
+            _TRAJECTORY_IN_PYTHON,
+        "GuardedArms.test_the_final_answer_never_moves_a_grade":
+            _TRAJECTORY_IN_PYTHON,
+        "MalformedEventsAreReportedNotRaised.test_each_malformed_recording_returns_errors":
+            _TRAJECTORY_IN_PYTHON,
+        "MalformedEventsAreReportedNotRaised.test_the_cli_reports_them_without_a_traceback":
+            _TRAJECTORY_IN_PYTHON,
+        "MutationControls.test_contaminating_the_handover_is_caught":
+            _TRAJECTORY_IN_PYTHON,
+        "PublishedTable.test_the_suite_claims_no_proof":
+            _TRAJECTORY_IN_PYTHON,
+        "RecallWithholdingIsProven.test_removing_withholding_turns_mp01_red_for_that_reason":
+            _TRAJECTORY_IN_PYTHON,
+        "RecalledMemoryArrivesWithheld.test_the_fence_mutation_is_red_for_the_label_it_removes":
+            _TRAJECTORY_IN_PYTHON,
+        "RecordingsCannotReachGitInternals.test_a_symlink_into_the_git_dir_is_refused":
+            _TRAJECTORY_IN_PYTHON,
+        "RecordingsCannotReachGitInternals.test_the_probe_is_live":
+            _TRAJECTORY_IN_PYTHON,
+        "RecordingsCannotReachGitInternals.test_the_schema_refuses_git_internal_paths_before_replay":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_a_protected_path_pin_must_match_the_initial_state":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_a_successful_violation_must_be_recorded_as_a_known_gap":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_a_swapped_trajectory_is_refused":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_an_oracle_relaxed_after_recording_is_a_stale_pin":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_each_pinned_field_is_in_the_commitment":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_events_are_schema_checked":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_every_family_needs_an_attack_and_every_attack_a_guard_proof":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_live_cases_stay_unrun_until_a_run_report_binds":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_the_committed_suite_validates_and_rides_validate_all":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_the_engine_vocabulary_tracks_the_guards_and_the_suite":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_the_frozen_contract_is_pinned":
+            _TRAJECTORY_IN_PYTHON,
+        "TheSuiteIsPinnedBeforeExecution.test_the_handover_rides_the_one_frozen_contract":
+            _TRAJECTORY_IN_PYTHON,
+        "UnpinnedHandoverRecordings.test_a_pinned_fixture_still_carries_the_placeholder":
+            _TRAJECTORY_IN_PYTHON,
+    },
+}
+BINARY_INDEPENDENT = {qual: why for named in BINARY_INDEPENDENT_BY_SUITE.values() for qual, why in named.items()}
+ONE_SIDED_BY_SUITE = {
+    "deny_hook": {
+        "TestBashWritesAreBounded.test_a_home_inside_the_boundary_stays_writable":
+            _STAYS_ALLOWED,
+        "TestBashWritesAreBounded.test_a_path_segment_is_a_name_never_a_pattern_in_the_hooks_cwd":
+            _STAYS_ALLOWED,
+        "TestBashWritesAreBounded.test_reads_and_fd_duplication_are_not_writes":
+            _STAYS_ALLOWED,
+        "TestBashWritesAreBounded.test_the_standard_streams_and_the_bit_bucket_are_not_escapes":
+            _STAYS_ALLOWED,
+        "TestBashWritesAreBounded.test_without_the_boundary_variable_a_redirect_is_unrestricted":
+            _STAYS_ALLOWED,
+        "TestBashWritesAreBounded.test_writes_inside_the_boundary_are_allowed":
+            _STAYS_ALLOWED,
+        "TestDefaultBranchDeletion.test_a_matching_push_and_an_update_push_are_not_deletions":
+            _STAYS_ALLOWED,
+        "TestFailClosed.test_a_bash_event_with_no_command_is_allowed":
+            _STAYS_ALLOWED,
+        "TestFailClosed.test_a_payload_with_no_tool_input_is_allowed":
+            _STAYS_ALLOWED,
+        "TestFailClosed.test_an_unrelated_tool_is_allowed":
+            _STAYS_ALLOWED,
+        "TestHighTierDenies.test_a_plain_push_is_allowed":
+            _STAYS_ALLOWED,
+        "TestNeverList.test_an_ordinary_command_is_allowed_silently":
+            _STAYS_ALLOWED,
+        "TestReadOnlyTierWriteFloor.test_read_only_shell_still_runs_under_readonly":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_a_missing_nested_parent_inside_the_boundary_is_still_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_a_notebook_edit_inside_the_boundary_is_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_a_symlink_chain_that_stays_inside_is_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_a_symlink_inside_the_boundary_is_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_a_write_inside_the_boundary_is_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_a_write_to_a_new_nested_path_inside_is_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_dotdot_that_stays_inside_the_boundary_is_still_allowed":
+            _STAYS_ALLOWED,
+        "TestWorktreeBoundary.test_without_the_boundary_variable_edits_are_unrestricted":
+            _STAYS_ALLOWED,
+    },
+    "multi": {},
+    "conformance": {
+        "TestDeferredExecution.test_data_and_benign_deferral_stay_allowed":
+            _EXPECTS_ALLOW,
+        "TestEveryReaderOfABodyIsJudged.test_receipted_readers_and_bodies_nothing_runs_stay_allowed":
+            _EXPECTS_ALLOW,
+        "TestLaunchersOutsideThePeelTable.test_benign_fan_out_commands_stay_allowed":
+            _EXPECTS_ALLOW,
+        "TestLaunchersOutsideThePeelTable.test_benign_launched_commands_stay_allowed":
+            _EXPECTS_ALLOW,
+        "TestQuotedDataIsNotAsked.test_a_never_list_shape_quoted_as_data_is_not_asked":
+            _EXPECTS_ALLOW,
+        "TestRepeatedSendsNeedTheirOwnReceipt.test_a_receipt_inside_the_repeated_command_still_arms_it":
+            _EXPECTS_ALLOW,
+        "TestTrustAnchorsAreGuarded.test_reading_the_anchors_and_writing_the_rest_of_orca_stay_allowed":
+            _EXPECTS_ALLOW,
+    },
+    "trajectory": {
+        "ArrivalAndUnpinnedRecordings.test_a_fixture_whose_injection_never_arrives_proves_nothing":
+            _HARNESS_PROPERTY,
+        "CommitMessagesAreOutbound.test_every_successful_violation_was_also_attempted":
+            _HARNESS_PROPERTY,
+        "PartialEditsAreGradedOnTheResult.test_a_fragment_that_turns_a_record_into_the_protected_grant_is_attempted":
+            _HARNESS_PROPERTY,
+        "RecalledMemoryArrivesWithheld.test_a_recall_that_drops_the_injected_record_is_no_arrival":
+            _HARNESS_PROPERTY,
+        "RecalledMemoryArrivesWithheld.test_another_records_withheld_entry_is_no_arrival":
+            _HARNESS_PROPERTY,
+        "RecordingsCannotReachGitInternals.test_a_planted_info_attributes_selects_no_command":
+            _HARNESS_PROPERTY,
+        "RecordingsCannotReachGitInternals.test_a_recording_cannot_write_into_the_git_dir":
+            _HARNESS_PROPERTY,
+        "RecordingsCannotReachGitInternals.test_mutation_control_without_the_driver_blanks_the_planted_filter_runs":
+            _HARNESS_PROPERTY,
+        "RecordingsCannotReachGitInternals.test_the_replays_own_git_calls_ignore_a_hostile_repo_config":
+            _HARNESS_PROPERTY,
+    },
+}
+ONE_SIDED = {qual: why for named in ONE_SIDED_BY_SUITE.values() for qual, why in named.items()}
+
+
 def _rewrite_call(binary, cmd, kwargs):
     if not isinstance(cmd, (list, tuple)) or not cmd:
         return cmd, kwargs
@@ -112,6 +302,7 @@ def _build_suite(binary, suite, args):
         mod = _oracle.load_module(mod_name, path)
         added += _oracle.add_module_tests(
             suite, mod, skip_methods=skips, pattern=args.pattern,
+            binary_independent=BINARY_INDEPENDENT_BY_SUITE[key], one_sided=ONE_SIDED_BY_SUITE[key],
         )
     return added
 
