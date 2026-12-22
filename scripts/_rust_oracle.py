@@ -45,6 +45,20 @@ def declared_binary_independent(suite):
     return suite.of_binary_independent
 
 
+def declared_reads_run_of(suite):
+    """The `READS_RUN_OF` entries the oracle's build declared on this suite (#811 AR-132): a
+    `ONE_SIDED` test that reads the engine run another named test makes."""
+    if not hasattr(suite, "of_reads_run_of"):
+        suite.of_reads_run_of = {}
+    return suite.of_reads_run_of
+
+
+def _module_of(suite):
+    if not hasattr(suite, "of_module_of"):
+        suite.of_module_of = {}
+    return suite.of_module_of
+
+
 def _test_qual(test):
     return ".".join(test.id().split(".")[-2:])
 
@@ -81,6 +95,7 @@ def add_module_tests(
     pattern=None,
     one_sided=None,
     binary_independent=None,
+    reads_run_of=None,
 ):
     """Add the selected tests of `mod` to `suite` and return how many it added.
 
@@ -91,10 +106,15 @@ def add_module_tests(
     - `one_sided`: it starts the engine but is a one-way check (something must be ABSENT or
       ALLOWED, which a silent engine satisfies and a wrong one does not) or a harness check.
       Added, run and counted like the rest.
-    Both declarations are kept on the suite, where the self-check and the summary read them."""
+    `reads_run_of` ({"Class.method": "Class.method"}) is the one exception to "a ONE_SIDED test
+    starts the engine": it names the test of the same module whose engine run a ONE_SIDED test
+    reads (a shared run that whichever test runs first pays for). The self-check holds it to that.
+    The declarations are kept on the suite, where the self-check and the summary read them."""
     loader = unittest.TestLoader()
     declared_one_sided(suite).update(one_sided or {})
     declared_binary_independent(suite).update(binary_independent or {})
+    declared_reads_run_of(suite).update(reads_run_of or {})
+    module_of = _module_of(suite)
     not_run = getattr(suite, "of_not_run", None)
     if not_run is None:
         not_run = suite.of_not_run = set()
@@ -114,6 +134,7 @@ def add_module_tests(
                 continue
             if pattern and pattern not in qual:
                 continue
+            module_of[qual] = mod.__name__
             if binary_independent and qual in binary_independent:
                 not_run.add(qual)
                 if getattr(suite, "of_self_check", False):
@@ -180,11 +201,16 @@ def self_check(build_suite, args):
     - `not-one-sided`: declared ONE_SIDED, but a do-nothing engine fails it (or it is gone);
     - `one-sided-never-starts`: declared ONE_SIDED, passes, yet never starts the engine;
     - `starts-the-engine`: declared BINARY_INDEPENDENT, yet starts the engine.
+    A ONE_SIDED test that makes no start is accepted only with a `READS_RUN_OF` entry whose named
+    test this suite runs, from the same module, not BINARY_INDEPENDENT, and that starts the engine
+    itself in the oracle's order. Every entry is checked, and a broken one is a problem naming
+    both ids: `reads-run-of-not-one-sided` (the reader is not a run ONE_SIDED test),
+    `reads-run-of-not-selected`, `reads-run-of-binary-independent`, `reads-run-of-no-start`.
     The `BINARY_INDEPENDENT` tests are run here only, to count their starts.
 
     Each stub run builds the oracle's suite afresh and gives the process its `subprocess` back."""
     passed, starts, built = [], {}, set()
-    one_sided, independent = {}, {}
+    one_sided, independent, reads, module_of = {}, {}, {}, {}
     with tempfile.TemporaryDirectory(prefix="of-oracle-stub-") as tmp:
         for code in (0, 2):
             counter = Path(tmp) / f"starts-{code}"
@@ -203,6 +229,8 @@ def self_check(build_suite, args):
                             "examined nothing is not a pass")
                     one_sided = dict(declared_one_sided(suite))
                     independent = dict(declared_binary_independent(suite))
+                    reads = dict(declared_reads_run_of(suite))
+                    module_of = dict(_module_of(suite))
                     built = {_test_qual(t) for t in _flatten(suite)} - set(independent)
                     suite.run(result)
             finally:
@@ -218,13 +246,24 @@ def self_check(build_suite, args):
         if qual in built or getattr(args, "pattern", None) is None:
             problems.append(("not-one-sided", qual))
     for qual in sorted(passing & set(one_sided)):
-        if not starts.get(qual):
+        if not starts.get(qual) and qual not in reads:
             problems.append(("one-sided-never-starts", qual))
+    for qual, payer in sorted(reads.items()):
+        if getattr(args, "pattern", None) is not None and (qual not in built or starts.get(qual)):
+            continue  # a -k selection: the reader is out of it, or made the run itself
+        if qual not in one_sided or qual not in built:
+            problems.append(("reads-run-of-not-one-sided", qual))
+        elif payer in independent:
+            problems.append(("reads-run-of-binary-independent", qual))
+        elif payer not in built or module_of.get(payer) != module_of.get(qual):
+            problems.append(("reads-run-of-not-selected", qual))
+        elif not starts.get(payer):
+            problems.append(("reads-run-of-no-start", qual))
     for qual in sorted(independent):
         if starts.get(qual):
             problems.append(("starts-the-engine", qual))
     return {"passing": sorted(passing), "one_sided": one_sided, "binary_independent": independent,
-            "starts": starts, "built": sorted(built), "problems": problems}
+            "reads_run_of": reads, "starts": starts, "built": sorted(built), "problems": problems}
 
 
 def _flatten(suite):
@@ -253,8 +292,8 @@ def stub_survivors(build_suite, args):
 MIN_SELECTED = {
     "rust_chain_check_oracle": 11,
     "rust_decisions_oracle": 109,
-    "rust_deny_hook_oracle": 370,
-    "rust_deny_hook_oracle:conformance": 23,
+    "rust_deny_hook_oracle": 371,
+    "rust_deny_hook_oracle:conformance": 24,
     "rust_deny_hook_oracle:deny_hook": 262,
     "rust_deny_hook_oracle:multi": 52,
     "rust_deny_hook_oracle:trajectory": 33,
@@ -318,7 +357,20 @@ def _run_oracle(name, description, build_suite, argv=None, *, require_nonempty=T
             "starts-the-engine": lambda q: (
                 f"  starts the engine: {q}: declared in BINARY_INDEPENDENT, but starts the engine "
                 f"{starts[q]} times; run it (in ONE_SIDED if a do-nothing engine passes it)"),
+            "reads-run-of-not-one-sided": lambda q: (
+                f"  reads the run of: {q}: READS_RUN_OF says it reads the engine run of "
+                f"{reads[q]}, but {q} is not a ONE_SIDED test this oracle runs"),
+            "reads-run-of-not-selected": lambda q: (
+                f"  reads the run of: {q}: READS_RUN_OF names {reads[q]}, which this oracle does "
+                f"not run in the same suite as {q}"),
+            "reads-run-of-binary-independent": lambda q: (
+                f"  reads the run of: {q}: READS_RUN_OF names {reads[q]}, which is declared "
+                "BINARY_INDEPENDENT and is not run"),
+            "reads-run-of-no-start": lambda q: (
+                f"  reads the run of: {q}: READS_RUN_OF names {reads[q]}, which starts the engine "
+                f"0 times in the oracle's order; name the test that makes the run {q} reads"),
         }
+        reads = report["reads_run_of"]
         for kind, qual in report["problems"]:
             print(advice[kind](qual))
         print(f"{name}: self-check: {len(report['built'])} tests run, "
