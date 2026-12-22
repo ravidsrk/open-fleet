@@ -31,6 +31,20 @@ def _rewrite(binary, target, cmd):
     return cmd
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), each named with its reason in one of two kinds. BINARY_INDEPENDENT: it never
+# starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_SHELL_SAFE = ("one-way check: asserts that every stdout line is shell-safe; a silent engine prints "
+               "no line, an engine that prints an unsafe one fails it")
+BINARY_INDEPENDENT = {}
+ONE_SIDED = {
+    "TestExitContract.test_output_is_shell_safe":
+        _SHELL_SAFE,
+}
+
+
 def _build(binary, suite, args):
     test_path = _O.ROOT / "tests" / "test_diff_scope.py"
     allowed = _O.collect_ast_methods(
@@ -49,7 +63,8 @@ def _build(binary, suite, args):
         [str(binary), "diff-scope", "--repo", str(self.repo), *a], capture_output=True, text=True)
     mod.subprocess.run = lambda cmd, *a, **kw: real_run(_rewrite(binary, str(mod.SCOPE), cmd), *a, **kw)
     return _O.add_module_tests(
-        suite, mod, skip_classes=("ScopeBase",), allowed_methods=allowed, pattern=args.pattern)
+        suite, mod, skip_classes=("ScopeBase",), allowed_methods=allowed, pattern=args.pattern,
+        one_sided=ONE_SIDED)
 
 
 def main(argv=None):

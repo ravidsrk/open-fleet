@@ -16,6 +16,20 @@ _O = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_O)
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), each named with its reason in one of two kinds. BINARY_INDEPENDENT: it never
+# starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_IN_PROCESS = ("reads records its fixture built in process through the reference engine's "
+               "functions; it never starts the engine")
+BINARY_INDEPENDENT = {
+    "ProofStatus.test_ac1_evidence_resolution":
+        _IN_PROCESS,
+}
+ONE_SIDED = {}
+
+
 def _build(binary, suite, args):
     mod = _O.load_module("test_proof_status_oracle", _O.ROOT / "tests" / "test_proof_status.py")
 
@@ -29,7 +43,7 @@ def _build(binary, suite, args):
         return r.returncode
 
     mod.proof_status.main = rust_main
-    return _O.add_module_tests(suite, mod, pattern=args.pattern)
+    return _O.add_module_tests(suite, mod, pattern=args.pattern, binary_independent=BINARY_INDEPENDENT)
 
 
 def main(argv=None):

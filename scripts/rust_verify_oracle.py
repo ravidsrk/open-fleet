@@ -131,7 +131,7 @@ def _build_suite(binary, suite, args):
     vfb_mod = _oracle.load_module("test_vfbench_oracle", VFBENCH_TEST_PATH)
     added += _oracle.add_module_tests(
         suite, vfb_mod, only_classes=VFBENCH_CLASSES, pattern=args.pattern,
-        skip_methods=tuple(BINARY_INDEPENDENT), one_sided=ONE_SIDED,
+        binary_independent=BINARY_INDEPENDENT, one_sided=ONE_SIDED,
     )
 
     def _is_cli_verify_test(cls, meth, qual, seg):
@@ -172,7 +172,7 @@ def _build_suite(binary, suite, args):
     rows = {qual for _item, qual in getattr(ver_mod, ROWS_CLASS).ROWS}
     added += _oracle.add_module_tests(
         suite, ver_mod, allowed_methods=verify_allowed | rows, pattern=args.pattern,
-        skip_methods=tuple(BINARY_INDEPENDENT), one_sided=ONE_SIDED,
+        binary_independent=BINARY_INDEPENDENT, one_sided=ONE_SIDED,
     )
     print(f"rust_verify_oracle: {len(BINARY_INDEPENDENT)} tests that never start the engine named, "
           f"not run (BINARY_INDEPENDENT); {len(ONE_SIDED)} one-sided checks named and run "
