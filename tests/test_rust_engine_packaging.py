@@ -648,6 +648,88 @@ class TheDownloadChecksumIsEnforcedAR66(unittest.TestCase):
         js = (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8")
         self.assertTrue("if (!expected || expected !== actual) {" in js, "the digest comparison is gone")
 
+    ACTION_TOOLS = ("bash", "sh", "uname", "mktemp", "chmod", "mv", "grep", "tr", "sed", "cat", "dirname",
+                    "pwd", "cp", "rm", "env", "awk", "printf", "true", "false", "ls")
+
+    def _action_path(self, name, *checksum_tools):
+        """A PATH of the step script's tools plus the given checksum tools, and the curl shim."""
+        d = self.tmp / f"path-{name}"
+        d.mkdir()
+        for tool in self.ACTION_TOOLS + checksum_tools:
+            found = shutil.which(tool, path=f"/usr/bin{os.pathsep}/bin")
+            if found:
+                (d / tool).symlink_to(found)
+        (d / "curl").symlink_to(self.tmp / "shims" / "curl")
+        return str(d)
+
+    def _run_action_download(self, label, binary, digest, path):
+        action = ROOT / ".github" / "actions" / "open-fleet-verify" / "action.yml"
+        script = action.read_text(encoding="utf-8").split("run: |\n", 1)[1]
+        script = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in script.splitlines())
+        inputs = {"OF_ACTION_PATH": str(action.parent), "OF_ROOT_INPUT": "", "OF_REPO": ".",
+                  "OF_BASE_REF": "origin/main", "OF_SARIF_FILE": "", "OF_TEST_CMD": "", "OF_AUTO_NC": "false",
+                  "OF_AUTO_DOWNLOAD": "true", "OF_ENGINE_VERSION": self.version, "OF_MANIFEST": "",
+                  "OF_CONTRACT_SOURCE": "", "OF_CONTRACT_DIGEST": "", "OF_NC_COMMAND": "", "OF_UNIT_CLASS": "",
+                  "OF_LIGHTING": "", "OF_LANE": "", "OF_PROVENANCE": "", "OF_GITHUB_REPO": "",
+                  "OF_RUN_FLOOR_GUARD": "true", "OF_RUN_DIFF_SCOPE": "true", "OF_STRICT_SCOPE": "false",
+                  "OF_FAIL_ON_RISK_LENSES": "false", "OF_EXECUTE_NC": "false", "OF_ALLOW_STATIC_NC": "false",
+                  "OF_NO_GH": "false"}
+        self.assertIsNone(shutil.which("open-fleet", path=path),
+                          "an open-fleet on PATH would be used instead of the download")
+        runner_temp = self.tmp / f"runner-temp-{label}"
+        runner_temp.mkdir()
+        # GitHub's runners start a `shell: bash` step as `bash --noprofile --norc -eo pipefail`.
+        return self.run_tool(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                             self.release(f"action-{label}", binary, digest),
+                             PATH=path, RUNNER_TEMP=str(runner_temp), **inputs)
+
+    def assert_action_refused(self, r):
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("fake-engine-ran", r.stdout, "a refused download was executed")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("::error::open-fleet-verify: SHA-256 verification failed", r.stdout)
+
+    def test_the_action_runs_only_a_binary_that_matches_its_digest(self):
+        """#811 AR-133: the Action's auto-download is the unattended fourth install path, and no
+        test ran its digest check. It compares the downloaded file's SHA-256 with the first field
+        of the `.sha256`, as the three installers do, so a line that names another file, or a
+        digest of another kind, cannot vouch for the asset."""
+        path = self.env["PATH"]
+        for label, (binary, digest) in self.cases().items():
+            with self.subTest(case=label):
+                r = self._run_action_download(label, binary, digest, path)
+                if label == "correct":
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("fake-engine-ran ci-check --base origin/main", r.stdout)
+                else:
+                    self.assert_action_refused(r)
+        tampered = self.ENGINE + b"# swapped\n"
+        other = self.tmp / "some-other-file"
+        other.write_bytes(b"unrelated\n")
+        with self.subTest(case="a valid line that names another existing file"):
+            r = self._run_action_download("names-another-file", tampered,
+                                          f"{hashlib.sha256(other.read_bytes()).hexdigest()}  {other}\n", path)
+            self.assert_action_refused(r)
+        shasum_only = self._action_path("shasum-only", "shasum")
+        with self.subTest(case="a SHA-1 digest of the tampered binary, under shasum"):
+            r = self._run_action_download("sha1-shasum", tampered,
+                                          f"{hashlib.sha1(tampered).hexdigest()}  {self.asset}\n", shasum_only)
+            if shutil.which("shasum", path=shasum_only):
+                self.assert_action_refused(r)
+            else:  # no shasum on this host: the step has no checksum tool and must not run anything
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("fake-engine-ran", r.stdout)
+        with self.subTest(case="a correct download, under shasum"):
+            r = self._run_action_download("correct-shasum", self.ENGINE,
+                                          f"{hashlib.sha256(self.ENGINE).hexdigest()}  {self.asset}\n",
+                                          shasum_only)
+            if shutil.which("shasum", path=shasum_only):
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("fake-engine-ran ci-check --base origin/main", r.stdout)
+            else:
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("fake-engine-ran", r.stdout)
+
 
 class TheOracleHarnessHasAFloorAndShowsSkipsAR68(unittest.TestCase):
     """#811 AR-68: `run_oracle` failed only on a failing test or an empty selection, so a

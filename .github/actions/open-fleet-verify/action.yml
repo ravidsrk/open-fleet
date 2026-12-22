@@ -205,10 +205,18 @@ runs:
               base_url="https://github.com/ravidsrk/open-fleet/releases/download/engine-v${OF_ENGINE_VERSION}"
               curl -fsSL -o "$dl_dir/$asset" "$base_url/$asset"
               curl -fsSL -o "$dl_dir/$asset.sha256" "$base_url/$asset.sha256"
+              # AR-133 (#811): compare the digest of the file that was downloaded, as the three
+              # installers do. The .sha256's file-name column is not trusted (`--check` verified
+              # whatever file a line named), and only a 64-hex SHA-256 is accepted.
+              expected="$(awk '{print $1; exit}' "$dl_dir/$asset.sha256" | tr '[:upper:]' '[:lower:]')"
               if command -v sha256sum >/dev/null 2>&1; then
-                (cd "$dl_dir" && sha256sum --check --strict "$asset.sha256")
+                actual="$(sha256sum "$dl_dir/$asset" | awk '{print $1}')"
               else
-                (cd "$dl_dir" && shasum -a 256 -c "$asset.sha256")
+                actual="$(shasum -a 256 "$dl_dir/$asset" | awk '{print $1}')"
+              fi
+              if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$expected" != "$actual" ]; then
+                echo "::error::open-fleet-verify: SHA-256 verification failed for $asset"
+                exit 2
               fi
               mv "$dl_dir/$asset" "$bin_path"
               chmod 755 "$bin_path"
