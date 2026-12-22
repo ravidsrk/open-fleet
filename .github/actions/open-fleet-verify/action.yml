@@ -195,8 +195,11 @@ runs:
               Darwin:x86_64) asset="open-fleet-darwin-x64" ;;
             esac
             if [ -n "$asset" ]; then
-              if ! printf '%s' "$OF_ENGINE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$'; then
-                echo "::error::Invalid engine-version input: $OF_ENGINE_VERSION"
+              # AR-134 (#811): the WHOLE value must match (grep read it one line at a time, so a
+              # second line reached the URL), and a refused value is never echoed: it could carry
+              # a workflow command.
+              if [[ ! "$OF_ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$ ]]; then
+                echo "::error::open-fleet-verify: input engine-version must be a release version: three dot-separated numbers, optionally followed by one -tag or .tag of letters and digits"
                 exit 2
               fi
               dl_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/open-fleet-engine.XXXXXX")"
