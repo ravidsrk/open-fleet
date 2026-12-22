@@ -316,6 +316,17 @@ class TestPathClassification(ScopeBase):
         self.assertTrue(data["flags"]["FRONTEND"])
         self.assertFalse(data["flags"]["BACKEND"], "a view file is not backend")
 
+    def test_a_name_after_its_leading_dots_keeps_its_suffix(self):
+        # #811 AR-78: `..py` has the suffix `.py` (the last dot, not the first character); the
+        # native engine read it as suffix-less. A bare `.py` is a dotfile with no suffix in both.
+        self.assert_flag("BACKEND", "lib/..py", "def go():\n    return 1\n")
+
+    def test_a_dotfile_named_like_a_suffix_has_none(self):
+        write(self.repo, "lib/.py", "x = 1\n")
+        data, r = self.flags()
+        self.assertFalse(data["flags"]["BACKEND"], r.stdout + r.stderr)
+        self.assertEqual(data["unmatched"], ["lib/.py"], r.stdout + r.stderr)
+
     def test_tests_directory(self):
         self.assert_flag("TESTS", "tests/test_worker.py", "def test_x():\n    assert True\n")
 
@@ -836,6 +847,26 @@ class TestTheBaseIsResolvedByExactNameW307(ScopeBase):
         self.assertTrue(json.loads(r.stdout)["flags"]["AUTH"], r.stdout)
         self.assertIn("NOTE", r.stderr)
         self.assertIn("LOCAL branch", r.stderr)
+
+    def test_the_local_base_note_names_the_branch_in_json_string_form(self):
+        # AR-135 (#811): the reference printed the name with Python's repr ('main') and the native
+        # engine with Rust's Debug form ("main"); the two also escape a quote differently. Both
+        # print the JSON string form now. (A backslash cannot reach this line: git refuses it in
+        # a branch name.)
+        clean = {k: v for k, v in os.environ.items() if not k.endswith("_PROVENANCE")}
+        for name in ("main", 'we"ird', "it's", "\u00fcn\u00ef", "zero\u200bwidth"):
+            with self.subTest(name=name):
+                if name != "main":
+                    git(self.repo, "branch", name, "refs/heads/main")
+                commit = git(self.repo, "rev-parse", f"refs/heads/{name}").stdout.strip()
+                r = subprocess.run([sys.executable, str(SCOPE), "--repo", str(self.repo), "--base", name],
+                                   capture_output=True, text=True, env=clean)
+                note = [ln for ln in r.stderr.splitlines() if ln.startswith("diff_scope: NOTE")]
+                self.assertEqual(note, [
+                    f"diff_scope: NOTE \u2014 base {json.dumps(name, ensure_ascii=False)} is a LOCAL branch "
+                    f"({commit[:12]}), not a remote-tracking ref or a full commit id, so advisory; "
+                    "--base origin/<branch> (or a full commit id) is one the change under check cannot "
+                    "move"], r.stdout + r.stderr)
 
     def test_the_diff_is_taken_against_the_resolved_commit(self):
         tip = git(self.repo, "rev-parse", "refs/remotes/origin/main").stdout.strip()

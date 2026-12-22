@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -623,6 +624,138 @@ class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
             self.assertIn("native engine only", described.lower(), name)
 
 
+class TestCIActionBooleanInputsAreStrictAR53(unittest.TestCase):
+    """AR-53 (#811): the Python path read any boolean spelling but 1/true/yes/on as false, so
+    `run-floor-guard: enabled` skipped the floor guard and printed PASS where the native path ran
+    it. One rule now holds on both paths: true/false, 1/0, yes/no, on/off (trimmed, any case);
+    empty is the input's default; anything else exits 2 naming the input."""
+
+    BOOLEAN_INPUTS = {"OF_RUN_FLOOR_GUARD": "run-floor-guard", "OF_RUN_DIFF_SCOPE": "run-diff-scope",
+                      "OF_STRICT_SCOPE": "strict-scope", "OF_FAIL_ON_RISK_LENSES": "fail-on-risk-lenses",
+                      "OF_AUTO_NC": "auto-nc", "OF_EXECUTE_NC": "execute-nc",
+                      "OF_ALLOW_STATIC_NC": "allow-static-nc", "OF_NO_GH": "no-gh"}
+    ACTION = ROOT / ".github" / "actions" / "open-fleet-verify" / "action.yml"
+
+    def _main(self, env):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            keys = (*self.BOOLEAN_INPUTS, "OF_TEST_CMD", "OF_SARIF_FILE", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")
+            saved = {k: os.environ.get(k) for k in keys}
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                for k in keys:
+                    os.environ.pop(k, None)
+                os.environ.update(env)
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = OF["ci_action"].main(["--root", str(ROOT), "--repo", str(repo), "--base", base_sha,
+                                               "--json"])
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return rc, out.getvalue(), err.getvalue()
+
+    def test_an_unknown_spelling_exits_2_naming_the_input_on_the_python_path(self):
+        for value in ("enabled", "y", "True # yes", "2"):
+            with self.subTest(value=value):
+                rc, out, err = self._main({"OF_RUN_FLOOR_GUARD": value})
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn("run-floor-guard", err)
+                self.assertNotIn("PASS", out)
+        for env_name, input_name in self.BOOLEAN_INPUTS.items():
+            with self.subTest(input=input_name):
+                rc, out, err = self._main({env_name: "enabled"})
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn(input_name, err)
+
+    def test_the_known_spellings_and_empty_still_run_the_gate(self):
+        for value in (" TRUE ", "On", "1", "yes", ""):
+            with self.subTest(value=value):
+                rc, out, err = self._main({"OF_RUN_FLOOR_GUARD": value})
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(json.loads(out)["floor_guard"]["skipped"], False, value)
+        rc, out, err = self._main({"OF_RUN_FLOOR_GUARD": " Off "})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(json.loads(out)["floor_guard"]["skipped"], True)
+
+    def test_the_action_refuses_an_unknown_spelling_before_it_chooses_an_engine(self):
+        text = self.ACTION.read_text(encoding="utf-8")
+        script = text.split("run: |\n", 1)[1]
+        script = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in script.splitlines())
+        names = {"OF_ACTION_PATH": str(self.ACTION.parent), "OF_ROOT_INPUT": "", "OF_REPO": ".",
+                 "OF_BASE_REF": "origin/main", "OF_SARIF_FILE": "", "OF_TEST_CMD": "", "OF_AUTO_DOWNLOAD": "false",
+                 "OF_ENGINE_VERSION": "1.1.1", "OF_MANIFEST": "", "OF_CONTRACT_SOURCE": "",
+                 "OF_CONTRACT_DIGEST": "", "OF_NC_COMMAND": "", "OF_UNIT_CLASS": "", "OF_LIGHTING": "",
+                 "OF_LANE": "", "OF_PROVENANCE": "", "OF_GITHUB_REPO": "", "OPEN_FLEET_ENGINE": "python",
+                 **{k: "false" for k in self.BOOLEAN_INPUTS}}
+        for env_name, input_name in {**self.BOOLEAN_INPUTS, "OF_AUTO_DOWNLOAD": "auto-download"}.items():
+            with self.subTest(input=input_name), tempfile.TemporaryDirectory() as tmp:
+                env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, **names, env_name: "enabled"}
+                proc = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
+                                      text=True, timeout=60)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(f"::error::open-fleet-verify: input {input_name} ", proc.stdout)
+                self.assertNotIn("enabled", proc.stdout)  # the value is never echoed into a command
+
+
+    def _run_download_step(self, version):
+        """Run the Action's step script as the runners do, with auto-download on, no engine on
+        PATH and a curl shim that only records the URLs it is asked for."""
+        text = self.ACTION.read_text(encoding="utf-8")
+        script = text.split("run: |\n", 1)[1]
+        script = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in script.splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            shims = Path(tmp) / "shims"
+            shims.mkdir()
+            log = Path(tmp) / "fetched"
+            (shims / "curl").write_text(f"#!/bin/sh\nfor a; do last=\"$a\"; done\nprintf '%s\\n' \"$last\" >> '{log}'\n"
+                                        "exit 22\n", encoding="utf-8")
+            (shims / "curl").chmod(0o755)
+            path = f"{shims}{os.pathsep}/usr/bin{os.pathsep}/bin"
+            self.assertIsNone(shutil.which("open-fleet", path=path))
+            env = {"PATH": path, "HOME": tmp, "OF_ACTION_PATH": str(self.ACTION.parent), "OF_ROOT_INPUT": "",
+                   "OF_REPO": ".", "OF_BASE_REF": "origin/main", "OF_SARIF_FILE": "", "OF_TEST_CMD": "",
+                   "OF_AUTO_DOWNLOAD": "true", "OF_ENGINE_VERSION": version, "OF_MANIFEST": "",
+                   "OF_CONTRACT_SOURCE": "", "OF_CONTRACT_DIGEST": "", "OF_NC_COMMAND": "", "OF_UNIT_CLASS": "",
+                   "OF_LIGHTING": "", "OF_LANE": "", "OF_PROVENANCE": "", "OF_GITHUB_REPO": "",
+                   "RUNNER_TEMP": tmp, **{k: "false" for k in self.BOOLEAN_INPUTS}}
+            proc = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                                  env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+            fetched = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            return proc, fetched
+
+    def test_the_action_matches_the_whole_engine_version_and_never_echoes_it(self):
+        """AR-134 (#811): the version was checked with `grep -Eq`, one line at a time, so a value
+        whose first line was a version (`1.1.1` then a newline and `/../../evil`) reached the
+        download URL, and a refused value was echoed after `::error::`, where a second line could
+        carry a workflow command. The whole value must match now, and it is never printed."""
+        for value in ("1.1.1\n/../../evil", "x\n::warning::injected-by-input", "1.1.1\n", "1.1.1 ",
+                      "v1.1.1", "../1.1.1", "1.1", "1.1.1-", "1.1.1-rc1-x", ""):
+            with self.subTest(value=value):
+                proc, fetched = self._run_download_step(value)
+                out = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 2, out)
+                self.assertEqual(fetched, [], "a refused engine-version reached the download")
+                self.assertIn("::error::open-fleet-verify: input engine-version must be", proc.stdout)
+                if len(value.strip()) > 1:
+                    self.assertNotIn(value.strip(), out)
+                for line in value.split("\n")[1:]:
+                    if line:
+                        self.assertNotIn(line, out)
+                self.assertNotIn("::warning::", out)
+        for value in ("1.1.1", "10.20.300", "0.0.0", "1.1.1-rc1", "1.1.1-RC1", "1.1.1.post2", "1.2.3-x"):
+            with self.subTest(value=value):
+                proc, fetched = self._run_download_step(value)
+                self.assertNotIn("engine-version", proc.stdout + proc.stderr)
+                self.assertTrue(fetched, proc.stdout + proc.stderr)
+                self.assertTrue(fetched[0].startswith(
+                    f"https://github.com/ravidsrk/open-fleet/releases/download/engine-v{value}/open-fleet-"),
+                    fetched)
+                self.assertEqual(proc.returncode, 22, proc.stdout + proc.stderr)  # the shim serves nothing
+
+
 class TestTheVerifyChildOutlastsTheExecutedControlAR123(unittest.TestCase):
     """AR-123 (#811): with `--execute-nc` the verifier runs the bound command three times under its
     own NC_TIMEOUT_S each, so the bound on its child must sit above that (2100 s, as verify-gate.sh
@@ -683,6 +816,22 @@ class TestTheVerifyChildOutlastsTheExecutedControlAR123(unittest.TestCase):
         snippet = OF["ci_action"].render_workflow_snippet(base_branch="main", include_manifest=True)
         minutes = int(snippet.split("timeout-minutes:", 1)[1].split("\n", 1)[0])
         self.assertGreater(minutes * 60, 3 * self.NC_TIMEOUT_S + 300)
+
+
+class TestTheWorkflowSnippetNamesTheExternalActionAR56(unittest.TestCase):
+    """AR-56 (#811): `uses: ./.github/actions/open-fleet-verify` resolves only inside this
+    repository; the snippet says, in one comment line, what to write anywhere else."""
+
+    def test_the_snippet_carries_the_external_uses_form_in_a_comment(self):
+        for manifest in (False, True):
+            snippet = OF["ci_action"].render_workflow_snippet(base_branch="main", include_manifest=manifest)
+            lines = snippet.splitlines()
+            local = lines.index("        uses: ./.github/actions/open-fleet-verify")
+            self.assertEqual(lines[local - 1],
+                             "        # outside the open-fleet repository use: "
+                             "ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>")
+            for line in lines[lines.index("    steps:") + 1:]:
+                self.assertTrue(line.startswith("      "), f"a step line left its job: {line!r}")
 
 
 class TestReadinessMCPCLIAndExpandedUI(unittest.TestCase):

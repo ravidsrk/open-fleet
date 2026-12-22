@@ -685,6 +685,103 @@ class TestCheckSince(DecisionsBase):
         self.assertEqual(r.returncode, 2, r.stdout)
 
 
+class TestCheckSinceIsACalendarDateAR78(DecisionsBase):
+    """#811 AR-78: `--since 2026-13-45` is shaped like a date and names none. The reference
+    engine read it as "before everything" and checked the whole ledger, exit 0; the native engine
+    refused it, exit 2. Both refuse it now: a fence that names no day is could-not-run."""
+
+    GOOD = ("2026-09-30T00:00:00Z · gate-new · one-way · approved · deploy to production "
+            "[source=human:lia] · t-2")
+
+    def test_a_date_shaped_fence_that_names_no_day_is_could_not_run(self):
+        self.seed([self.GOOD])
+        for since in ("2026-13-45", "2026-02-30", "2026-00-10", "2025-02-29"):
+            with self.subTest(since=since):
+                r = self.run_dec("check", "--since", since)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("is not a valid calendar date", r.stderr)
+        r = self.run_dec("check", "--since", "2024-02-29")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 record(s) valid", r.stdout)
+
+
+class TestLedgerOptionsAfterTheSubcommandAR79(DecisionsBase):
+    """#811 AR-79: `--file`, `--doors` and `--pin-ref` were read only before the subcommand, so
+    `decisions.py append --file X ...` exited 2 ("unrecognized arguments") where the native engine
+    appended. Both orders are read now; given in both places, the one after the subcommand wins.
+    Each call is a `subprocess.run` of the script, so the decisions parity oracle runs these
+    against the native engine too."""
+
+    def test_the_file_option_is_read_after_the_subcommand(self):
+        def run(*args):
+            return subprocess.run([sys.executable, str(DECISIONS), *args],
+                                  capture_output=True, text=True)
+
+        r = run("append", "--file", str(self.log), "--id", "lens-tally:security",
+                "--class", "mechanical", "--answer", "0", "--why", "no findings")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(" · lens-tally:security · mechanical · 0 · no findings", self.log.read_text())
+        r = run("active", "--file", str(self.log), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["id"] for d in json.loads(r.stdout)], ["lens-tally:security"])
+        r = run("check", "--file", str(self.log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 record(s) valid", r.stdout)
+        decoy = Path(self.tmp) / "other" / "DECISIONS.md"
+        r = run("--file", str(decoy), "active", "--file", str(self.log), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["id"] for d in json.loads(r.stdout)], ["lens-tally:security"])
+        self.assertFalse(decoy.exists())
+
+    def test_the_doors_and_pin_ref_options_are_read_after_the_subcommand(self):
+        def run(*args):
+            return subprocess.run([sys.executable, str(DECISIONS), *args],
+                                  capture_output=True, text=True)
+
+        doors = Path(self.tmp) / "doors.json"
+        doors.write_text(json.dumps({"doors": [{"id": "deploy", "keywords": ["frobnicate widgets"]}]}),
+                         encoding="utf-8")
+        r = run("append", "--file", str(self.log), "--doors", str(doors), "--id", "g-1",
+                "--class", "taste", "--answer", "yes", "--why", "frobnicate widgets today")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(self.log.exists())
+        r = run("check", "--file", str(self.log), "--pin-ref", "refs/remotes/origin/none")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+
+class TestAnAppendReachesTheDiskAR80(DecisionsBase):
+    """#811 AR-80: the decisions ledger was written but never fsynced, unlike egress, so a crash
+    right after an append could lose the record. The append now flushes and fsyncs the ledger,
+    and an fsync that fails is exit 2, never a silent success."""
+
+    def _append(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = decisions.main(["--file", str(self.log), "append", "--id", "lens-tally:security",
+                                 "--class", "mechanical", "--answer", "0", "--why", "no findings"])
+        return rc, out.getvalue()
+
+    def test_the_ledger_is_fsynced_after_the_record_is_written(self):
+        seen = []
+
+        def fsync(fd):
+            seen.append((os.fstat(fd).st_ino, self.log.read_text(encoding="utf-8")))
+
+        with mock.patch.object(decisions.os, "fsync", side_effect=fsync):
+            rc, _ = self._append()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 1, seen)
+        ino, on_disk = seen[0]
+        self.assertEqual(ino, self.log.stat().st_ino)
+        self.assertIn(" · lens-tally:security · mechanical · 0 · no findings", on_disk)
+
+    def test_a_failed_fsync_is_a_refusal(self):
+        with mock.patch.object(decisions.os, "fsync", side_effect=OSError(5, "Input/output error")):
+            rc, out = self._append()
+        self.assertEqual(rc, decisions.EXIT_CANNOT_RUN)
+        self.assertEqual(out, "")
+
+
 class TestScriptShape(unittest.TestCase):
     def test_executable_and_shebanged(self):
         self.assertTrue(os.access(DECISIONS, os.X_OK))

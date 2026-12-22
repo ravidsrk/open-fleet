@@ -25,6 +25,11 @@ def load_py_catalog():
     return importlib.import_module("open_fleet.catalog")
 
 
+_EDGE_SPEC = importlib.util.spec_from_file_location("mcp_stdio_edge_cases",
+                                                    ROOT / "tests" / "fixtures" / "mcp_stdio_edge_cases.py")
+MCP_EDGE = importlib.util.module_from_spec(_EDGE_SPEC)
+_EDGE_SPEC.loader.exec_module(MCP_EDGE)
+
 BINARY = ROOT / "target" / "release" / ("open-fleet.exe" if os.name == "nt" else "open-fleet")
 PY_CATALOG = load_py_catalog()
 
@@ -68,6 +73,17 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
                 self.assertEqual(rs_res["matches"][0]["mission"], py_res["matches"][0]["mission"])
                 self.assertAlmostEqual(rs_res["matches"][0]["score"], py_res["matches"][0]["score"], places=3)
                 self.assertEqual(rs_res["above_floor"], py_res["above_floor"])
+
+    def test_route_json_carries_the_reference_keys_in_its_order(self):
+        # #811 AR-78: an unscored query ("a" has no token) printed an extra `min_evidence` key
+        # natively. Both shapes, unscored and scored, now carry the reference keys in its order.
+        for query in ("a", "Review this PR and return a read-only GO/NO-GO verdict"):
+            with self.subTest(query=query):
+                py_res = PY_CATALOG.route_intent(query, ROOT, top_k=3)
+                rs_res = json.loads(self._cli("route", "--repo", str(ROOT), "--top-k", "3", "--json", query).stdout)
+                self.assertEqual(list(rs_res), list(py_res))
+        unscored = json.loads(self._cli("route", "--repo", str(ROOT), "--json", "a").stdout)
+        self.assertEqual(unscored, {"query": "a", "matches": [], "recommended": None, "above_floor": False})
 
     def test_overview_and_certification_parity(self):
         py_ov = PY_CATALOG.catalog_overview(ROOT)
@@ -185,6 +201,27 @@ class RustCatalogAndMcpOracle(unittest.TestCase):
         _, body = proc.stdout.split(b"\r\n\r\n", 1)
         resp = json.loads(body.decode("utf-8"))
         self.assertEqual(resp, {"jsonrpc": "2.0", "id": 99, "result": {}})
+
+    def test_native_mcp_stdio_malformed_input_notifications_and_batches(self):
+        # AR-54 (#811): the same cases and answers as the Python server's test.
+        proc = subprocess.run(
+            [str(BINARY), "mcp", "--root", str(ROOT), "--repo", str(ROOT)],
+            input="\n".join(MCP_EDGE.MCP_STDIO_EDGE_LINES) + "\n", capture_output=True, text=True,
+            timeout=60,
+        )
+        MCP_EDGE.check_mcp_stdio_edge_answers(self, proc)
+
+    def test_native_workflow_snippet_is_byte_identical_to_python(self):
+        # AR-56 (#811): the native snippet put its steps at column 0, so GitHub rejected the
+        # pasted file; it must be the Python snippet, byte for byte (no YAML parser here).
+        ci_action = importlib.import_module("open_fleet.ci_action")
+        for base, manifest in (("main", False), ("main", True), ("develop", False)):
+            with self.subTest(base=base, manifest=manifest):
+                args = ["ci-check", "--workflow-snippet", "--workflow-base", base]
+                if manifest:
+                    args.append("--with-manifest-example")
+                self.assertEqual(self._cli(*args).stdout,
+                                 ci_action.render_workflow_snippet(base_branch=base, include_manifest=manifest))
 
     def test_native_session_lifecycle_and_5k_benchmark(self):
         bench = json.loads(self._cli("session", "benchmark", "--repo", str(ROOT), "--json").stdout)

@@ -15,7 +15,7 @@ Cargo.toml                    Cargo workspace root (fat LTO, stripped release bi
 ENGINE_VERSION                Pinned engine release version (read by launchers and CI)
 CLI-CONTRACT.md               Byte-for-byte CLI behavior and exit-code contract
 scripts/open-fleet            Thin POSIX launcher (local target -> cache -> verified release)
-cli/                          npm wrapper (`npx open-fleet`) + per-platform optional packages
+cli/                          npm wrapper (`npx @open-fleet/cli`) + per-platform optional packages
 crates/
   of-common/                  Shared git custody (`gitexec`), hunk-counted `diffparse`,
                               DECISIONS ledger parser + native Ed25519 grant verification
@@ -50,33 +50,41 @@ crates/
 cargo build --release -p of-cli        # target/release/open-fleet
 cargo test --workspace                 # Rust unit + integration tests
 cargo clippy --workspace --all-targets -- -D warnings
-python3 -I scripts/rust_floor_oracle.py          # 103 end-to-end floor_guard CLI tests
-python3 -I scripts/rust_egress_oracle.py         # 58 end-to-end egress CLI tests
-python3 -I scripts/rust_decisions_oracle.py      # 94 end-to-end decisions CLI tests
-python3 -I scripts/rust_diff_scope_oracle.py     # 63 end-to-end diff_scope CLI tests
-python3 -I scripts/rust_quarantine_oracle.py     # 21 end-to-end quarantine CLI tests
-python3 -I scripts/rust_dispatch_sign_oracle.py  # 23 end-to-end dispatch-sign CLI tests
-python3 -I scripts/rust_inventory_oracle.py      # 54 end-to-end inventory CLI tests
-python3 -I scripts/rust_proof_status_oracle.py   # 8 end-to-end proof-status CLI tests
+python3 -I scripts/rust_floor_oracle.py          # 140 end-to-end floor_guard CLI tests
+python3 -I scripts/rust_egress_oracle.py         # 59 end-to-end egress CLI tests
+python3 -I scripts/rust_decisions_oracle.py      # 109 end-to-end decisions CLI tests
+python3 -I scripts/rust_diff_scope_oracle.py     # 66 end-to-end diff_scope CLI tests
+python3 -I scripts/rust_quarantine_oracle.py     # 23 end-to-end quarantine CLI tests
+python3 -I scripts/rust_dispatch_sign_oracle.py  # 20 end-to-end dispatch-sign CLI tests
+python3 -I scripts/rust_inventory_oracle.py      # 55 end-to-end inventory CLI tests
+python3 -I scripts/rust_proof_status_oracle.py   # 7 end-to-end proof-status CLI tests
 python3 -I scripts/rust_preflight_oracle.py      # 36 end-to-end preflight + capabilities CLI tests
 python3 -I scripts/rust_chain_check_oracle.py    # 11 end-to-end chain_check CLI tests
-python3 -I scripts/rust_events_oracle.py         # 98 end-to-end events ledger + WIP-curve CLI tests
+python3 -I scripts/rust_events_oracle.py         # 100 end-to-end events ledger + WIP-curve CLI tests
 python3 -I scripts/rust_run_report_oracle.py     # 85 end-to-end run_report proof-binding CLI tests
-python3 -I scripts/rust_verify_oracle.py         # VF-Bench (0% false-done, 0% false-reject) + test_verify CLI tests
-python3 -I scripts/rust_deny_hook_oracle.py      # 398 end-to-end deny-hook, multi-harness, bash-conformance & trajectory tests
-python3 -I scripts/rust_product_oracle.py        # catalog, router, sessions, solo/ci/readiness & 23-tool MCP parity
+python3 -I scripts/rust_verify_oracle.py         # 49: VF-Bench (0% false-done, 0% false-reject) + test_verify CLI tests
+python3 -I scripts/rust_deny_hook_oracle.py      # 370 end-to-end deny-hook, multi-harness, bash-conformance & trajectory tests
+python3 -I scripts/rust_product_oracle.py        # 15: catalog, router, sessions, solo/ci/readiness & 23-tool MCP parity
 ```
+
+A count is the number of tests the oracle runs against the binary, and each one starts the
+engine. A selected test that passes against do-nothing engines (a stub that always exits 0 and
+one that always exits 2) is named in the oracle with its reason, in one of two kinds:
+`BINARY_INDEPENDENT` (it never starts the engine; not run and not counted) or `ONE_SIDED` (a
+one-way or harness check, such as "this command stays allowed"; run and counted, since a wrong
+engine fails it). Each oracle prints both numbers, and `--self-check` re-derives them from the
+stubs and fails on any test that is in neither list.
 
 ## Strangler-Fig Migration Roadmap
 
 | Wave | Native Crates | Replaces | Oracle Gate |
 |---|---|---|---|
-| **Wave 1 (landed)** | `of-common`, `of-floor`, `of-install`, `of-cli` | `floor_guard.py`, `open_fleet/setup.py`, thin launchers + release pipeline | `scripts/rust_floor_oracle.py` (103 tests) |
-| **Wave 2A + 3 (landed)** | `of-ledgers`, `of-catalog`, `of-mcp` | `egress.py`, `decisions.py`, `open_fleet/catalog.py`, `open_fleet/mcp_server.py` | `scripts/rust_egress_oracle.py` (58), `scripts/rust_decisions_oracle.py` (94), `scripts/rust_product_oracle.py` |
-| **Wave 2B-1 (landed)** | `of-verify` (Part 1) | `diff_scope.py`, `quarantine_check.py`, `dispatch-sign.py`, `inventory.py`, `proof_status.py` | `rust_diff_scope_oracle.py` (63), `rust_quarantine_oracle.py` (21), `rust_dispatch_sign_oracle.py` (23), `rust_inventory_oracle.py` (54), `rust_proof_status_oracle.py` (8) |
-| **Wave 3B (landed)** | `of-verify`, `of-mcp`, `of-cli` | `preflight.py`, `chain_check.py`, `open_fleet/sessions.py`, `solo_review.py`, `ci_action.py`, `readiness.py` | `rust_preflight_oracle.py` (36), `rust_chain_check_oracle.py` (11), `rust_product_oracle.py` (8) |
-| **Wave 2B-2 (landed)** | `of-verify`, `of-ledgers`, `of-mcp` | `events.py`, `run_report.py`, `verify.py` (`_verify_sig.py`, `_verify_diff.py`) | `rust_events_oracle.py` (98), `rust_run_report_oracle.py` (85), `rust_verify_oracle.py` (VF-Bench + CLI) |
-| **Wave 1.5 (landed)** | `of-hook` | `runtime/scripts/deny-hook.sh` (6.8k LOC -> native pre-tool hook) | `scripts/rust_deny_hook_oracle.py` (398 tests across `test_deny_hook`, `test_deny_hook_multi_harness`, `test_deny_hook_conformance`, `test_trajectory_evals`) |
+| **Wave 1 (landed)** | `of-common`, `of-floor`, `of-install`, `of-cli` | `floor_guard.py`, `open_fleet/setup.py`, thin launchers + release pipeline | `scripts/rust_floor_oracle.py` (140 tests) |
+| **Wave 2A + 3 (landed)** | `of-ledgers`, `of-catalog`, `of-mcp` | `egress.py`, `decisions.py`, `open_fleet/catalog.py`, `open_fleet/mcp_server.py` | `scripts/rust_egress_oracle.py` (59), `scripts/rust_decisions_oracle.py` (109), `scripts/rust_product_oracle.py` |
+| **Wave 2B-1 (landed)** | `of-verify` (Part 1) | `diff_scope.py`, `quarantine_check.py`, `dispatch-sign.py`, `inventory.py`, `proof_status.py` | `rust_diff_scope_oracle.py` (66), `rust_quarantine_oracle.py` (23), `rust_dispatch_sign_oracle.py` (20), `rust_inventory_oracle.py` (55), `rust_proof_status_oracle.py` (7) |
+| **Wave 3B (landed)** | `of-verify`, `of-mcp`, `of-cli` | `preflight.py`, `chain_check.py`, `open_fleet/sessions.py`, `solo_review.py`, `ci_action.py`, `readiness.py` | `rust_preflight_oracle.py` (36), `rust_chain_check_oracle.py` (11), `rust_product_oracle.py` (15) |
+| **Wave 2B-2 (landed)** | `of-verify`, `of-ledgers`, `of-mcp` | `events.py`, `run_report.py`, `verify.py` (`_verify_sig.py`, `_verify_diff.py`) | `rust_events_oracle.py` (100), `rust_run_report_oracle.py` (85), `rust_verify_oracle.py` (49: VF-Bench + CLI) |
+| **Wave 1.5 (landed)** | `of-hook` | `runtime/scripts/deny-hook.sh` (6.8k LOC -> native pre-tool hook) | `scripts/rust_deny_hook_oracle.py` (370 tests across `test_deny_hook`, `test_deny_hook_multi_harness`, `test_deny_hook_conformance`, `test_trajectory_evals`) |
 | **Phase A (landed)** | `of-install`, `of-cli`, `of-verify` | Compile-time embedded canonical catalog (`~/.open-fleet/catalog/<ver>-<sha12>/`), zero-clone standalone binary, dual `floor` + `deny` Claude hooks in `init`, `scripts/install-engine.sh`, `open-fleet.rb` Homebrew formula, gated npm release job | `scripts/rust_product_oracle.py` (standalone isolated temp-dir suite) + `tests/test_rust_engine_packaging.py` |
 | **Phase B (landed)** | `of-cli` (`ui`), `of-verify` (`demo`), `of-hook`, `of-mcp` | Native zero-Python `open-fleet ui` (stdlib HTTP/SSE Mission Control), native zero-Python `open-fleet demo` & MCP `fleet_run_demo`, standalone `deny-hook --settings` -> `--verify-settings`, Rust-first cutover in `verify-gate.sh`, `.github/actions/open-fleet-verify`, `open_fleet/cli.py`, and `README.md` | `scripts/rust_product_oracle.py` (10 tests incl. live HTTP/SSE UI, standalone demo & deny-hook round-trip) + `test_verify_gate.py` |
 | **Phase C (`v1.0.0`, landed)** | `of-verify`, `of-cli`, `of-install` | Binary-bound transcript provenance (`toolchain.engine_binary_sha256` + W3-11 mid-run binary drift check + standalone `dispatch-sign sign-transcript`), native read-only SQLite `open-fleet status` & `ui` workspace state, native `open-fleet mcp --print-config`, `engine: "rust"` attestation in `doctor` | `scripts/rust_product_oracle.py` (11 tests incl. standalone binary-bound transcript signing/tamper refusal, live SQLite status & MCP config) + all 15 parity oracles |
@@ -96,5 +104,5 @@ The frozen `CONSTRAINTS.md` D1/D8/D9 contract pins `unittest` and `.coveragerc` 
 
 - **Curl-pipe zero-Python installer (`scripts/install-engine.sh`):** `curl -fsSL https://raw.githubusercontent.com/ravidsrk/open-fleet/main/scripts/install-engine.sh | sh` downloads the platform binary + `.sha256` checksum, verifies SHA-256 fail-closed, and installs `~/.local/bin/open-fleet` (no git clone, no Python, no Rust required).
 - **GitHub Releases (`engine-v*`) & Homebrew formula (`open-fleet.rb`):** Pre-built stripped static binaries + `.sha256` checksums for `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, and `windows-x64`, plus a generated `open-fleet.rb` Homebrew formula attached to every release (`.github/workflows/release-engine.yml`).
-- **npm (`cli/`):** `npx @open-fleet/cli` resolves the matching `@open-fleet/cli-<os>-<arch>` optional package or falls back to a SHA-256-verified download cached in `~/.open-fleet/bin/<version>/` (auto-published when `NPM_TOKEN` is configured).
+- **npm (`cli/`):** not published to npm yet: `npx @open-fleet/cli` returns E404 until the release workflow publishes it, so install with the curl-pipe installer or a GitHub Release above. Once published, `npx @open-fleet/cli` resolves the matching `@open-fleet/cli-<os>-<arch>` optional package or falls back to a SHA-256-verified download cached in `~/.open-fleet/bin/<version>/` (the release job publishes only when `NPM_TOKEN` is configured). The unscoped `open-fleet` npm name is not this project's; do not install it.
 - **Thin shell launcher (`scripts/open-fleet`):** Zero-dependency POSIX launcher usable directly inside skill scripts and CI without Python or Rust installed.

@@ -136,6 +136,7 @@ if (__name__ == "__main__" and not getattr(sys.flags, "safe_path", False) and sy
 import argparse
 import configparser
 import importlib.util
+import json
 import re
 import tomllib
 import unicodedata
@@ -408,7 +409,9 @@ def resolve_base(repo, base):
                              f"({commit[:12]}), not a remote-tracking ref or a full commit id: "
                              "there the waivers and the human-grant pin are read only at one of "
                              "those — --base origin/<branch> or a full commit id (W3-07)")
-        print(f"floor-guard: NOTE — base {shown!r} is {local} ({commit[:12]}), not a "
+        # The name in its JSON string form, as the native engine prints it (#811 AR-135).
+        print(f"floor-guard: NOTE — base {json.dumps(shown, ensure_ascii=False)} is {local} "
+              f"({commit[:12]}), not a "
               "remote-tracking ref or a full commit id: the change under check can move a local "
               "name and nothing binds an abbreviation, so the waivers and the human-grant pin read "
               "there are advisory; --base origin/<branch> (or a full commit id) reads them where "

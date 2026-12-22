@@ -1616,6 +1616,31 @@ impl OpenFleetMcpServer {
         }))
     }
 
+    /// One decoded JSON value off the wire: a message, or a batch (a JSON array) answered by one
+    /// array of the answers its requests get (none when it held only notifications). An empty
+    /// batch and a message that is not an object are Invalid Requests (AR-54, #811).
+    pub fn handle_payload(&self, msg: &Value) -> Option<Value> {
+        let invalid = |why: &str| {
+            json!({"jsonrpc": "2.0", "id": Value::Null,
+                   "error": {"code": -32600, "message": format!("Invalid Request: {why}")}})
+        };
+        let one = |m: &Value| {
+            if m.is_object() {
+                self.handle_message(m)
+            } else {
+                Some(invalid("a JSON-RPC message must be an object"))
+            }
+        };
+        match msg {
+            Value::Array(items) if items.is_empty() => Some(invalid("an empty batch")),
+            Value::Array(items) => {
+                let answers: Vec<Value> = items.iter().filter_map(one).collect();
+                (!answers.is_empty()).then_some(Value::Array(answers))
+            }
+            _ => one(msg),
+        }
+    }
+
     pub fn handle_message(&self, msg: &Value) -> Option<Value> {
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let req_id = msg.get("id");
@@ -1629,6 +1654,9 @@ impl OpenFleetMcpServer {
         {
             return None;
         }
+        // Any message without an `id` is a notification: JSON-RPC forbids answering it, and none
+        // of this server's methods is run for one (AR-54, #811).
+        req_id?;
         let id_val = req_id.cloned().unwrap_or(Value::Null);
         let ok = |res: Value| Some(json!({"jsonrpc": "2.0", "id": id_val, "result": res}));
         let err = |code: i64, message: String| {
@@ -1789,6 +1817,11 @@ fn read_framed_message<R: BufRead>(reader: &mut R) -> Result<Option<(Value, Fram
         if trimmed.is_empty() {
             continue;
         }
+        // Any JSON value on one line is a message (a header line is never JSON): `123` or `null`
+        // is then answered as an Invalid Request, as the Python server does (AR-54, #811).
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(Some((val, FramingMode::Jsonl)));
+        }
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             let val: Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
             return Ok(Some((val, FramingMode::Jsonl)));
@@ -1868,7 +1901,7 @@ pub fn serve_stdio(server: &OpenFleetMcpServer) -> i32 {
         match read_framed_message(&mut reader) {
             Ok(None) => return 0,
             Ok(Some((msg, mode))) => {
-                if let Some(resp) = server.handle_message(&msg) {
+                if let Some(resp) = server.handle_payload(&msg) {
                     if write_framed_message(&mut writer, &resp, mode).is_err() {
                         return 0;
                     }
@@ -1901,6 +1934,44 @@ mod tests {
             .and_then(Path::parent)
             .expect("workspace root")
             .to_path_buf()
+    }
+
+    #[test]
+    fn ar54_non_objects_notifications_and_batches_follow_json_rpc() {
+        let tmp = TempDir::new().expect("tmp");
+        let srv = OpenFleetMcpServer::new(checkout_root(), tmp.path().to_path_buf());
+        let invalid = |v: &Value| v["id"].is_null() && v["error"]["code"] == json!(-32600);
+        for msg in [json!(123), Value::Null, json!("x"), json!([])] {
+            let answer = srv
+                .handle_payload(&msg)
+                .expect("an Invalid Request is answered");
+            assert!(invalid(&answer), "{msg} -> {answer}");
+        }
+        for msg in [
+            json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+            json!({"jsonrpc": "2.0", "method": "tools/list"}),
+            json!([{"jsonrpc": "2.0", "method": "notifications/x"}]),
+        ] {
+            assert_eq!(
+                srv.handle_payload(&msg),
+                None,
+                "a notification is never answered: {msg}"
+            );
+        }
+        let batch = json!([
+            {"jsonrpc": "2.0", "id": 20, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/x"},
+            7,
+            {"jsonrpc": "2.0", "id": 21, "method": "ping"}
+        ]);
+        let answer = srv
+            .handle_payload(&batch)
+            .expect("a batch with requests is answered");
+        let items = answer.as_array().expect("one array");
+        assert_eq!(items.len(), 3, "{answer}");
+        assert_eq!(items[0], json!({"jsonrpc": "2.0", "id": 20, "result": {}}));
+        assert!(invalid(&items[1]), "{answer}");
+        assert_eq!(items[2], json!({"jsonrpc": "2.0", "id": 21, "result": {}}));
     }
 
     #[test]

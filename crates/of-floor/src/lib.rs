@@ -1293,9 +1293,10 @@ fn evaluate_inner(cfg: &FloorConfig) -> Result<FloorReport, String> {
                 ));
         }
         if !cfg.json {
+            // The name in its JSON string form, as the reference prints it (#811 AR-135).
             eprintln!(
-                    "floor-guard: NOTE — base {:?} is {local_kind} ({}), not a remote-tracking ref or a full commit id: the change under check can move a local name and nothing binds an abbreviation, so the waivers and the human-grant pin read there are advisory; --base origin/<branch> (or a full commit id) reads them where it cannot write",
-                    resolved.shown,
+                    "floor-guard: NOTE — base {} is {local_kind} ({}), not a remote-tracking ref or a full commit id: the change under check can move a local name and nothing binds an abbreviation, so the waivers and the human-grant pin read there are advisory; --base origin/<branch> (or a full commit id) reads them where it cannot write",
+                    serde_json::Value::from(resolved.shown.as_str()),
                     &resolved.commit[..12.min(resolved.commit.len())]
                 );
         }

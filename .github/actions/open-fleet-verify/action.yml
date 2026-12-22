@@ -33,15 +33,15 @@ inputs:
     required: false
     default: "false"
   sarif-file:
-    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set
+    description: Optional output path for SARIF 2.1.0 floor-guard findings (for GitHub Code Scanning). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet; build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: ""
   auto-nc:
-    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set
+    description: Run manifest-free executed negative control (revert changed production files and prove test-cmd fails). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet; build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: "false"
   test-cmd:
-    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set
+    description: Test command to run under manifest-free --auto-nc (required when auto-nc is true). Native engine only; the Python fallback fails the step (exit 2) when it is set. Needs an engine newer than 1.1.1 (not released yet; build from source and set OPEN_FLEET_BIN); an engine without it fails the step (exit 2)
     required: false
     default: ""
   auto-download:
@@ -152,6 +152,27 @@ runs:
       run: |
         set -euo pipefail
         _lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+        # AR-53 (#811): one rule for every boolean input, on both engine paths, checked before an
+        # engine is chosen: 1/true/yes/on or 0/false/no/off (trimmed, any case), anything else
+        # exits 2 naming the input; empty keeps its meaning (the default, auto-download off).
+        # The value is normalised in place and never echoed (it could carry a workflow command).
+        _bool() {
+          local v
+          v="$(_lc "$(printf '%s' "${!2}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')")"
+          case "$v" in
+            ""|1|true|yes|on|0|false|no|off) printf -v "$2" '%s' "$v" ;;
+            *) echo "::error::open-fleet-verify: input $1 must be true or false (1/0, yes/no, on/off are read too)"; exit 2 ;;
+          esac
+        }
+        _bool run-floor-guard OF_RUN_FLOOR_GUARD
+        _bool run-diff-scope OF_RUN_DIFF_SCOPE
+        _bool strict-scope OF_STRICT_SCOPE
+        _bool fail-on-risk-lenses OF_FAIL_ON_RISK_LENSES
+        _bool auto-nc OF_AUTO_NC
+        _bool execute-nc OF_EXECUTE_NC
+        _bool allow-static-nc OF_ALLOW_STATIC_NC
+        _bool no-gh OF_NO_GH
+        _bool auto-download OF_AUTO_DOWNLOAD
         if [ -n "$OF_ROOT_INPUT" ]; then
           ROOT_DIR="$OF_ROOT_INPUT"
         else
@@ -163,7 +184,7 @@ runs:
             OF_BIN="$OPEN_FLEET_BIN"
           elif command -v open-fleet >/dev/null 2>&1; then
             OF_BIN="$(command -v open-fleet)"
-          elif [ "$(_lc "$OF_AUTO_DOWNLOAD")" = "true" ] || [ "$(_lc "$OF_AUTO_DOWNLOAD")" = "1" ]; then
+          elif case "$OF_AUTO_DOWNLOAD" in 1|true|yes|on) true ;; *) false ;; esac; then
             os="$(uname -s)"
             arch="$(uname -m)"
             asset=""
@@ -174,8 +195,11 @@ runs:
               Darwin:x86_64) asset="open-fleet-darwin-x64" ;;
             esac
             if [ -n "$asset" ]; then
-              if ! printf '%s' "$OF_ENGINE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$'; then
-                echo "::error::Invalid engine-version input: $OF_ENGINE_VERSION"
+              # AR-134 (#811): the WHOLE value must match (grep read it one line at a time, so a
+              # second line reached the URL), and a refused value is never echoed: it could carry
+              # a workflow command.
+              if [[ ! "$OF_ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$ ]]; then
+                echo "::error::open-fleet-verify: input engine-version must be a release version: three dot-separated numbers, optionally followed by one -tag or .tag of letters and digits"
                 exit 2
               fi
               dl_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/open-fleet-engine.XXXXXX")"
@@ -184,10 +208,18 @@ runs:
               base_url="https://github.com/ravidsrk/open-fleet/releases/download/engine-v${OF_ENGINE_VERSION}"
               curl -fsSL -o "$dl_dir/$asset" "$base_url/$asset"
               curl -fsSL -o "$dl_dir/$asset.sha256" "$base_url/$asset.sha256"
+              # AR-133 (#811): compare the digest of the file that was downloaded, as the three
+              # installers do. The .sha256's file-name column is not trusted (`--check` verified
+              # whatever file a line named), and only a 64-hex SHA-256 is accepted.
+              expected="$(awk '{print $1; exit}' "$dl_dir/$asset.sha256" | tr '[:upper:]' '[:lower:]')"
               if command -v sha256sum >/dev/null 2>&1; then
-                (cd "$dl_dir" && sha256sum --check --strict "$asset.sha256")
+                actual="$(sha256sum "$dl_dir/$asset" | awk '{print $1}')"
               else
-                (cd "$dl_dir" && shasum -a 256 -c "$asset.sha256")
+                actual="$(shasum -a 256 "$dl_dir/$asset" | awk '{print $1}')"
+              fi
+              if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$expected" != "$actual" ]; then
+                echo "::error::open-fleet-verify: SHA-256 verification failed for $asset"
+                exit 2
               fi
               mv "$dl_dir/$asset" "$bin_path"
               chmod 755 "$bin_path"
@@ -196,6 +228,25 @@ runs:
           fi
         fi
         if [ -n "$OF_BIN" ]; then
+          # AR-55 (#811): sarif-file, auto-nc and test-cmd need an engine newer than the only
+          # release, 1.1.1, which rejects their flags. Ask the engine in use before passing them.
+          if [ -n "$OF_SARIF_FILE" ] || [ -n "$OF_TEST_CMD" ] || case "$OF_AUTO_NC" in 1|true|yes|on) true ;; *) false ;; esac; then
+            of_help="$("$OF_BIN" ci-check --help 2>&1 || true)"
+            missing=""
+            if [ -n "$OF_SARIF_FILE" ]; then
+              case "$of_help" in *--sarif-out*) ;; *) missing="sarif-file" ;; esac
+            fi
+            case "$OF_AUTO_NC" in
+              1|true|yes|on) case "$of_help" in *--auto-nc*) ;; *) missing="${missing:+$missing, }auto-nc" ;; esac ;;
+            esac
+            if [ -n "$OF_TEST_CMD" ]; then
+              case "$of_help" in *--test-cmd*) ;; *) missing="${missing:+$missing, }test-cmd" ;; esac
+            fi
+            if [ -n "$missing" ]; then
+              echo "::error::open-fleet-verify: input(s) $missing need an open-fleet engine newer than 1.1.1, and the engine in use does not offer them (1.1.1 is the only release so far): build the engine from source and set OPEN_FLEET_BIN, or remove the input(s)"
+              exit 2
+            fi
+          fi
           args=(ci-check --base "$OF_BASE_REF" --repo "$OF_REPO")
           case "$(_lc "$OF_RUN_FLOOR_GUARD")" in 0|false|no|off) args+=(--skip-floor) ;; esac
           case "$(_lc "$OF_RUN_DIFF_SCOPE")" in 0|false|no|off) args+=(--skip-scope) ;; esac

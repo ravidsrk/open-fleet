@@ -84,7 +84,8 @@ Use **Claude Code, Codex CLI, Cursor, GitHub Copilot, Orca, or OpenHands** to wr
 **Standalone Rust engine (zero Python, zero git clone — ~8 MB static binary with embedded catalog):**
 
 ```bash
-# Install the SHA-256-verified static binary (macOS & Linux)
+# Install the static binary (macOS & Linux). Its SHA-256 check catches a corrupted download,
+# not a substituted release: the .sha256 comes from the same release (docs/install.md)
 curl -fsSL https://raw.githubusercontent.com/ravidsrk/open-fleet/main/scripts/install-engine.sh | sh
 
 # 1. Catch AI testwashing, suppressed checks, and lowered thresholds on your current branch

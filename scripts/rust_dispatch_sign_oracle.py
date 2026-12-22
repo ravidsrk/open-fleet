@@ -17,6 +17,26 @@ _O = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_O)
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), each named with its reason in one of two kinds. BINARY_INDEPENDENT: it never
+# starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_GITIGNORE = ("asks `git check-ignore` about the repository's own `.gitignore`; it never starts the "
+              "engine")
+_IN_PROCESS = ("calls the reference engine's canonical-transcript function in process; it never "
+               "starts the engine")
+BINARY_INDEPENDENT = {
+    "RepoGitignoreCoversSecrets.test_pub_files_not_ignored":
+        _GITIGNORE,
+    "RepoGitignoreCoversSecrets.test_secrets_dir_is_ignored":
+        _GITIGNORE,
+    "TranscriptSigning.test_canonical_transcript_is_field_bounded_and_order_free":
+        _IN_PROCESS,
+}
+ONE_SIDED = {}
+
+
 def _build(binary, suite, args):
     test_path = _O.ROOT / "tests" / "test_dispatch_sign.py"
     allowed = _O.collect_ast_methods(
@@ -59,7 +79,8 @@ def _build(binary, suite, args):
         [str(binary), "dispatch-sign", *cmd[2:]] if (
             isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and str(cmd[1]) == ds_script
         ) else cmd, *a, **kw)
-    return _O.add_module_tests(suite, mod, allowed_methods=allowed, pattern=args.pattern)
+    return _O.add_module_tests(suite, mod, allowed_methods=allowed, pattern=args.pattern,
+                               binary_independent=BINARY_INDEPENDENT)
 
 
 def main(argv=None):

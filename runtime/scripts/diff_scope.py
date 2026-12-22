@@ -345,7 +345,9 @@ def resolve_base(repo, base):
                   f"({commit[:12]}), not a remote-tracking ref or a full commit id — name "
                   "origin/<branch> or a full commit id (W3-07)", file=sys.stderr)
             raise ScopeError(base or shown)
-        print(f"diff_scope: NOTE — base {shown!r} is {local} ({commit[:12]}), not a "
+        # The name in its JSON string form, as the native engine prints it (#811 AR-135).
+        print(f"diff_scope: NOTE — base {json.dumps(shown, ensure_ascii=False)} is {local} "
+              f"({commit[:12]}), not a "
               "remote-tracking ref or a full commit id, so advisory; --base origin/<branch> (or a "
               "full commit id) is one the change under check cannot move", file=sys.stderr)
     return commit, shown

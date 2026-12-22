@@ -204,6 +204,16 @@ pub fn load_manifest(path: &str) -> Result<EvidenceManifest, String> {
             json_type_name(&val)
         ));
     }
+    // #811 AR-73: `artifacts` is absent, null or a list, as the reference engine reads it; any
+    // other shape is a malformed manifest, never an inventory that pins nothing.
+    if let Some(listed) = val.get("artifacts") {
+        if !listed.is_null() && !listed.is_array() {
+            return Err(format!(
+                "unreadable/invalid manifest: artifacts must be a list, got {}",
+                json_type_name(listed)
+            ));
+        }
+    }
     Ok(EvidenceManifest {
         data: val,
         raw,
@@ -757,6 +767,23 @@ pub fn parse_review_pages(out: &str) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
+/// The key a review's latest state is kept under: its author's login, or, for a review with no
+/// login (a deleted account), its review id, so two such reviews never collapse onto one key and
+/// one never overwrites the other's objection (#811 AR-76). A NUL prefix is never a login.
+fn review_key(r: &Value, idx: usize) -> String {
+    match r
+        .get("user")
+        .and_then(|u| u.get("login"))
+        .and_then(|v| v.as_str())
+    {
+        Some(login) if !login.is_empty() => login.to_string(),
+        _ => match r.get("id") {
+            Some(id) if !id.is_null() => format!("\0review:{id}"),
+            _ => format!("\0index:{idx}"),
+        },
+    }
+}
+
 fn review_ok(
     reviews: &[Value],
     head_sha: &str,
@@ -774,16 +801,10 @@ fn review_ok(
         relevant.insert(s.as_str());
     }
     let mut latest: HashMap<String, &Value> = HashMap::new();
-    for r in reviews {
+    for (idx, r) in reviews.iter().enumerate() {
         let cid = r.get("commit_id").and_then(|v| v.as_str()).unwrap_or("");
         if relevant.contains(cid) {
-            let login = r
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            latest.insert(login, r);
+            latest.insert(review_key(r, idx), r);
         }
     }
     let independent: Vec<&Value> = latest
@@ -822,13 +843,9 @@ fn equivalent_review_shas(
     }
     let mut settled: HashSet<String> = HashSet::new();
     let mut trees: HashMap<String, Option<String>> = HashMap::new();
-    for review in reviews.iter().rev() {
-        let who = review
-            .get("user")
-            .and_then(|u| u.get("login"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if who == author || settled.contains(who) {
+    for (idx, review) in reviews.iter().enumerate().rev() {
+        let who = review_key(review, idx);
+        if who == author || settled.contains(&who) {
             continue;
         }
         let sha = review
@@ -868,7 +885,7 @@ fn equivalent_review_shas(
             }
             known.insert(sha.to_string());
         }
-        settled.insert(who.to_string());
+        settled.insert(who);
     }
     Ok(known)
 }
@@ -4191,6 +4208,142 @@ pub fn verify_manifest_json(args: &VerifyArgs) -> (i32, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ar73_artifacts_that_are_not_a_list_make_a_malformed_manifest() {
+        let dir = tempfile::Builder::new()
+            .prefix("of-ar73-")
+            .tempdir()
+            .expect("tempdir");
+        let path = dir.path().join("m.json");
+        let path_s = path.to_string_lossy().into_owned();
+        for (listed, kind) in [
+            ("{}", "dict"),
+            ("{\"path\": \"r.md\"}", "dict"),
+            ("\"r.md\"", "str"),
+            ("3", "int"),
+            ("false", "bool"),
+        ] {
+            fs::write(
+                &path,
+                format!("{{\"unit\": \"u\", \"artifacts\": {listed}}}"),
+            )
+            .expect("w");
+            let err = load_manifest(&path_s)
+                .err()
+                .unwrap_or_else(|| panic!("artifacts {listed} must be refused"));
+            assert_eq!(
+                err,
+                format!("unreadable/invalid manifest: artifacts must be a list, got {kind}")
+            );
+        }
+        for listed in ["null", "[]", "[\"r.md\"]"] {
+            fs::write(
+                &path,
+                format!("{{\"unit\": \"u\", \"artifacts\": {listed}}}"),
+            )
+            .expect("w");
+            assert!(load_manifest(&path_s).is_ok(), "artifacts {listed} is read");
+        }
+        fs::write(&path, "{\"unit\": \"u\"}").expect("w");
+        assert!(
+            load_manifest(&path_s).is_ok(),
+            "an absent inventory is read"
+        );
+    }
+
+    #[test]
+    fn ar74_runner_lines_after_a_hand_diff_are_not_part_of_it() {
+        let diff = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-    return 2\n+    return 1\n";
+        for tail in [
+            "--- FAIL: TestF (0.00s)\n    app_test.go:9: got 1\nFAIL\n",
+            "+++ exited with 1 +++\n",
+            "-------- captured output --------\n",
+            "    raise AssertionError\n",
+        ] {
+            let text = format!("RED mutant\n{diff}{tail}");
+            assert_eq!(diff::extract_diff(&text).as_deref(), Some(diff), "{tail:?}");
+        }
+        // A removed line that itself starts `-- ` is hunk body, not a header.
+        let sql = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- note\n select 1\n";
+        assert_eq!(
+            diff::extract_diff(&format!("{sql}--- FAIL\n")).as_deref(),
+            Some(sql)
+        );
+        // A real second file section is still read.
+        let two = format!("{diff}--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-x\n+y\n");
+        assert_eq!(
+            diff::extract_diff(&format!("{two}FAILED\n")).as_deref(),
+            Some(two.as_str())
+        );
+        // After a hunk header that does not parse, body lines are kept as before.
+        let loose = "--- a/x\n+++ b/x\n@@ bad @@\n-a\n+b\n c\n";
+        assert_eq!(diff::extract_diff(loose).as_deref(), Some(loose));
+        // The first `--- ` line still opens the diff on its own.
+        assert_eq!(
+            diff::extract_diff("--- a/x\nprose\n").as_deref(),
+            Some("--- a/x\n")
+        );
+    }
+
+    #[test]
+    fn ar76_loginless_reviews_never_collapse() {
+        let cr = json!({"id": 1, "state": "CHANGES_REQUESTED", "commit_id": "H", "user": null});
+        let ok = json!({"id": 3, "state": "APPROVED", "author_association": "MEMBER",
+                        "commit_id": "H", "user": {"login": "alice"}});
+        let none = HashSet::new();
+        assert!(!review_ok(
+            &[cr.clone(), ok.clone()],
+            "H",
+            Some("bob"),
+            None,
+            &none
+        ));
+        for user in [
+            json!(null),
+            json!({}),
+            json!({"login": null}),
+            json!({"login": ""}),
+        ] {
+            for state in ["COMMENTED", "APPROVED"] {
+                let later = json!({"id": 2, "state": state, "commit_id": "H", "user": user});
+                assert!(
+                    !review_ok(
+                        &[cr.clone(), later, ok.clone()],
+                        "H",
+                        Some("bob"),
+                        None,
+                        &none
+                    ),
+                    "a second deleted account ({user}, {state}) withdrew the first one's objection"
+                );
+            }
+        }
+        let strip = |v: &Value| {
+            let mut v = v.clone();
+            v.as_object_mut().expect("object").remove("id");
+            v
+        };
+        let later = json!({"state": "COMMENTED", "commit_id": "H", "user": null});
+        assert!(!review_ok(
+            &[strip(&cr), later, strip(&ok)],
+            "H",
+            Some("bob"),
+            None,
+            &none
+        ));
+        let withdrawn = json!({"id": 1, "state": "DISMISSED", "commit_id": "H", "user": null});
+        assert!(review_ok(
+            &[cr.clone(), withdrawn, ok.clone()],
+            "H",
+            Some("bob"),
+            None,
+            &none
+        ));
+        assert_eq!(review_key(&cr, 0), "\0review:1");
+        assert_eq!(review_key(&strip(&cr), 7), "\0index:7");
+        assert_eq!(review_key(&ok, 0), "alice");
+    }
 
     #[test]
     fn ar31_suffixed_and_lower_case_ids_are_flagged_not_counted() {

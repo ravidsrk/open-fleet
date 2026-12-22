@@ -8308,3 +8308,355 @@ class AdversarialVerifyCustodyAndSigHardening(MutationFixture):
         # Genuine assertion failure using ✗ with no stillborn marker still passes.
         ok_good, _ = verify._failure_signature("  ✗ add returns sum\n    Expected: 3\n    Received: 1\n", "")
         self.assertTrue(ok_good)
+
+
+class AStaleReviewWithAForgedTreeIsRedOnTheCLI(RepoCase):
+    """#811 AR-64: freshness relaxes a head move only when `pr.reviewed_wtree` equals BOTH the
+    reviewed commit's tree and the head's. A manifest that copies the head's tree into
+    `reviewed_wtree` while the reviewed commit holds older content is a stale review: exit 2.
+    Weakening the binding to `wtree == head tree` survived every other test in this module.
+    CLI-driven, so the verify parity oracle runs it against the native engine too."""
+
+    def _verify(self, base, head, reviewed, wtree):
+        digest = self.digest("contract.md")
+        self.write("manifest.json", json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head,
+            "criteria": [{"id": "AC-1", "addressed": True}],
+            "contract": {"digest": digest, "criterion_ids": ["AC-1"]},
+            "pr": {"reviewed_sha": reviewed, "reviewed_wtree": wtree}}))
+        argv = [sys.executable, str(ROOT / "runtime" / "scripts" / "verify.py"),
+                "--manifest", "manifest.json", "--contract-source", f"contract.md@{base}",
+                "--contract-digest", digest, "--unit-class", "report-only"]
+        return subprocess.run(argv, cwd=self.repo, capture_output=True, text=True, timeout=120)
+
+    def test_a_head_tree_copied_into_reviewed_wtree_does_not_freshen_an_older_review(self):
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report, as reviewed\n")
+        reviewed = self.commit("reviewed")
+        self.write("docs/r.md", "# report, changed after the review\n")
+        head = self.commit("head")
+        head_tree = self.git("rev-parse", "HEAD^{tree}")
+        self.assertNotEqual(self.git("rev-parse", f"{reviewed}^{{tree}}"), head_tree)
+        forged = self._verify(base, head, reviewed, head_tree)
+        self.assertEqual(forged.returncode, 2, forged.stdout + forged.stderr)
+        self.assertIn("stale review", forged.stderr)
+
+    def test_a_content_identical_head_move_stays_fresh_on_the_cli(self):
+        # Positive control: the same unit with the review on a commit of the head's own tree.
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report\n")
+        reviewed = self.commit("reviewed")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--amend", "-qm", "amended")
+        head = self.git("rev-parse", "HEAD")
+        self.assertNotEqual(reviewed, head)
+        honest = self._verify(base, head, reviewed, self.git("rev-parse", "HEAD^{tree}"))
+        self.assertNotIn("stale review", honest.stdout + honest.stderr)
+        self.assertEqual(honest.returncode, 0, honest.stdout + honest.stderr)
+
+
+class MalformedManifestJsonIsOneVerdictOnTheCLI(RepoCase):
+    """#811 AR-73: both engines read the manifest by one JSON rule. On an otherwise GREEN unit, a
+    BOM, UTF-16, NaN/Infinity, a number past the double range, a lone surrogate, nesting deeper
+    than 127, `artifacts` that is not a list, or a non-string `contract.digest` is exit 2, never
+    `verify: OK` in one engine and a refusal in the other, and never a traceback (exit 1).
+    CLI-driven, so the verify parity oracle runs it against the native engine too."""
+
+    def _unit(self):
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report\n")
+        head = self.commit("head")
+        digest = self.digest("contract.md")
+        text = json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head,
+            "criteria": [{"id": "AC-1", "addressed": True}],
+            "contract": {"digest": digest, "criterion_ids": ["AC-1"]},
+            "pr": {"reviewed_sha": head}})
+        return base, digest, text
+
+    def _verify(self, base, digest, raw):
+        self.write("manifest.json", raw)
+        argv = [sys.executable, str(ROOT / "runtime" / "scripts" / "verify.py"),
+                "--manifest", "manifest.json", "--contract-source", f"contract.md@{base}",
+                "--contract-digest", digest, "--unit-class", "report-only"]
+        return subprocess.run(argv, cwd=self.repo, capture_output=True, text=True, timeout=120)
+
+    def test_every_malformed_shape_is_refused_with_exit_2(self):
+        base, digest, text = self._unit()
+        honest = self._verify(base, digest, text.encode("utf-8"))
+        self.assertEqual(honest.returncode, 0, honest.stdout + honest.stderr)
+
+        def note(value):
+            return ('{"note": ' + value + ", " + text[1:]).encode("utf-8")
+
+        unreadable = {
+            "bom": b"\xef\xbb\xbf" + text.encode("utf-8"),
+            "utf-16": text.encode("utf-16"),
+            "NaN": note("NaN"),
+            "Infinity": note("-Infinity"),
+            "1e400": note("1e400"),
+            "integer past the double range": note("9" * 400),
+            "integer past the digit limit": note("9" * 5000),
+            "lone surrogate": note('"\\ud800"'),
+            "nesting 128 deep": note("[" * 127 + "]" * 127),
+            "nesting far past the recursion limit": note("[" * 100000 + "]" * 100000),
+            "artifacts as an object": note('[], "artifacts": {"path": "docs/r.md"}'),
+            "artifacts as a string": note('[], "artifacts": "docs/r.md"'),
+        }
+        for label, raw in unreadable.items():
+            with self.subTest(shape=label):
+                proc = self._verify(base, digest, raw)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr[-400:])
+                self.assertIn("unreadable/invalid manifest", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        for label, value in (("0", "0"), ("false", "false"), ("an empty list", "[]")):
+            with self.subTest(digest=label):
+                proc = self._verify(base, digest, text.replace(json.dumps(digest), value)
+                                    .encode("utf-8"))
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("contract.digest must be a string", proc.stderr)
+
+    def test_the_shapes_both_engines_read_stay_green(self):
+        base, digest, text = self._unit()
+
+        def note(value):
+            return ('{"note": ' + value + ", " + text[1:]).encode("utf-8")
+
+        readable = {
+            "nesting 127 deep": note("[" * 126 + "]" * 126),
+            "a 64-bit integer": note(str((1 << 64) - 1)),
+            "a large finite double": note("1e308"),
+            "a paired surrogate": note('"\\ud83d\\ude00"'),
+            "artifacts null": note('[], "artifacts": null'),
+            "a null digest": text.replace(json.dumps(digest), "null").encode("utf-8"),
+        }
+        for label, raw in readable.items():
+            with self.subTest(shape=label):
+                proc = self._verify(base, digest, raw)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class RunnerOutputAfterAHandDiffIsNotPartOfIt(RepoCase):
+    """#811 AR-74: a hand-mutant artifact quotes the diff and then the runner output that shows
+    the RED. Go prints `--- FAIL: TestF (0.00s)` and some runners `+++ exited with 1 +++`; read as
+    a file header, that line named a path the unit never changed and an honest mutant was refused
+    in both engines. A later `--- ` is now a header only with a `+++ ` after it, and a hunk holds
+    the lines its header counts. A real second file section is still read and still refused.
+    Driven through main() so both engines run it (an executed hand control under an oracle scope,
+    which reads the quoted diff on both the static and the executed leg)."""
+
+    def _argv(self, artifact_text):
+        self.git("checkout", "-q", "--orphan", f"unit-ar74-{next(_SRC_SEQ)}")
+        self.git("rm", "-rfq", "--ignore-unmatch", ".")
+        self.git("clean", "-fdxq")
+        self.write("app.py", "def f():\n    return 2\n")
+        self.write("other.py", "x = 1\n")
+        base = self.commit("correct, untested production")
+        self.write("tests/test_app.py", "import unittest\nimport app\n"
+                   "class Behavior(unittest.TestCase):\n"
+                   "    def test_f(self):\n        self.assertEqual(app.f(), 2)\n")
+        head = self.commit("characterization")
+        cmd = f"{shlex.quote(sys.executable)} -m unittest discover -s tests"
+        art = self.artifact(artifact_text)
+        review = self.artifact(f"local review of {head}: APPROVED\n", "docs/reports/u/review.txt")
+        source = self.write("frozen.json", json.dumps({"criterion_ids": ["AC-1"], "oracle_scope": {
+            "kind": "characterization", "base_sha": base, "head_sha": head,
+            "criterion_ids": ["AC-1"], "paths": {"app.py": [2]},
+            "artifact_sha256": self.pin(art)["sha256"]}}))
+        digest = self.digest(source)
+        path = self.write("manifest.json", json.dumps({
+            "unit": "characterization", "base_sha": base, "head_sha": head,
+            "contract": {"source": source, "digest": digest, "criterion_ids": ["AC-1"]},
+            "criteria": _crit("AC-1"), "lighting": "lit",
+            "intent": {"goal": "characterize f", "ruled_out": "production edit", "why": "f is correct"},
+            "reviewer_mode": "same-vendor-fresh", "review": {"artifact": review},
+            "negative_control": {"tool": "hand", "artifact": art, "result": "RED", "command": cmd},
+            "artifacts": [self.pin(art), self.pin(review)],
+            "commands": [{"cmd": cmd, "cmd_sha256": hashlib.sha256(cmd.encode()).hexdigest(),
+                          "exit": 0, "wtree": self.git("rev-parse", f"{head}^{{tree}}")}]}))
+        return ["--manifest", path, "--contract-source", source, "--contract-digest", digest,
+                "--unit-class", "mutation", "--lighting", "lit", "--no-gh", "--execute-nc",
+                "--nc-command", cmd]
+
+    DIFF = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-    return 2\n+    return 1\n"
+
+    def test_runner_lines_right_after_the_diff_are_not_read_as_headers(self):
+        for label, tail in (
+            ("go test", "--- FAIL: TestF (0.00s)\n    app_test.go:9: got 1, want 2\nFAIL\n"),
+            ("exit banner", "+++ exited with 1 +++\n"),
+            ("dashes", "-------- captured output --------\nAssertionError: 1 != 2\n"),
+            ("indented trace", "    raise AssertionError\nAssertionError\n"),
+        ):
+            with self.subTest(tail=label):
+                buf, errbuf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+                    rc = verify.main(self._argv("RED criterion mutant\n" + self.DIFF + tail))
+                out = buf.getvalue() + errbuf.getvalue()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("FAIL: TestF", out)
+
+    def test_a_real_second_file_section_is_still_read_and_refused(self):
+        decoy = "--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        buf, errbuf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
+            rc = verify.main(self._argv("RED criterion mutant\n" + self.DIFF + decoy + "FAILED\n"))
+        out = buf.getvalue() + errbuf.getvalue()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("every mutant path must match the authorized path set", out)
+
+
+class HandDiffExtractionCountsHunks(unittest.TestCase):
+    """#811 AR-74, in process: the exact text the extractor keeps, the same table the native
+    engine's `ar74_runner_lines_after_a_hand_diff_are_not_part_of_it` test holds."""
+
+    def test_the_extracted_diff_ends_where_its_hunks_end(self):
+        diff = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-    return 2\n+    return 1\n"
+        for tail in ("--- FAIL: TestF (0.00s)\n    app_test.go:9: got 1\nFAIL\n",
+                     "+++ exited with 1 +++\n", "-------- captured output --------\n",
+                     "    raise AssertionError\n"):
+            with self.subTest(tail=tail):
+                self.assertEqual(verify._extract_diff(f"RED mutant\n{diff}{tail}"), diff)
+        sql = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- note\n select 1\n"
+        self.assertEqual(verify._extract_diff(f"{sql}--- FAIL\n"), sql)
+        two = diff + "--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-x\n+y\n"
+        self.assertEqual(verify._extract_diff(f"{two}FAILED\n"), two)
+        loose = "--- a/x\n+++ b/x\n@@ bad @@\n-a\n+b\n c\n"
+        self.assertEqual(verify._extract_diff(loose), loose)
+        self.assertEqual(verify._extract_diff("--- a/x\nprose\n"), "--- a/x\n")
+
+
+class LoginlessReviewsNeverCollapse(unittest.TestCase):
+    """#811 AR-76: reviews whose `user` is null (deleted accounts) were all kept under one key, so
+    a second deleted account's later review overwrote the first one's CHANGES_REQUESTED and a
+    third reviewer's approval counted. A review with no login is now keyed by its review id."""
+
+    CR = {"id": 1, "state": "CHANGES_REQUESTED", "commit_id": "H", "user": None}
+    LATER = {"id": 2, "state": "COMMENTED", "commit_id": "H", "user": None}
+    OK = {"id": 3, "state": "APPROVED", "author_association": "MEMBER", "commit_id": "H",
+          "user": {"login": "alice"}}
+
+    def test_a_second_deleted_account_does_not_withdraw_the_first_ones_objection(self):
+        self.assertFalse(verify.review_ok([self.CR, self.OK], "H", author="bob"))
+        for later in (self.LATER, dict(self.LATER, user={}), dict(self.LATER, user={"login": None}),
+                      dict(self.LATER, user={"login": ""}), dict(self.LATER, state="APPROVED")):
+            with self.subTest(later=later):
+                self.assertFalse(verify.review_ok([self.CR, later, self.OK], "H", author="bob"))
+        no_ids = [{k: v for k, v in r.items() if k != "id"} for r in (self.CR, self.LATER, self.OK)]
+        self.assertFalse(verify.review_ok(no_ids, "H", author="bob"))
+
+    def test_the_same_review_id_is_still_one_review_and_logins_still_supersede(self):
+        withdrawn = dict(self.CR, id=1, state="DISMISSED")
+        self.assertTrue(verify.review_ok([self.CR, withdrawn, self.OK], "H", author="bob"))
+        carol_cr = dict(self.CR, user={"login": "carol"})
+        carol_ok = dict(self.OK, user={"login": "carol"})
+        self.assertTrue(verify.review_ok([carol_cr, carol_ok], "H", author="bob"))
+
+    def test_the_equivalence_scan_keeps_every_deleted_accounts_review(self):
+        # The older objection sits on an earlier commit of the head's own tree; a later review by
+        # another deleted account on the head must not settle it away before its tree is read.
+        cr_old = dict(self.CR, commit_id="a" * 40)
+        with mock.patch.object(verify, "_tree", side_effect=lambda sha: "T"):
+            known, err = verify._equivalent_review_shas([cr_old, self.LATER, self.OK], "H", "bob", None)
+        self.assertIsNone(err)
+        self.assertIn("a" * 40, known)
+        self.assertFalse(verify.review_ok([cr_old, self.LATER, self.OK], "H", author="bob",
+                                          equivalent_shas=known))
+
+
+class ManifestNumbersAreReadAsTheNativeEngineReadsThem(unittest.TestCase):
+    """#811 AR-73, in process: a bare `-0` reads as the double -0.0 and an integer past 64 bits as
+    a double, as serde_json reads them, so a field that must be the integer 0 (a command's
+    `exit`) is refused alike in both engines."""
+
+    def test_negative_zero_and_wide_integers(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m.json"
+            path.write_text('{"exit": -0, "zero": 0, "wide": 18446744073709551616, '
+                            '"top": 18446744073709551615, "low": -9223372036854775808}')
+            m, err = verify.load_manifest(path)
+            self.assertIsNone(err)
+            self.assertIs(type(m["exit"]), float)
+            self.assertEqual(str(m["exit"]), "-0.0")
+            self.assertIs(type(m["zero"]), int)
+            self.assertIs(type(m["wide"]), float)
+            self.assertIs(type(m["top"]), int)
+            self.assertIs(type(m["low"]), int)
+
+
+class AnAbbreviatedOptionIsNotTheOption(RepoCase):
+    """#811 AR-78: the reference parser expanded a unique prefix (`--manif`, `--contract-dig`)
+    to the full option, which the native parser refuses, so one command line was `verify: OK` in
+    one engine and exit 2 in the other. Abbreviations are now refused in both. CLI-driven, so the
+    verify parity oracle runs it against the native engine too."""
+
+    def _unit(self):
+        self.write("contract.md", "- AC-1: x\n")
+        base = self.commit("base")
+        self.write("docs/r.md", "# report\n")
+        head = self.commit("head")
+        digest = self.digest("contract.md")
+        text = json.dumps({
+            "unit": "u", "base_sha": base, "head_sha": head,
+            "criteria": [{"id": "AC-1", "addressed": True}],
+            "contract": {"digest": digest, "criterion_ids": ["AC-1"]},
+            "pr": {"reviewed_sha": head}})
+        return base, digest, text
+
+    def _argv(self, base, digest, manifest_flag="--manifest", digest_flag="--contract-digest"):
+        return [sys.executable, str(ROOT / "runtime" / "scripts" / "verify.py"),
+                manifest_flag, "manifest.json", "--contract-source", f"contract.md@{base}",
+                digest_flag, digest, "--unit-class", "report-only"]
+
+    def test_an_abbreviated_option_is_refused_and_the_full_one_still_reads(self):
+        base, digest, text = self._unit()
+        self.write("manifest.json", text)
+        full = subprocess.run(self._argv(base, digest), cwd=self.repo, capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+        for flags in ({"manifest_flag": "--manif"}, {"digest_flag": "--contract-dig"}):
+            with self.subTest(flags=flags):
+                proc = subprocess.run(self._argv(base, digest, **flags), cwd=self.repo,
+                                      capture_output=True, text=True, timeout=120)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertNotIn("verify: OK", proc.stdout)
+                self.assertNotIn("Traceback", proc.stderr)
+
+
+class VerifyCliParityRows(unittest.TestCase):
+    """#811 AR-65: the table of CLI-driven verifier tests that the verify parity oracle
+    (scripts/rust_verify_oracle.py) runs against the native engine whatever their source looks
+    like to its selection predicate. One row per guard, each the regression test of the item
+    named: a guard reached only through `verify.check_*` calls could differ in the native engine
+    with every oracle check green. Rows are added, never removed (AR-73's row lands with it)."""
+
+    ROWS = (
+        ("AR-06", "ReportOnlyCodeWearingATxtSuffix.test_a_txt_manifest_or_oracle_is_code"),
+        ("AR-06", "ReportOnlyCodeWearingATxtSuffix.test_code_renamed_to_a_prose_name_is_code"),
+        ("AR-06", "ReportOnlyCodeWearingATxtSuffix.test_prose_under_a_docs_directory_is_still_prose"),
+        ("AR-07", "EveryBaseSpellingIsTheSameBase.test_an_unmerged_head_is_refused_under_every_spelling"),
+        ("AR-07", "EveryBaseSpellingIsTheSameBase.test_a_merged_head_passes_under_every_spelling"),
+        ("AR-07", "EveryBaseSpellingIsTheSameBase.test_a_base_sha_off_the_base_is_refused_under_every_spelling"),
+        ("AR-31", "SuffixedAndLowerCaseCriterionIds.test_suffixed_and_lower_case_ids_are_flagged_not_dropped"),
+        ("AR-31", "SuffixedAndLowerCaseCriterionIds.test_each_shape_alone_is_flagged"),
+        ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI."
+                  "test_a_head_tree_copied_into_reviewed_wtree_does_not_freshen_an_older_review"),
+        ("AR-64", "AStaleReviewWithAForgedTreeIsRedOnTheCLI.test_a_content_identical_head_move_stays_fresh_on_the_cli"),
+        ("AR-73", "MalformedManifestJsonIsOneVerdictOnTheCLI.test_every_malformed_shape_is_refused_with_exit_2"),
+        ("AR-73", "MalformedManifestJsonIsOneVerdictOnTheCLI.test_the_shapes_both_engines_read_stay_green"),
+        ("AR-78", "AnAbbreviatedOptionIsNotTheOption."
+                  "test_an_abbreviated_option_is_refused_and_the_full_one_still_reads"),
+    )
+
+    def test_every_row_names_a_test_that_drives_the_verifier_cli(self):
+        self.assertTrue(self.ROWS)
+        for item, qual in self.ROWS:
+            with self.subTest(item=item, test=qual):
+                cls_name, meth = qual.split(".")
+                cls = globals().get(cls_name)
+                self.assertTrue(isinstance(cls, type) and issubclass(cls, unittest.TestCase), qual)
+                self.assertTrue(meth.startswith("test_") and callable(getattr(cls, meth, None)), qual)
+                src = inspect.getsource(cls)
+                self.assertTrue("subprocess.run" in src or "verify.main(" in src,
+                                f"{qual}: its class never runs the verifier CLI")

@@ -8,6 +8,11 @@
 #   OPEN_FLEET_VERSION      Pin a specific release version (default: ENGINE_VERSION at release)
 #   OPEN_FLEET_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
 #   OPEN_FLEET_REPO         GitHub owner/repo (default: ravidsrk/open-fleet)
+#
+# Exit status: 0 installed and verified; 2 usage or environment (HOME unset with no
+# OPEN_FLEET_INSTALL_DIR, unsupported OS or architecture, a non-HTTPS URL, no curl or wget, no
+# SHA-256 tool); 3 SHA-256 checksum mismatch or empty `.sha256`, nothing installed. Any other
+# non-zero status is the failing command's own (a failed download exits with curl's or wget's).
 set -eu
 
 DEFAULT_VERSION="1.1.1"
@@ -91,7 +96,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/open-fleet-install.XXXXXX")"
 STAGE_BIN=""
 cleanup() {
     rm -rf "$TMP_DIR"
-    [ -n "$STAGE_BIN" ] && rm -f "$STAGE_BIN"
+    [ -z "$STAGE_BIN" ] || rm -f "$STAGE_BIN"
 }
 trap cleanup EXIT INT TERM
 
