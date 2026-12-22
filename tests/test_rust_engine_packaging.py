@@ -591,6 +591,7 @@ class TheDownloadChecksumIsEnforcedAR66(unittest.TestCase):
                     self.assertIn("sha256 verified", r.stdout)
                 else:
                     self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.returncode, 3, "a checksum mismatch exits 3 (header of install-engine.sh)")
                     self.assertIn("checksum mismatch", r.stderr)
                     self.assertFalse(installed.exists(), "a refused download was installed")
                     self.assertEqual(sorted(p.name for p in dest.iterdir()) if dest.exists() else [], [])
