@@ -130,22 +130,48 @@ pub(crate) fn build_verify_args(args: &CiCheckArgs, base_ref: &str) -> Vec<Strin
     v_cmd
 }
 
+/// The copy-ready workflow, byte for byte the one `open_fleet/ci_action.py` renders. Written as
+/// raw text: `\n\` continuations dropped the next line's indentation, so every step sat at
+/// column 0 and GitHub rejected the pasted file (AR-56, #811).
 pub fn render_workflow_snippet(base_branch: &str, include_manifest: bool) -> String {
     let manifest_lines = if include_manifest {
-        "          manifest: docs/reports/unit-manifest.json\n          execute-nc: \"true\"\n          nc-command: \"pytest tests/\"\n"
+        r#"          manifest: docs/reports/unit-manifest.json
+          execute-nc: "true"
+          nc-command: "pytest tests/"
+"#
     } else {
-        "          # Optional: bind an evidence manifest & executed negative control\n          # manifest: docs/reports/unit-manifest.json\n"
+        r#"          # Optional: bind an evidence manifest & executed negative control
+          # manifest: docs/reports/unit-manifest.json
+"#
     };
-    format!(
-        "name: open-fleet PR Verification\n\n\
-on:\n  pull_request:\n    branches: [{base_branch}]\n\n\
-permissions:\n  contents: read\n\n\
-jobs:\n  open-fleet-verify:\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n\
-      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n\
-      - name: Run open-fleet PR verification gate\n        uses: ./.github/actions/open-fleet-verify\n        with:\n\
-          base-ref: origin/${{{{ github.base_ref }}}}\n          run-floor-guard: \"true\"\n          run-diff-scope: \"true\"\n\
-{manifest_lines}"
-    )
+    let head = r#"name: open-fleet PR Verification
+
+on:
+  pull_request:
+    branches: ["#;
+    let body = r#"]
+
+permissions:
+  contents: read
+
+jobs:
+  open-fleet-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run open-fleet PR verification gate
+        # outside the open-fleet repository use: ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>
+        uses: ./.github/actions/open-fleet-verify
+        with:
+          base-ref: origin/${{ github.base_ref }}
+          run-floor-guard: "true"
+          run-diff-scope: "true"
+"#;
+    format!("{head}{base_branch}{body}{manifest_lines}")
 }
 
 pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
@@ -174,13 +200,24 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         });
         let mut ok = fg.exit_code == 0;
         let mut sarif_err: Option<String> = None;
+        let mut sarif_written = false;
         let sarif_path = args.sarif_out.trim();
-        if !sarif_path.is_empty() {
-            if let Err(err) =
-                write_sarif_file(Path::new(sarif_path), &fg, env!("CARGO_PKG_VERSION"))
-            {
-                ok = false;
-                sarif_err = Some(err);
+        if !sarif_path.is_empty() && fg.exit_code == of_floor::EXIT_CANNOT_RUN {
+            // A floor that could not run has no findings to report: a zero-result log would read
+            // as a clean scan to an `always()` upload and close open alerts. Write none, as
+            // `floor --sarif-out` writes none, and remove one an earlier run left (AR-52, #811).
+            match std::fs::remove_file(sarif_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => sarif_err = Some(format!("remove stale SARIF {sarif_path}: {err}")),
+            }
+        } else if !sarif_path.is_empty() {
+            match write_sarif_file(Path::new(sarif_path), &fg, env!("CARGO_PKG_VERSION")) {
+                Ok(()) => sarif_written = true,
+                Err(err) => {
+                    ok = false;
+                    sarif_err = Some(err);
+                }
             }
         }
         let mut output = if fg.findings.is_empty() {
@@ -198,6 +235,8 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
         };
         if let Some(ref serr) = sarif_err {
             output = format!("{output}\nsarif error: {serr}");
+        } else if !sarif_path.is_empty() && !sarif_written {
+            output = format!("{output}\nsarif: not written, the floor guard could not run");
         }
         (
             ok,
@@ -208,6 +247,7 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "status": if ok { "pass" } else { "fail" },
                 "output": output,
                 "sarif_out": if sarif_path.is_empty() { Value::Null } else { Value::String(sarif_path.to_string()) },
+                "sarif_written": sarif_written,
             }),
         )
     } else {
@@ -677,6 +717,92 @@ mod tests {
         assert_eq!(sarif["version"], json!("2.1.0"));
         assert_eq!(sarif["runs"][0]["results"], json!([]));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar56_the_workflow_snippet_keeps_its_steps_inside_the_job() {
+        let snippet = render_workflow_snippet("main", false);
+        assert!(snippet.starts_with(
+            "name: open-fleet PR Verification\n\non:\n  pull_request:\n    branches: [main]\n"
+        ));
+        let lines: Vec<&str> = snippet.lines().collect();
+        let steps = lines
+            .iter()
+            .position(|l| *l == "    steps:")
+            .expect("a steps key");
+        assert_eq!(lines[steps + 1], "      - uses: actions/checkout@v4");
+        for line in &lines[steps + 1..] {
+            assert!(
+                line.starts_with("      "),
+                "a step line left its job: {line:?}"
+            );
+        }
+        assert!(lines.contains(&"          base-ref: origin/${{ github.base_ref }}"));
+        assert!(lines.contains(&"        # outside the open-fleet repository use: ravidsrk/open-fleet/.github/actions/open-fleet-verify@<release tag or commit SHA>"));
+        assert!(snippet.ends_with("          # manifest: docs/reports/unit-manifest.json\n"));
+        assert!(render_workflow_snippet("dev", true)
+            .ends_with("          nc-command: \"pytest tests/\"\n"));
+    }
+
+    #[test]
+    fn ar52_no_sarif_is_written_when_the_floor_could_not_run() {
+        // AR-52 (#811): an unresolvable base left a valid SARIF log with zero results, which an
+        // `always()` upload reads as a clean scan and uses to close open alerts.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "of-ci-sarif-cannot-run-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "# demo\n").expect("write");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+
+        let sarif_path = dir.join("floor.sarif");
+        for stale in [false, true] {
+            if stale {
+                // A log left by an earlier run must not survive to be uploaded as this one.
+                std::fs::write(&sarif_path, "{\"version\":\"2.1.0\",\"runs\":[]}\n")
+                    .expect("write stale sarif");
+            }
+            let args = CiCheckArgs {
+                base: "origin/no-such-branch".to_string(),
+                repo: dir.clone(),
+                run_floor_guard: true,
+                run_diff_scope: false,
+                sarif_out: sarif_path.display().to_string(),
+                ..CiCheckArgs::default()
+            };
+            let res = run_ci_verify(&args).expect("ci_verify");
+            assert_eq!(res["ok"], json!(false), "{res}");
+            assert_eq!(res["floor_guard"]["returncode"], json!(2), "{res}");
+            assert_eq!(res["floor_guard"]["sarif_written"], json!(false), "{res}");
+            assert!(
+                !sarif_path.exists(),
+                "a SARIF log was left although the floor could not run (stale={stale})"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

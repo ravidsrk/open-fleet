@@ -116,6 +116,9 @@ gitexec = _load_gitexec()
 EXIT_OK = 0
 EXIT_MISMATCH = 1
 EXIT_CANNOT_RUN = 2
+# #811 AR-75: the bound on every git call that reads a pin (here and in run_report.py). A git that
+# outlives it is refused like one that failed: the pin does not resolve, never a hang.
+GIT_TIMEOUT = 60
 
 HEADING = re.compile(r"^\s{0,3}#{1,6}\s+.*\bintegrity inventory\s*\(sha256\)", re.IGNORECASE)
 NEXT_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
@@ -298,11 +301,14 @@ def sha256_at(rev, path_text, cwd):
     """
     if not rev or rev.startswith("-"):
         return None  # an option is not a revision; it never reaches git's option position (W2-04)
-    proc = subprocess.run(
-        gitexec.argv("cat-file", "blob", f"{rev}:{path_text}"),
-        cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gitexec.env(),
-        stdin=subprocess.DEVNULL,
-    )
+    try:
+        proc = subprocess.run(
+            gitexec.argv("cat-file", "blob", f"{rev}:{path_text}"),
+            cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gitexec.env(),
+            stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if proc.returncode != 0:
         return None
     return hashlib.sha256(proc.stdout).hexdigest()
@@ -312,11 +318,14 @@ def rev_exists(rev, cwd):
     """True iff `rev` names a real commit in the repo at `cwd`."""
     if not rev or rev.startswith("-"):
         return False  # an option is not a revision (W2-04)
-    return subprocess.run(
-        gitexec.argv("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"),
-        cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gitexec.env(),
-        stdin=subprocess.DEVNULL,
-    ).returncode == 0
+    try:
+        return subprocess.run(
+            gitexec.argv("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"),
+            cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gitexec.env(),
+            stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
+        ).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def load(report_path):
@@ -610,8 +619,16 @@ def check_entries(entries, report, root, at=None):
 
 def cmd_check(args):
     report, _lines, entries = load(args.report)
-    root = repo_root(report.parent if report.parent.exists() else Path("."))
+    start = report.parent if report.parent.exists() else Path(".")
     at = getattr(args, "at", None)
+    if at:
+        # #811 AR-75: a FIFO or device where git reads its config would block every git call the
+        # pin check makes; refused before the first one runs.
+        try:
+            gitexec.refuse_blocking_files(str(start))
+        except gitexec.GitCustodyRefused as err:
+            raise InventoryError(str(err)) from err
+    root = repo_root(start)
     if at and not rev_exists(at, root or report.parent):
         raise InventoryError(f"--at {at} is not a commit in this repo")
     matched, mismatched, missing = check_entries(entries, report, root, at)

@@ -142,6 +142,21 @@ def _git_cmd(*args):
     where documented, e.g. dispatch-sign's out-of-repo probe)."""
     return [GIT if GIT is not None else _GIT_ABSENT, *args]
 
+
+def _git_run(root, *args, out=True, text=False):
+    """Every git call here, bounded (#811 AR-75): `git <args>` in `root` under _git_env(), stdin
+    closed, at most inventory.GIT_TIMEOUT seconds. A git that outlives the bound reads as one that
+    failed (exit 1, no output), the could-not-resolve result each caller already handles, so a
+    FIFO or a hung filesystem under the repository is a refusal, never a hang. An OSError (no git
+    at all) still reaches the caller, whose handler is written for it."""
+    try:
+        return subprocess.run(_git_cmd(*args), cwd=str(root), env=_git_env(),
+                              stdout=subprocess.PIPE if out else subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=text,
+                              timeout=inventory.GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, ("" if text else b"") if out else None, None)
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 RUNS_DIR = ROOT / "docs" / "runs"
@@ -218,21 +233,14 @@ def is_shallow(root):
     """True when ``root`` is a shallow clone: its history is truncated, so a run report's
     ``inventory_at=`` pin can be a real commit this clone simply does not have."""
     try:
-        proc = subprocess.run(
-            _git_cmd("rev-parse", "--is-shallow-repository"),
-            cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        proc = _git_run(root, "rev-parse", "--is-shallow-repository", text=True)
     except OSError:
         return False
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
 def path_exists_at(rev, path_text, root):
-    return subprocess.run(
-        _git_cmd("cat-file", "-e", f"{rev}:{path_text}"),
-        cwd=str(root), env=_git_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode == 0
+    return _git_run(root, "cat-file", "-e", f"{rev}:{path_text}", out=False).returncode == 0
 
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -473,10 +481,7 @@ def executes_verifier(cmd, manifest_path, root=None):
 def blob_at(rev, path_text, root):
     """The bytes of `path_text` as of `rev`, or None. Reading the manifest AT the pinned commit,
     never from the working tree, is the whole point: the tree has moved on since the run."""
-    proc = subprocess.run(
-        _git_cmd("show", f"{rev}:{path_text}"),
-        cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
+    proc = _git_run(root, "show", f"{rev}:{path_text}")
     return proc.stdout if proc.returncode == 0 else None
 
 
@@ -487,10 +492,7 @@ EMPTY_TREES = frozenset({"4b825dc642cb6eb9a060e54bf8d69288fbee4904",
 
 def tree_of(rev, root):
     """`rev`'s tree sha, or None."""
-    proc = subprocess.run(
-        _git_cmd("rev-parse", f"{rev}^{{tree}}"),
-        cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
+    proc = _git_run(root, "rev-parse", f"{rev}^{{tree}}", text=True)
     out = proc.stdout.strip()
     return out if proc.returncode == 0 and out else None
 
@@ -631,11 +633,7 @@ def grading_base(root, base=None):
     of GRADING_BASES that resolves, through git's ref-name expansion. None only in a repository
     with no commit at all. Never used where a lane claims soundness (trusted_base is)."""
     for candidate in ((base,) if base else GRADING_BASES):
-        proc = subprocess.run(
-            _git_cmd("rev-parse", "--verify", "-q", f"{candidate}^{{commit}}"),
-            cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        proc = _git_run(root, "rev-parse", "--verify", "-q", f"{candidate}^{{commit}}", text=True)
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
     return None
@@ -663,8 +661,7 @@ def sound_lane():
 def _git_raw(root, *args):
     """(exit, stdout) with stdout as git wrote it — no strip (str.strip() eats U+2028/U+2029/
     U+0085, which a refname may end with) and no strict decode (a refname may be non-UTF-8)."""
-    proc = subprocess.run(_git_cmd(*args), cwd=str(root), env=_git_env(), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL)
+    proc = _git_run(root, *args)
     return proc.returncode, proc.stdout.decode("utf-8", "surrogateescape")
 
 
@@ -720,19 +717,12 @@ def commit_object(rev, root):
     or tag spelled in hex (`deadbee`) names nothing here, where `rev-parse deadbee^{commit}` would
     follow the ref to wherever it points today (PR #707 review). Every later read of the report
     uses the id this returns, never the header's spelling."""
-    proc = subprocess.run(
-        _git_cmd("rev-parse", f"--disambiguate={rev.lower()}"),
-        cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
+    proc = _git_run(root, "rev-parse", f"--disambiguate={rev.lower()}", text=True)
     if proc.returncode != 0:
         return None
     commits = []
     for oid in proc.stdout.split():
-        kind = subprocess.run(
-            _git_cmd("cat-file", "-t", oid),
-            cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True,
-        ).stdout.strip()
+        kind = _git_run(root, "cat-file", "-t", oid, text=True).stdout.strip()
         if kind == "commit":
             commits.append(oid)
     return commits[0] if len(commits) == 1 else None
@@ -740,10 +730,7 @@ def commit_object(rev, root):
 
 def is_ancestor(rev, base, root):
     """`rev` reachable from `base` (a commit is its own ancestor)."""
-    return subprocess.run(
-        _git_cmd("merge-base", "--is-ancestor", rev, base),
-        cwd=str(root), env=_git_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode == 0
+    return _git_run(root, "merge-base", "--is-ancestor", rev, base, out=False).returncode == 0
 
 
 def key_rev(rev, root, base=None):
@@ -762,9 +749,7 @@ def key_rev(rev, root, base=None):
     if tip is None:
         return None, "no grading base resolves (tried " + ", ".join(GRADING_BASES) + ")"
     if base is None and blob_at(rev, PUBKEY_PIN, root) is not None and not any(
-            subprocess.run(_git_cmd("rev-parse", "--verify", "-q", f"{c}^{{commit}}"),
-                           cwd=str(root), env=_git_env(), stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL).returncode == 0
+            _git_run(root, "rev-parse", "--verify", "-q", f"{c}^{{commit}}").returncode == 0
             for c in GRADING_BASES[:-1]):
         # h409 O-3.3: only HEAD resolves, and the pin carries a key — reading the key at the
         # grading base would read it where the pin chooses (the pin IS HEAD). Refusing the
@@ -987,9 +972,7 @@ def _mutation_missions(root, rev=None, base=None):
 
 def _read_at_rev(rev, path_text, root):
     try:
-        proc = subprocess.run(
-            _git_cmd("cat-file", "blob", f"{rev}:{path_text}"),
-            cwd=str(root), env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = _git_run(root, "cat-file", "blob", f"{rev}:{path_text}")
     except OSError:
         return None
     if proc.returncode != 0:
@@ -1199,6 +1182,12 @@ def check_report(report_path, mission, tier, root=None, base=None):
     grading base (default: the default branch's tip, see grading_base; on a lane claiming
     soundness, trusted_base — and with none, the report is refused before anything is read)."""
     root = root or ROOT
+    try:
+        # #811 AR-75: a FIFO or device where git reads its config would block every git call
+        # below; refused before the first one runs (the timeout bounds what this cannot see).
+        gitexec.refuse_blocking_files(str(root))
+    except gitexec.GitCustodyRefused as err:
+        return [f"{report_path}: {err}"]
     refusal = sound_lane_refusal(root, base)
     if refusal:
         return [f"{report_path}: {refusal}"]

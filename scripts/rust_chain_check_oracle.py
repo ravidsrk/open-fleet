@@ -16,6 +16,20 @@ _O = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_O)
 
 
+# Selected tests that pass against do-nothing engines (an exit-0 and an exit-2 stub, #811
+# AR-132), each named with its reason in one of two kinds. BINARY_INDEPENDENT: it never
+# starts the engine, so no engine's answer reaches it; not run here and not counted
+# (`--self-check` runs it to prove that). ONE_SIDED: it starts the engine but is a one-way or
+# harness check; run and counted like the rest. `--self-check` fails on any other.
+_EMPTY_AUDIT = ("one-way check: runs `chain-check audit` on the live catalog and asserts it reports "
+                "nothing, which a silent engine satisfies and one that reports a false finding does not")
+BINARY_INDEPENDENT = {}
+ONE_SIDED = {
+    "TestCatalogAudit.test_live_catalog_labels_agree":
+        _EMPTY_AUDIT,
+}
+
+
 def _build(binary, suite, args):
     mod = _O.load_module("test_chain_check_oracle", _O.ROOT / "tests" / "test_chain_check.py")
     real_run = subprocess.run
@@ -44,7 +58,7 @@ def _build(binary, suite, args):
         [str(binary), "chain-check", *cmd[2:]] if (
             isinstance(cmd, (list, tuple)) and len(cmd) >= 2 and str(cmd[1]) == str(mod.SCRIPT)
         ) else cmd, *a, **kw)
-    return _O.add_module_tests(suite, mod, pattern=args.pattern)
+    return _O.add_module_tests(suite, mod, pattern=args.pattern, one_sided=ONE_SIDED)
 
 
 def main(argv=None):

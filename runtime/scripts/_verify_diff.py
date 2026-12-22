@@ -188,24 +188,59 @@ def _nc_paths(nc, resolve):
 
 def _extract_diff(text):
     """Pull the unified diff out of a `hand` NC artifact. The diff runs from the first `diff --git`
-    or `--- ` header through the last line that still looks like diff body; trailing prose (the
-    test output that shows the RED) is dropped."""
+    or `--- ` header through the last line that still belongs to it; trailing prose (the test
+    output that shows the RED) is dropped. #811 AR-74: a later `--- ` line is a file header only
+    when a `+++ ` line follows it, and a hunk whose `@@ -a,b +c,d @@` header parses holds exactly
+    the lines it counts, so runner output such as Go's `--- FAIL: TestF` or a `+++ exited +++`
+    line after the diff is not read as part of it. After a hunk header that does not parse,
+    body lines are kept as before (the patch tool then judges them)."""
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
     start = next((i for i, ln in enumerate(lines)
                   if ln.startswith("diff --git ") or ln.startswith("--- ")), None)
     if start is None:
         return None
-    end = start
-    for i in range(start, len(lines)):
+    hunk = re.compile(r"@@ -([0-9]{1,9})(?:,([0-9]{1,9}))? \+([0-9]{1,9})(?:,([0-9]{1,9}))? @@")
+    end, old, new, loose, i = start, 0, 0, False, start
+    while i < len(lines):
         ln = lines[i]
-        if (ln.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@", "+", "-", " ",
-                           "new file mode", "deleted file mode", "similarity index",
-                           "rename from", "rename to", "old mode", "new mode"))
-                or ln == r"\ No newline at end of file"
-                or ln == ""):
+        if old or new:
+            if (ln.startswith(" ") or ln == "") and old and new:
+                old, new, end, i = old - 1, new - 1, i, i + 1
+                continue
+            if ln.startswith("-") and old:
+                old, end, i = old - 1, i, i + 1
+                continue
+            if ln.startswith("+") and new:
+                new, end, i = new - 1, i, i + 1
+                continue
+            if ln == r"\ No newline at end of file":
+                end, i = i, i + 1
+                continue
+            old = new = 0
+        if ln.startswith("--- "):
+            if i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+                end, i, loose = i + 1, i + 2, False
+                continue
+            if i != start:
+                break
+            end, loose = i, False
+        elif ln.startswith("@@"):
+            counts = hunk.match(ln)
+            loose = counts is None
+            if counts:
+                old = int(counts.group(2) or "1")
+                new = int(counts.group(4) or "1")
+            end = i
+        elif (ln.startswith(("diff --git ", "index ", "new file mode", "deleted file mode",
+                             "similarity index", "rename from", "rename to", "old mode",
+                             "new mode"))
+              or ln == r"\ No newline at end of file" or ln == ""):
+            end = i
+        elif loose and ln.startswith(("+", "-", " ")) and not ln.startswith("+++ "):
             end = i
         else:
             break
+        i += 1
     body = "\n".join(lines[start:end + 1]).rstrip("\n")
     return (body + "\n") if body.strip() else None
 

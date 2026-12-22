@@ -1,0 +1,24 @@
+{
+  "seconds": 402.5,
+  "measured": "2026-12-22: one local run of tests.test_oracle_self_check (24 tests, Python 3.13.18), x2 to the CI lane",
+  "classes": {
+    "ChainCheckOracle": 0.2,
+    "DecisionsOracle": 38.3,
+    "DenyHookOracle": 153.1,
+    "DiffScopeOracle": 6.1,
+    "DispatchSignOracle": 2.3,
+    "EgressOracle": 1.5,
+    "EventsOracle": 5.2,
+    "EveryOracleHasItsRow": 0.1,
+    "FloorOracle": 44.6,
+    "InventoryOracle": 14.7,
+    "PreflightOracle": 3.3,
+    "ProductOracle": 0.8,
+    "ProofStatusOracle": 0.1,
+    "QuarantineOracle": 0.5,
+    "RunReportOracle": 95.4,
+    "TheSelfCheckFailsOnEveryContradiction": 0.1,
+    "VerifyOracle": 36.2
+  },
+  "fixture_seconds": 0.2
+}

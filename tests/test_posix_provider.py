@@ -357,6 +357,30 @@ class TestSetsidWorkerLifecycle(PosixRealProcessBase):
         self.assertEqual(out["termination"], {"skipped": "dispatch already finished"})
         self.assertIsNone(bystander.poll(), "an unrelated process group was signalled")
 
+    def test_fence_of_running_dispatch_never_kills_a_reused_pid(self):
+        # #811 AR-60: a row still `running` whose monitor died and whose pid now leads an
+        # unrelated process group. Stop, abandon and release must not signal that group.
+        for verb in ("stop", "abandon", "release"):
+            with self.subTest(verb=verb):
+                bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
+                self.addCleanup(bystander.wait)
+                self.addCleanup(bystander.kill)
+                lane = Path(self.tmp.name) / f"lane-reused-{verb}"
+                lane.mkdir()
+                (lane / "run_worker.py").write_text("# the monitor script this lane ran\n", encoding="utf-8")
+                disp = f"disp_reused_{verb}"
+                with self.prov.state._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO dispatches(dispatch_id, task_id, run_id, worktree, agent, terminal_handle, state, pid, "
+                        "backend, lane_dir, created_at, updated_at) "
+                        "VALUES (?, 't', 'default', '/w', 'claude', ?, 'running', ?, 'setsid', ?, 0, 0)",
+                        (disp, f"term_{disp}", bystander.pid, str(lane)),
+                    )
+                out = self.prov.worker_fence(verb, disp)
+                self.assertIsNone(bystander.poll(), "an unrelated process group was signalled")
+                self.assertEqual(out["termination"]["pidGroup"], "not-ours")
+                self.assertNotIn("orphans", out["termination"])
+
     def test_signing_seed_never_reaches_a_worker(self):
         out = Path(self.tmp.name) / "seed.txt"
         self.env["OPEN_FLEET_SIGNING_SEED"] = "00" * 32

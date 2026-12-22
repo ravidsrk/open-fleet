@@ -2421,5 +2421,33 @@ class TestIngestMergeQueueAndLaunch(Base):
                                   "--run", "no-run", "--epoch", "1", "--clock", "host-a").returncode, 1)
 
 
+
+class TestAnAppendReachesTheDiskAR80(Base):
+    """#811 AR-80: the events ledger was flushed but never fsynced, unlike egress, so a crash
+    right after an append could lose the record. The append now fsyncs the ledger after the
+    write, and an fsync that fails is a refusal, never a silent success."""
+
+    def test_the_ledger_is_fsynced_after_the_records_are_written(self):
+        seen = []
+
+        def fsync(fd):
+            seen.append((os.fstat(fd).st_ino, self.log.read_text(encoding="utf-8")))
+
+        evs = scenario_clean()[:3]
+        with mock.patch.object(events.os, "fsync", side_effect=fsync):
+            out = events.append_events(self.log, evs)
+        self.assertEqual([s for _i, s in out], ["appended"] * 3)
+        self.assertEqual(len(seen), 1, seen)
+        ino, on_disk = seen[0]
+        self.assertEqual(ino, self.log.stat().st_ino)
+        self.assertEqual(len(on_disk.splitlines()), 3, "fsync ran before the records were flushed")
+
+    def test_a_failed_fsync_is_a_refusal(self):
+        with mock.patch.object(events.os, "fsync", side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(events.EventsError) as ctx:
+                events.append_events(self.log, scenario_clean()[:1])
+        self.assertIn("could not be written", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

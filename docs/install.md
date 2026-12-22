@@ -15,6 +15,10 @@ Install the `open-fleet` catalog once on your workstation, then invoke missions 
 | **[Non-Claude coordinator hosts](#installing-into-non-claude-coordinator-hosts)** | Running the coordinator in Codex, Gemini CLI, OpenCode, Oh My Pi (`omp`), Pi, or Antigravity | Coordinator invokes `verify.py` / `verify-gate.sh` directly per phase | Worker routes tiered per provider in [certification matrix](certification.md) (live-witnessed: `claude` only) |
 | **[Copy installer / `dist/` bundle](#copy-installers-and-bundles)** | External copy-based skill installers that copy individual skill folders | Requires separate hook wiring and `OPEN_FLEET_ROOT` | Repo-root copy unsupported; self-contained `dist` branch published per release tag |
 
+### What the engine download's checksum proves
+
+`scripts/install-engine.sh`, `scripts/open-fleet`, the npm wrapper and the PR verification Action each download an `engine-v*` release binary and refuse it unless its SHA-256 equals the `.sha256` file published beside it. That check catches a corrupted or truncated download. It does not prove who built the binary: the `.sha256` comes from the same release, so whoever can replace a release asset can replace both. The release workflow never overwrites an asset that already exists (an upload of a name already there fails), but nothing in these installers checks a signature, a build attestation or a digest committed to this repository. If you need provenance, build the engine from a reviewed commit (`cargo build --release --locked -p of-cli`).
+
 ### Pick one install path per host (do not stack)
 
 > [!CAUTION]

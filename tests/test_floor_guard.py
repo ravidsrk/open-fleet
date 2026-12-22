@@ -9,6 +9,7 @@ to prevent — so every could-not-run path is asserted explicitly.
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import runpy
 import shutil
@@ -2438,6 +2439,27 @@ class TestTheBaseIsResolvedByExactNameW307(FloorGuardBase):
         code, _out, err = run_main(self.repo, "--base", "main")
         self.assertEqual(code, 1, err)
         self.assertIn("LOCAL branch", err)
+
+    def test_the_local_base_note_names_the_branch_in_json_string_form(self):
+        # AR-135 (#811): the reference printed the name with Python's repr ('main') and the native
+        # engine with Rust's Debug form ("main"); the two also escape a quote differently. Both
+        # print the JSON string form now. (A backslash cannot reach this line: git refuses it in
+        # a branch name.)
+        clean = {k: v for k, v in os.environ.items() if not k.endswith("_PROVENANCE")}
+        for name in ("main", 'we"ird', "it's", "\u00fcn\u00ef", "zero\u200bwidth"):
+            with self.subTest(name=name):
+                if name != "main":
+                    git(self.repo, "branch", name, "refs/heads/main")
+                commit = git(self.repo, "rev-parse", f"refs/heads/{name}").stdout.strip()
+                with mock.patch.dict(os.environ, clean, clear=True):
+                    _code, _out, err = run_main(self.repo, "--base", name)
+                note = [ln for ln in err.splitlines() if ln.startswith("floor-guard: NOTE")]
+                self.assertEqual(note, [
+                    f"floor-guard: NOTE \u2014 base {json.dumps(name, ensure_ascii=False)} is a LOCAL branch "
+                    f"({commit[:12]}), not a remote-tracking ref or a full commit id: the change under "
+                    "check can move a local name and nothing binds an abbreviation, so the waivers and "
+                    "the human-grant pin read there are advisory; --base origin/<branch> (or a full "
+                    "commit id) reads them where it cannot write"], err)
 
     def test_head_and_an_abbreviated_id_are_advisory_bases_never_ref_names(self):
         # Re-attack C(1): off a sound lane `--base HEAD` was refused and `--base <short sha>` was

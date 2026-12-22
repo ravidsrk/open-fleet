@@ -950,6 +950,21 @@ fn verify_settings_path_safe(settings_path: &Path) -> Result<(), String> {
 
 fn write_atomic_sibling(target: &Path, content: &[u8]) -> Result<(), String> {
     verify_settings_path_safe(target)?;
+    // A link that passed the check above names a file in the same directory: write through to
+    // that file so the link stays a link (AR-63, #811).
+    let is_link = fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let resolved;
+    let target = if is_link {
+        resolved = fs::canonicalize(target)
+            .map_err(|e| format!("resolve symlink {}: {e}", target.display()))?;
+        resolved.as_path()
+    } else {
+        target
+    };
+    // The rewrite keeps the file's permission bits (a 0600 file stayed 0600 only by luck).
+    let keep_perms = fs::metadata(target).ok().map(|m| m.permissions());
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -994,6 +1009,12 @@ fn write_atomic_sibling(target: &Path, content: &[u8]) -> Result<(), String> {
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+    if let Some(perms) = keep_perms {
+        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("chmod {}: {e}", tmp_path.display()));
+        }
     }
 
     if let Err(e) = fs::rename(&tmp_path, target) {
@@ -2130,5 +2151,69 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    // AR-63 (#811): a settings.json kept as a link to a file in the same directory stays a
+    // link, and the file it names gets the hooks.
+    #[cfg(unix)]
+    #[test]
+    fn merge_claude_hooks_writes_through_an_in_directory_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = fresh_tmp("symlink-inside");
+        let real = tmp.join("settings.real.json");
+        fs::write(&real, "{\"theme\":\"dark\"}\n").expect("write real");
+        let sp = tmp.join("settings.json");
+        symlink("settings.real.json", &sp).expect("symlink");
+
+        assert!(merge_claude_floor_hooks(&sp, "open-fleet", false).expect("merge"));
+
+        assert!(
+            fs::symlink_metadata(&sp)
+                .expect("lstat")
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&real).expect("read real")).expect("json");
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["hooks"]["Stop"].as_array().expect("arr").len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // AR-63 (#811): rewriting the settings file keeps its permission bits (a 0600 file
+    // became 0644).
+    #[cfg(unix)]
+    #[test]
+    fn merge_claude_hooks_keeps_the_settings_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = fresh_tmp("settings-mode");
+        let sp = tmp.join("settings.json");
+        fs::write(&sp, "{}\n").expect("write");
+        fs::set_permissions(&sp, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        assert!(merge_claude_floor_hooks(&sp, "open-fleet", false).expect("merge"));
+
+        let mode = fs::metadata(&sp).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // AR-63 (#811), every platform: the rewrite replaces the content in full and leaves the
+    // file with the permissions it had.
+    #[test]
+    fn write_atomic_sibling_carries_the_existing_permissions() {
+        let tmp = fresh_tmp("settings-perms");
+        let sp = tmp.join("settings.json");
+        fs::write(&sp, "old\n").expect("write");
+        let before = fs::metadata(&sp).expect("stat").permissions();
+
+        write_atomic_sibling(&sp, b"new\n").expect("write");
+
+        assert_eq!(fs::read_to_string(&sp).expect("read"), "new\n");
+        assert_eq!(fs::metadata(&sp).expect("stat").permissions(), before);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

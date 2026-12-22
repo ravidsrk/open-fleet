@@ -263,9 +263,10 @@ pub fn resolve_base(repo: &Path, base: Option<&str>) -> Result<(String, String),
             ));
         }
         let prefix = &res.commit[..res.commit.len().min(12)];
+        // The name in its JSON string form, as the reference prints it (#811 AR-135).
         eprintln!(
-            "diff_scope: NOTE — base {:?} is {local} ({prefix}), not a remote-tracking ref or a full commit id, so advisory; --base origin/<branch> (or a full commit id) is one the change under check cannot move",
-            res.shown
+            "diff_scope: NOTE — base {} is {local} ({prefix}), not a remote-tracking ref or a full commit id, so advisory; --base origin/<branch> (or a full commit id) is one the change under check cannot move",
+            serde_json::Value::from(res.shown.as_str())
         );
     }
     Ok((res.commit, res.shown))
@@ -394,11 +395,11 @@ fn read_worktree(repo: &Path, raw_path: &[u8]) -> String {
 
 fn py_suffix(low: &str) -> String {
     let name = low.rsplit('/').next().unwrap_or(low);
-    // Python Path.suffix: leading dot on a dotfile like ".env" is NOT a suffix,
-    // while ".hidden.ts" has suffix ".ts".
-    let trimmed = name.trim_start_matches('.');
-    match trimmed.rfind('.') {
-        Some(idx) if idx > 0 => trimmed[idx..].to_string(),
+    // Python Path.suffix: from the last dot, unless that dot opens the name (".env" has none,
+    // ".hidden.ts" has ".ts") or ends it ("x." has none). "..py" has ".py" (#811 AR-78: the
+    // leading dots were trimmed first here, so "..py" had none and lost its BACKEND flag).
+    match name.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < name.len() => name[idx..].to_string(),
         _ => String::new(),
     }
 }

@@ -6,7 +6,7 @@
   "budgets": {
     "absorb-it": 32400,
     "access-it": 31200,
-    "attest-it": 27400,
+    "attest-it": 28200,
     "clean-sweep": 33600,
     "deflake-it": 29600,
     "document-it": 33000,

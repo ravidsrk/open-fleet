@@ -6,8 +6,10 @@ import importlib
 import importlib.util
 import io
 import json
+import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -145,6 +147,104 @@ class TestSetupAndDoctor(unittest.TestCase):
             stop_after = [h["command"] for e in after["hooks"]["Stop"] for h in e["hooks"]]
             self.assertEqual(stop_after, ["/usr/local/bin/custom-hook"])
 
+    def test_setup_keeps_a_user_hook_that_shares_the_gate_entry(self):
+        # AR-62 (#811): a user command added to the Stop entry open-fleet created was deleted
+        # with the whole entry by the next `setup --wire-hooks` and by `--uninstall`.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            settings_path = home / ".claude" / "settings.json"
+            settings_path.parent.mkdir(parents=True)
+            settings_path.write_text("{}", encoding="utf-8")
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True)
+            doc = json.loads(settings_path.read_text(encoding="utf-8"))
+            doc["hooks"]["Stop"][0]["matcher"] = "mine"
+            doc["hooks"]["Stop"][0]["hooks"].append({"type": "command", "command": "my-notify.sh done"})
+            settings_path.write_text(json.dumps(doc), encoding="utf-8")
+
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True)
+            again = json.loads(settings_path.read_text(encoding="utf-8"))
+            stop = [h["command"] for e in again["hooks"]["Stop"] for h in e["hooks"]]
+            self.assertIn("my-notify.sh done", stop)
+            self.assertEqual(sum("verify-gate.sh --event stop" in c for c in stop), 1)
+            mine = [e for e in again["hooks"]["Stop"] if any(h["command"] == "my-notify.sh done" for h in e["hooks"])]
+            self.assertEqual(mine[0].get("matcher"), "mine")
+            before = settings_path.read_bytes()
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True)
+            self.assertEqual(settings_path.read_bytes(), before, "a second run changes nothing")
+
+            OF["setup"].setup_host("claude", root=ROOT, home=home, uninstall=True)
+            after = json.loads(settings_path.read_text(encoding="utf-8"))
+            stop_after = [h["command"] for e in after["hooks"]["Stop"] for h in e["hooks"]]
+            self.assertEqual(stop_after, ["my-notify.sh done"])
+            self.assertNotIn("TaskCompleted", after["hooks"])
+
+    def test_setup_refuses_a_settings_file_of_the_wrong_shape(self):
+        # AR-62 (#811): a list at the top level, a list `hooks` or an object `hooks.Stop` was
+        # silently replaced (exit 0); it is refused and the file is left byte for byte.
+        shapes = {
+            "top-level list": [{"hooks": {}}],
+            "hooks list": {"hooks": [{"type": "command", "command": "x"}]},
+            "Stop object": {"hooks": {"Stop": {"hooks": [{"type": "command", "command": "x"}]}}},
+        }
+        for label, shape in shapes.items():
+            for mode in ("wire", "uninstall"):
+                with self.subTest(shape=label, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp)
+                    settings_path = home / ".claude" / "settings.json"
+                    settings_path.parent.mkdir(parents=True)
+                    raw = json.dumps(shape).encode("utf-8")
+                    settings_path.write_bytes(raw)
+                    kwargs = {"wire_hooks": True} if mode == "wire" else {"uninstall": True}
+                    with self.assertRaises(RuntimeError):
+                        OF["setup"].setup_host("claude", root=ROOT, home=home, **kwargs)
+                    self.assertEqual(settings_path.read_bytes(), raw)
+                    self.assertFalse((home / ".claude" / "skills" / "ship-it").exists(),
+                                     "refused before anything else changed")
+
+    def test_setup_writes_through_symlinked_settings_and_keeps_their_mode(self):
+        # AR-63 (#811): a settings.json or .claude.json kept as a symlink (a dotfiles repo) was
+        # replaced by a regular 0600 file; the dotfiles copy got nothing and the two diverged.
+        import stat as stat_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            dotfiles = Path(tmp) / "dotfiles"
+            (home / ".claude").mkdir(parents=True)
+            dotfiles.mkdir()
+            real_settings = dotfiles / "settings.json"
+            real_settings.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+            real_settings.chmod(0o644)
+            real_mcp = dotfiles / "claude.json"
+            real_mcp.write_text(json.dumps({"keep": 1}), encoding="utf-8")
+            real_mcp.chmod(0o640)
+            (home / ".claude" / "settings.json").symlink_to(real_settings)
+            (home / ".claude.json").symlink_to(real_mcp)
+
+            OF["setup"].setup_host("claude", root=ROOT, home=home, wire_hooks=True, wire_mcp=True)
+
+            self.assertTrue((home / ".claude" / "settings.json").is_symlink())
+            self.assertTrue((home / ".claude.json").is_symlink())
+            settings = json.loads(real_settings.read_text(encoding="utf-8"))
+            self.assertEqual(settings["theme"], "dark")
+            self.assertTrue(any("verify-gate.sh --event stop" in h["command"]
+                                for e in settings["hooks"]["Stop"] for h in e["hooks"]))
+            mcp = json.loads(real_mcp.read_text(encoding="utf-8"))
+            self.assertEqual(mcp["keep"], 1)
+            self.assertIn("open-fleet", mcp["mcpServers"])
+            self.assertEqual(stat_mod.S_IMODE(real_settings.stat().st_mode), 0o644)
+            self.assertEqual(stat_mod.S_IMODE(real_mcp.stat().st_mode), 0o640)
+            self.assertEqual(sorted(p.name for p in dotfiles.iterdir()), ["claude.json", "settings.json"])
+
+    def test_setup_refuses_a_dangling_settings_symlink(self):
+        # AR-63 (#811): a link whose target is gone is refused, not replaced by a regular file.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".claude").mkdir(parents=True)
+            link = home / ".claude.json"
+            link.symlink_to(home / "gone" / "claude.json")
+            with self.assertRaises(RuntimeError):
+                OF["setup"].setup_host("claude", root=ROOT, home=home, wire_mcp=True)
+            self.assertTrue(link.is_symlink())
+
     def test_doctor_does_not_count_a_gate_script_that_is_gone(self):
         # AR-61 (#811): a hook naming a verify-gate.sh that no longer exists never runs, so
         # it is not wired; the real gate path is (positive control).
@@ -246,6 +346,36 @@ class TestStateReader(unittest.TestCase):
         self.assertTrue(dec["exists"])
         self.assertGreater(dec["total"], 10)
         self.assertTrue(dec["entries"])
+
+
+_EDGE_SPEC = importlib.util.spec_from_file_location("mcp_stdio_edge_cases",
+                                                    ROOT / "tests" / "fixtures" / "mcp_stdio_edge_cases.py")
+MCP_EDGE = importlib.util.module_from_spec(_EDGE_SPEC)
+_EDGE_SPEC.loader.exec_module(MCP_EDGE)
+
+
+class TestMCPStdioMalformedInputNotificationsAndBatchesAR54(unittest.TestCase):
+    """AR-54 (#811): one line `[1,2]` or `123` ended the Python server with a traceback and `null`
+    ended it silently (exit 0): the client lost every tool. Both servers answered notifications,
+    which JSON-RPC forbids, and neither handled a batch although protocol 2025-03-26 has them."""
+
+    def test_the_python_server_survives_and_answers_by_the_rules(self):
+        proc = subprocess.run([sys.executable, "-m", "open_fleet.mcp_server", "--root", str(ROOT),
+                               "--repo", str(ROOT)], cwd=str(ROOT),
+                              input="\n".join(MCP_EDGE.MCP_STDIO_EDGE_LINES) + "\n", capture_output=True, text=True,
+                              timeout=60)
+        MCP_EDGE.check_mcp_stdio_edge_answers(self, proc)
+
+    def test_an_oversized_content_length_is_refused_not_read(self):
+        wire = "Content-Length: 16777217\r\n\r\n{}\n" + '{"jsonrpc":"2.0","id":31,"method":"ping"}\n'
+        proc = subprocess.run([sys.executable, "-m", "open_fleet.mcp_server", "--root", str(ROOT),
+                               "--repo", str(ROOT)], cwd=str(ROOT),
+                              input=wire, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        answers = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(answers[0]["error"]["code"], -32700, answers)
+        self.assertIn("exceeds", answers[0]["error"]["message"])
+        self.assertEqual(answers[-1], {"jsonrpc": "2.0", "id": 31, "result": {}})
 
 
 class TestMCPServer(unittest.TestCase):
@@ -503,6 +633,111 @@ class TestMissionControlRefusesCrossSiteRequests(unittest.TestCase):
                                 {"Content-Type": "application/json"})
         self.assertEqual(code, 403, body)
         self.assertFalse(self.sdir.exists())
+
+
+class TestTheInstalledEntryPointHandsOverAndPassesThroughAR57(unittest.TestCase):
+    """AR-57: the console script tries the native engine; pass-through verbs forward everything."""
+
+    def _forwarded(self, argv):
+        cli = OF["cli"]
+        seen = []
+        real = cli._passthrough
+
+        def fake(script, extra, root, default_auto=False):
+            seen.append((Path(script).name, list(extra)))
+            return 7
+
+        cli._passthrough = fake
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    rc = cli.main(argv)
+                except SystemExit as exc:
+                    rc = ("argparse-exit", exc.code, err.getvalue())
+        finally:
+            cli._passthrough = real
+        return rc, seen
+
+    def test_pass_through_verbs_forward_their_flags_without_a_separator(self):
+        cases = [
+            (["floor", "--base", "origin/main"], "floor_guard.py", ["--base", "origin/main"]),
+            (["verify", "--help"], "verify.py", ["--help"]),
+            (["preflight", "--mission", "ship-it", "-v"], "preflight.py", ["--mission", "ship-it", "-v"]),
+            (["--root", str(ROOT), "floor", "--base", "HEAD"], "floor_guard.py", ["--base", "HEAD"]),
+            ([f"--root={ROOT}", "verify", "--manifest", "m.json"], "verify.py", ["--manifest", "m.json"]),
+            (["floor", "--", "--base", "HEAD"], "floor_guard.py", ["--base", "HEAD"]),
+            (["floor"], "floor_guard.py", []),
+        ]
+        for argv, script, extra in cases:
+            with self.subTest(argv=argv):
+                rc, seen = self._forwarded(argv)
+                self.assertEqual(rc, 7, rc)
+                self.assertEqual(seen, [(script, extra)])
+
+    def test_a_flag_before_the_verb_is_still_the_cli_own(self):
+        rc, seen = self._forwarded(["--bogus", "floor", "--base", "HEAD"])
+        self.assertEqual(rc[:2], ("argparse-exit", 2), rc)
+        self.assertEqual(seen, [])
+
+    def _stub_engine(self, tmp):
+        log = Path(tmp) / "argv.txt"
+        stub = Path(tmp) / "open-fleet"
+        stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{log}"\nexit 5\n', encoding="utf-8")
+        stub.chmod(0o755)
+        return stub, log
+
+    def _console(self, argv, env):
+        cli = OF["cli"]
+        saved_argv, saved_main = sys.argv, cli.main
+        calls = []
+        cli.main = lambda a=None: calls.append(a) or 0
+        sys.argv = ["open-fleet", *argv]
+        old = {k: os.environ.get(k) for k in env}
+        try:
+            os.environ.update({k: v for k, v in env.items() if v is not None})
+            for k, v in env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+            rc = cli.console_main()
+        finally:
+            sys.argv, cli.main = saved_argv, saved_main
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return rc, calls
+
+    def test_the_console_script_hands_a_native_verb_to_the_engine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub_engine(tmp)
+            rc, calls = self._console(["floor", "--base", "HEAD"],
+                                      {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None})
+            self.assertEqual(rc, 5)
+            self.assertEqual(calls, [])
+            self.assertEqual(log.read_text(encoding="utf-8").split(), ["floor", "--base", "HEAD"])
+
+    def test_the_console_script_stays_in_python_when_asked_or_for_a_python_verb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = self._stub_engine(tmp)
+            for argv, env in (
+                (["floor", "--base", "HEAD"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": "python"}),
+                (["doctor", "--json"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None}),
+                (["demo", "--include-first-run"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None}),
+                (["demo", "--profile=posix"], {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None}),
+            ):
+                with self.subTest(argv=argv, engine=env["OPEN_FLEET_ENGINE"]):
+                    rc, calls = self._console(argv, env)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(calls, [None])
+                    self.assertFalse(log.exists())
+
+    def test_the_installed_script_and_module_run_use_the_console_entry(self):
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('open-fleet = "open_fleet.cli:console_main"', pyproject)
+        dunder = (ROOT / "open_fleet" / "__main__.py").read_text(encoding="utf-8")
+        self.assertIn("console_main", dunder)
 
 
 if __name__ == "__main__":

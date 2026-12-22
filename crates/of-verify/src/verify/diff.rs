@@ -632,6 +632,15 @@ where
 }
 
 pub fn extract_diff(text: &str) -> Option<String> {
+    // #811 AR-74: a later `--- ` line is a file header only when a `+++ ` line follows it, and a
+    // hunk whose `@@ -a,b +c,d @@` header parses holds exactly the lines it counts, so runner
+    // output after the diff (Go's `--- FAIL: TestF`, a `+++ exited +++` line) is not read as part
+    // of it. After a hunk header that does not parse, body lines are kept as before.
+    static HUNK: OnceLock<Regex> = OnceLock::new();
+    let hunk = HUNK.get_or_init(|| {
+        Regex::new(r"^@@ -([0-9]{1,9})(?:,([0-9]{1,9}))? \+([0-9]{1,9})(?:,([0-9]{1,9}))? @@")
+            .expect("re")
+    });
     let lines: Vec<&str> = text
         .split('\n')
         .map(|ln| ln.strip_suffix('\r').unwrap_or(ln))
@@ -639,31 +648,77 @@ pub fn extract_diff(text: &str) -> Option<String> {
     let start = lines
         .iter()
         .position(|ln| ln.starts_with("diff --git ") || ln.starts_with("--- "))?;
-    let mut end = start;
-    for (offset, ln) in lines[start..].iter().enumerate() {
-        let i = start + offset;
-        let ok = ln.starts_with("diff --git ")
-            || ln.starts_with("index ")
-            || ln.starts_with("--- ")
-            || ln.starts_with("+++ ")
-            || ln.starts_with("@@")
-            || ln.starts_with('+')
-            || ln.starts_with('-')
-            || ln.starts_with(' ')
-            || ln.starts_with("new file mode")
-            || ln.starts_with("deleted file mode")
-            || ln.starts_with("similarity index")
-            || ln.starts_with("rename from")
-            || ln.starts_with("rename to")
-            || ln.starts_with("old mode")
-            || ln.starts_with("new mode")
-            || *ln == r"\ No newline at end of file"
-            || ln.is_empty();
-        if ok {
+    let no_newline = r"\ No newline at end of file";
+    let (mut end, mut old, mut new, mut loose, mut i) = (start, 0u32, 0u32, false, start);
+    while i < lines.len() {
+        let ln = lines[i];
+        if old > 0 || new > 0 {
+            if (ln.starts_with(' ') || ln.is_empty()) && old > 0 && new > 0 {
+                (old, new, end, i) = (old - 1, new - 1, i, i + 1);
+                continue;
+            }
+            if ln.starts_with('-') && old > 0 {
+                (old, end, i) = (old - 1, i, i + 1);
+                continue;
+            }
+            if ln.starts_with('+') && new > 0 {
+                (new, end, i) = (new - 1, i, i + 1);
+                continue;
+            }
+            if ln == no_newline {
+                (end, i) = (i, i + 1);
+                continue;
+            }
+            (old, new) = (0, 0);
+        }
+        if ln.starts_with("--- ") {
+            if lines
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+            {
+                (end, i, loose) = (i + 1, i + 2, false);
+                continue;
+            }
+            if i != start {
+                break;
+            }
+            (end, loose) = (i, false);
+        } else if ln.starts_with("@@") {
+            let counts = hunk.captures(ln);
+            loose = counts.is_none();
+            if let Some(c) = counts {
+                let count = |g: usize| {
+                    c.get(g)
+                        .map_or(Ok(1), |m| m.as_str().parse::<u32>())
+                        .unwrap_or(0)
+                };
+                (old, new) = (count(2), count(4));
+            }
+            end = i;
+        } else if [
+            "diff --git ",
+            "index ",
+            "new file mode",
+            "deleted file mode",
+            "similarity index",
+            "rename from",
+            "rename to",
+            "old mode",
+            "new mode",
+        ]
+        .iter()
+        .any(|p| ln.starts_with(p))
+            || ln == no_newline
+            || ln.is_empty()
+            || (loose
+                && (ln.starts_with('+') || ln.starts_with('-') || ln.starts_with(' '))
+                && !ln.starts_with("+++ "))
+        {
             end = i;
         } else {
             break;
         }
+        i += 1;
     }
     let body = lines[start..=end].join("\n");
     let body = body.trim_end_matches('\n');

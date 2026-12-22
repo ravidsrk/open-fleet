@@ -11,10 +11,12 @@ paths at the recorded commit" — a fake that never touches git would test nothi
 """
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
@@ -2288,6 +2290,64 @@ class AdversarialVerifierRunHardening(RunReportBinding):
                 self._write(verifier="RED")
                 errs = self._check()
                 self.assertTrue(any("exit code" in e and "RED" in e for e in errs), errs)
+
+
+class GitThatWouldBlockIsBounded(unittest.TestCase):
+    """#811 AR-75: a FIFO where git reads its config blocked every git call report binding made,
+    so validate.py's report check never returned. It is now refused before git runs, and a FIFO
+    the up-front check cannot see is bounded by the git timeout: the pin does not resolve. Each
+    case runs the module in a child bounded from outside, so a regression fails, never hangs."""
+
+    SCRIPT = ROOT / "runtime" / "scripts" / "run_report.py"
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp(prefix="run-report-fifo-")).resolve()
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        for args in (("init", "-q", "-b", "main"), ("commit", "-q", "--allow-empty", "-m", "x")):
+            subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c",
+                            "user.email=t@example.invalid", *args], check=True,
+                           capture_output=True)
+
+    def _fifo(self, path):
+        path.unlink()
+        os.mkfifo(path)
+        self.addCleanup(self._release, path)
+
+    @staticmethod
+    def _release(path):
+        # A git still blocked opening the FIFO (the defect) is let go, so no process outlives us.
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError as err:
+            if err.errno not in (errno.ENXIO, errno.ENOENT):  # no reader left, or no FIFO
+                raise
+
+    def _child(self, body):
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('rr_bounded', sys.argv[1])\n"
+                "rr = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(rr)\n"
+                "rr.inventory.GIT_TIMEOUT = 2\n"
+                "repo = sys.argv[2]\n" + body)
+        return subprocess.run([sys.executable, "-c", code, str(self.SCRIPT), str(self.repo)],
+                              capture_output=True, text=True, timeout=90)
+
+    def test_a_fifo_config_is_refused_before_git_runs(self):
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "run.md").write_text("RUN: mission=ship-it tier=self-run\n",
+                                                   encoding="utf-8")
+        self._fifo(self.repo / ".git" / "config")
+        r = self._child("print(rr.check_report('docs/run.md', 'ship-it', 'self-run', root=repo))\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("is not a regular file, and git would block opening it", r.stdout)
+
+    def test_a_fifo_the_up_front_check_cannot_see_is_bounded_by_the_timeout(self):
+        self._fifo(self.repo / ".git" / "HEAD")
+        r = self._child("print(rr.tree_of('HEAD', repo), rr.blob_at('HEAD', 'a', repo),\n"
+                        "      rr.is_ancestor('HEAD', 'HEAD', repo), rr.is_shallow(repo),\n"
+                        "      rr.path_exists_at('HEAD', 'a', repo), rr.commit_object('abcd', repo))\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["None", "None", "False", "False", "False", "None"])
 
 
 if __name__ == "__main__":

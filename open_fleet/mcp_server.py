@@ -843,6 +843,10 @@ class OpenFleetMCPServer:
         # Notifications have no id and expect no response.
         if req_id is None and method in ("notifications/initialized", "notifications/cancelled", "initialized"):
             return None
+        # Any message without an `id` is a notification: JSON-RPC forbids answering it, and none of
+        # this server's methods is run for one (AR-54, #811).
+        if "id" not in msg:
+            return None
 
         def _ok(res: Any) -> dict[str, Any]:
             return {"jsonrpc": "2.0", "id": req_id, "result": res}
@@ -892,17 +896,56 @@ class OpenFleetMCPServer:
             return _err(-32603, str(exc))
 
 
-def _read_framed_message(stream: Any) -> tuple[dict[str, Any] | None, str]:
-    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC."""
+# The end of input, distinct from a message that is JSON `null` (which is an Invalid Request and
+# must not stop the server, AR-54, #811).
+_END_OF_INPUT = object()
+# The bound CLI-CONTRACT.md documents for a Content-Length frame, as the native server applies it.
+_MAX_CONTENT_LENGTH = 16 * 1024 * 1024
+
+
+def _invalid_request(why: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": f"Invalid Request: {why}"}}
+
+
+def _answer_one(server: "OpenFleetMCPServer", msg: Any) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return _invalid_request("a JSON-RPC message must be an object")
+    try:
+        return server.handle_message(msg)
+    except Exception as exc:  # one bad message never ends the server; it is answered as internal
+        if "id" not in msg:
+            return None
+        return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(exc)}}
+
+
+def handle_payload(server: "OpenFleetMCPServer", msg: Any) -> Any:
+    """One decoded JSON value off the wire: a message, or a batch (a JSON array) answered by one
+    array of the answers its requests get (none when it held only notifications). An empty batch
+    and a message that is not an object are Invalid Requests (AR-54, #811)."""
+    if isinstance(msg, list):
+        if not msg:
+            return _invalid_request("an empty batch")
+        answers = [a for a in (_answer_one(server, m) for m in msg) if a is not None]
+        return answers or None
+    return _answer_one(server, msg)
+
+
+def _read_framed_message(stream: Any) -> tuple[Any, str]:
+    """Read either newline-delimited JSON-RPC or Content-Length framed JSON-RPC. `_END_OF_INPUT`
+    at the end of the stream."""
     while True:
         raw_line = stream.readline()
         if not raw_line:
-            return None, "jsonl"
+            return _END_OF_INPUT, "jsonl"
         line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else raw_line.strip()
         if not line:
             continue
         if line.lower().startswith("content-length:"):
             length = int(line.split(":", 1)[1].strip())
+            if length < 0:
+                raise ValueError(f"invalid Content-Length: {length}")
+            if length > _MAX_CONTENT_LENGTH:
+                raise ValueError(f"Content-Length {length} exceeds maximum allowed {_MAX_CONTENT_LENGTH} bytes")
             # Consume remaining headers until blank line.
             while True:
                 hdr = stream.readline()
@@ -914,7 +957,7 @@ def _read_framed_message(stream: Any) -> tuple[dict[str, Any] | None, str]:
         return json.loads(line), "jsonl"
 
 
-def _write_framed_message(stream: Any, payload: dict[str, Any], mode: str) -> None:
+def _write_framed_message(stream: Any, payload: Any, mode: str) -> None:
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if mode == "lsp":
         header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
@@ -938,9 +981,9 @@ def serve_stdio(server: OpenFleetMCPServer) -> int:
                 "jsonl",
             )
             continue
-        if msg is None:
+        if msg is _END_OF_INPUT:
             return 0
-        resp = server.handle_message(msg)
+        resp = handle_payload(server, msg)
         if resp is not None:
             _write_framed_message(out_stream, resp, mode)
 

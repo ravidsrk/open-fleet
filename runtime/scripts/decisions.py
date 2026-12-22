@@ -1057,6 +1057,8 @@ def cmd_append(args, net):
                 if fh.read(1) != b"\n":
                     head = "\n"
             fh.write((head + line + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())  # a crash right after the append must not lose it (#811 AR-80)
     except OSError as err:
         raise DecisionsError(f"{path} could not be appended: {err}") from err
     print(line)
@@ -1154,6 +1156,9 @@ def cmd_check(args, net):
             print(f"decisions: --since {since!r} is not a date (YYYY-MM-DD)", file=sys.stderr)
             return EXIT_CANNOT_RUN
         fence = _instant(since + "T00:00:00Z")
+        if fence == _UNDATED:  # #811 AR-78: `2026-13-45` is shaped like a date and is none
+            print(f"decisions: --since {since!r} is not a valid calendar date", file=sys.stderr)
+            return EXIT_CANNOT_RUN
     base_counts = _base_record_counts(args.file, base_ref) if base_ref else None
     checked, legacy = [], 0
     for pos, record in enumerate(records):
@@ -1365,6 +1370,13 @@ def build_parser():
     s.add_argument("--ts", default=None,
                    help="the exact ts the appended line will carry (default: now, UTC; "
                         "printed on stderr) — payload v3/v2 binds it")
+    # #811 AR-79: the three ledger options are also read after the subcommand, as the native
+    # engine reads them (`decisions.py append --file X ...`). Absent there, the value given
+    # before the subcommand (or its default) stands; given there, it wins.
+    for sp in sub.choices.values():
+        for flag in ("--file", "--doors", "--pin-ref"):
+            sp.add_argument(flag, default=argparse.SUPPRESS,
+                            help=f"as {flag} before the subcommand")
     return p
 
 
