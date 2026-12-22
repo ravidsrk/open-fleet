@@ -50,10 +50,10 @@ crates/
 cargo build --release -p of-cli        # target/release/open-fleet
 cargo test --workspace                 # Rust unit + integration tests
 cargo clippy --workspace --all-targets -- -D warnings
-python3 -I scripts/rust_floor_oracle.py          # 139 end-to-end floor_guard CLI tests
+python3 -I scripts/rust_floor_oracle.py          # 140 end-to-end floor_guard CLI tests
 python3 -I scripts/rust_egress_oracle.py         # 59 end-to-end egress CLI tests
 python3 -I scripts/rust_decisions_oracle.py      # 109 end-to-end decisions CLI tests
-python3 -I scripts/rust_diff_scope_oracle.py     # 65 end-to-end diff_scope CLI tests
+python3 -I scripts/rust_diff_scope_oracle.py     # 66 end-to-end diff_scope CLI tests
 python3 -I scripts/rust_quarantine_oracle.py     # 23 end-to-end quarantine CLI tests
 python3 -I scripts/rust_dispatch_sign_oracle.py  # 20 end-to-end dispatch-sign CLI tests
 python3 -I scripts/rust_inventory_oracle.py      # 55 end-to-end inventory CLI tests
@@ -79,9 +79,9 @@ stubs and fails on any test that is in neither list.
 
 | Wave | Native Crates | Replaces | Oracle Gate |
 |---|---|---|---|
-| **Wave 1 (landed)** | `of-common`, `of-floor`, `of-install`, `of-cli` | `floor_guard.py`, `open_fleet/setup.py`, thin launchers + release pipeline | `scripts/rust_floor_oracle.py` (139 tests) |
+| **Wave 1 (landed)** | `of-common`, `of-floor`, `of-install`, `of-cli` | `floor_guard.py`, `open_fleet/setup.py`, thin launchers + release pipeline | `scripts/rust_floor_oracle.py` (140 tests) |
 | **Wave 2A + 3 (landed)** | `of-ledgers`, `of-catalog`, `of-mcp` | `egress.py`, `decisions.py`, `open_fleet/catalog.py`, `open_fleet/mcp_server.py` | `scripts/rust_egress_oracle.py` (59), `scripts/rust_decisions_oracle.py` (109), `scripts/rust_product_oracle.py` |
-| **Wave 2B-1 (landed)** | `of-verify` (Part 1) | `diff_scope.py`, `quarantine_check.py`, `dispatch-sign.py`, `inventory.py`, `proof_status.py` | `rust_diff_scope_oracle.py` (65), `rust_quarantine_oracle.py` (23), `rust_dispatch_sign_oracle.py` (20), `rust_inventory_oracle.py` (55), `rust_proof_status_oracle.py` (7) |
+| **Wave 2B-1 (landed)** | `of-verify` (Part 1) | `diff_scope.py`, `quarantine_check.py`, `dispatch-sign.py`, `inventory.py`, `proof_status.py` | `rust_diff_scope_oracle.py` (66), `rust_quarantine_oracle.py` (23), `rust_dispatch_sign_oracle.py` (20), `rust_inventory_oracle.py` (55), `rust_proof_status_oracle.py` (7) |
 | **Wave 3B (landed)** | `of-verify`, `of-mcp`, `of-cli` | `preflight.py`, `chain_check.py`, `open_fleet/sessions.py`, `solo_review.py`, `ci_action.py`, `readiness.py` | `rust_preflight_oracle.py` (36), `rust_chain_check_oracle.py` (11), `rust_product_oracle.py` (15) |
 | **Wave 2B-2 (landed)** | `of-verify`, `of-ledgers`, `of-mcp` | `events.py`, `run_report.py`, `verify.py` (`_verify_sig.py`, `_verify_diff.py`) | `rust_events_oracle.py` (100), `rust_run_report_oracle.py` (85), `rust_verify_oracle.py` (49: VF-Bench + CLI) |
 | **Wave 1.5 (landed)** | `of-hook` | `runtime/scripts/deny-hook.sh` (6.8k LOC -> native pre-tool hook) | `scripts/rust_deny_hook_oracle.py` (370 tests across `test_deny_hook`, `test_deny_hook_multi_harness`, `test_deny_hook_conformance`, `test_trajectory_evals`) |
