@@ -39,7 +39,7 @@ from open_fleet.sessions import (
     start_session,
 )
 from open_fleet.setup import HOST_PROFILES, build_mcp_config, doctor, setup_host
-from open_fleet.solo_review import run_solo_review
+from open_fleet.solo_review import review_defaults, run_solo_review
 from open_fleet.state import read_decisions, read_workspace_status
 
 MAX_POST_BYTES = 16 * 1024
@@ -78,6 +78,7 @@ class MissionControlApp:
                     "catalog": catalog_overview(self.root),
                     "doctor": doctor(self.root),
                     "workspace": read_workspace_status(self.repo),
+                    "git": review_defaults(self.repo),
                     "one_way_doors": load_one_way_doors(self.root),
                     "mcp_tools": [{"name": t["name"], "description": t["description"]} for t in self.mcp.tool_definitions()],
                     "mcp_resources": self.mcp.resource_definitions(),
@@ -451,6 +452,15 @@ def make_handler(app: MissionControlApp) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Someone closed the tab or moved on before the answer was written. That is not a fault.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
 def create_server(
     *,
     root: Path | None = None,
@@ -459,9 +469,7 @@ def create_server(
     port: int = 8765,
 ) -> ThreadingHTTPServer:
     app = MissionControlApp(root=root, repo=repo)
-    server = ThreadingHTTPServer((host, port), make_handler(app))
-    server.daemon_threads = True
-    return server
+    return _Server((host, port), make_handler(app))
 
 
 def serve_ui(

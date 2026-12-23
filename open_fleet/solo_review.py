@@ -109,6 +109,29 @@ def _git_info(repo: Path, base: str) -> dict[str, Any]:
     }
 
 
+def review_defaults(repo: Path) -> dict[str, str]:
+    """The branch and commit checked out in ``repo``, and the base a review of it most likely wants.
+
+    Each is empty when git cannot say: outside a repository, or, for the branch, on a detached HEAD.
+    """
+    env = _git_env()
+
+    def ask(*args: str) -> str:
+        res = _run_proc(["git", "-C", str(repo), *args], cwd=repo, env=env, timeout=20)
+        return res["stdout"].strip() if res["ok"] else ""
+
+    base = ask("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if not base:  # no remote, or a clone that never recorded its default branch
+        usual = {"origin/main": "remotes", "origin/master": "remotes", "main": "heads", "master": "heads"}
+        known = ask("for-each-ref", "--format=%(refname:lstrip=2)", *(f"refs/{kind}/{ref}" for ref, kind in usual.items()))
+        base = next((ref for ref in usual if ref in known.splitlines()), "")
+    return {
+        "branch": ask("symbolic-ref", "--quiet", "--short", "HEAD"),
+        "head": ask("rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
+        "base": base,
+    }
+
+
 def _cross_model_reviewers(builder_harness: str = "") -> list[dict[str, str]]:
     """Suggest locally installed coding-agent CLIs from a different vendor than the builder."""
     builder = builder_harness.strip().lower()

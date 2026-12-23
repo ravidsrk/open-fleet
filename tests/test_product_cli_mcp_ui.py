@@ -39,6 +39,7 @@ def _load_open_fleet():
         "setup": importlib.import_module("open_fleet.setup"),
         "mcp": importlib.import_module("open_fleet.mcp_server"),
         "ui": importlib.import_module("open_fleet.ui_server"),
+        "sessions": importlib.import_module("open_fleet.sessions"),
         "cli": importlib.import_module("open_fleet.cli"),
     }
 
@@ -490,6 +491,52 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
                 self.assertEqual(rc, 0, out.getvalue())
                 self.assertTrue(out.getvalue().strip())
 
+    def _ui_page(self):
+        return (ROOT / "open_fleet" / "ui_assets" / "index.html").read_text(encoding="utf-8")
+
+    def test_ui_examples_lead_to_the_mission_they_hint_at(self):
+        """The home page offers goals to try. Each has to find its mission, whatever the catalog says today."""
+        html = self._ui_page()
+        examples = re.findall(r"'([^']+)'", re.search(r"const EXAMPLES = \[([^\]]*)\]", html).group(1))
+        placeholder = re.search(r'<textarea id="goal"[^>]* placeholder="([^"]+)"', html).group(1)
+        missions = ["clean-sweep", "speed-it", "review-it", "prove-it", "root-cause"]
+        for goal, mission in [*zip(examples, missions, strict=True), (placeholder, "clean-sweep")]:
+            with self.subTest(goal=goal):
+                routed = OF["catalog"].route_intent(goal, root=ROOT)
+                self.assertTrue(routed["above_floor"])
+                self.assertEqual(routed["recommended"]["mission"], mission)
+
+    def test_ui_asks_for_an_integration_branch_unless_the_mission_needs_none(self):
+        """None is needed when the engine runs the mission read-only and its protocol names no BASE."""
+        listed = re.search(r"const NO_BRANCH = \[([^\]]*)\]", self._ui_page()).group(1)
+        needs_none = [
+            mission for mission in OF["sessions"].READONLY_MISSIONS
+            if "--base <BASE>" not in (ROOT / "skills" / mission / "SKILL.md").read_text(encoding="utf-8")
+        ]
+        self.assertEqual(sorted(re.findall(r"'([^']+)'", listed)), sorted(needs_none))
+
+    def test_ui_page_is_self_contained_and_calls_only_what_both_engines_serve(self):
+        html = self._ui_page()
+        outside = r"""(?:src|href|action)\s*=\s*["'](?:https?:)?//|url\((?!["']?data:)|@import"""
+        self.assertEqual(re.findall(outside, html), [])
+        called = set(re.findall(r"""["'`](/api/[a-z0-9/-]+)""", html))
+        self.assertGreaterEqual(len(called), 15)
+        for engine in ("open_fleet/ui_server.py", "crates/of-cli/src/ui.rs"):
+            served = (ROOT / engine).read_text(encoding="utf-8")
+            self.assertEqual(sorted(path for path in called if path not in served), [], engine)
+
+    def test_ui_server_reports_faults_but_not_a_closed_tab(self):
+        server = OF["ui"].create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
+        self.addCleanup(server.server_close)
+        for error, reported in ((BrokenPipeError(), False), (ConnectionResetError(), False), (ValueError("boom"), True)):
+            err = io.StringIO()
+            with self.subTest(error=type(error).__name__), contextlib.redirect_stderr(err):
+                try:
+                    raise error
+                except Exception:
+                    server.handle_error(None, ("127.0.0.1", 0))
+                self.assertEqual("Traceback" in err.getvalue(), reported)
+
     def test_ui_http_server_serves_html_and_live_apis(self):
         server = OF["ui"].create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
         port = server.server_address[1]
@@ -507,6 +554,7 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
                 ov = json.loads(resp.read().decode("utf-8"))
                 self.assertGreaterEqual(ov["catalog"]["mission_count"], 22)
                 self.assertGreaterEqual(len(ov["mcp_tools"]), 12)
+                self.assertEqual(set(ov["git"]), {"branch", "head", "base"})
 
             with urlopen(f"{base}/api/setup/preview?host=codex&runtime=auto") as resp:
                 setup_data = json.loads(resp.read().decode("utf-8"))
