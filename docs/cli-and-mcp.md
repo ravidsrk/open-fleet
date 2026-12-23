@@ -72,7 +72,7 @@ open-fleet ui --port 8765
 | `open-fleet demo [--include-first-run] [--profile ro\|rw] [--json]` | Runs the negative-control head-to-head proof demo and optional standalone `posix` inert first-run witness. |
 | `open-fleet preflight ...` / `open-fleet verify ...` / `open-fleet floor ...` | Native Rust verification gates (and Python pass-through wrappers, which forward every argument after the verb, no `--` needed; the installed `open-fleet` script and `python3 -m open_fleet` hand these and the other native verbs to the native engine when one is found, through `OPEN_FLEET_BIN` or a build beside the package, unless `OPEN_FLEET_ENGINE=python`); `floor --sarif` / `--sarif-out`, `verify --auto-nc --test-cmd` and `init --floor-only` need an engine newer than 1.1.1 (not released yet: build from source): `floor` supports `--sarif` / `--sarif-out PATH` (SARIF 2.1.0 for GitHub Code Scanning), `verify` supports manifest-free `--auto-nc --base <ref> --test-cmd <cmd>` (auto-reverts changed production files to merge-base and rejects tautological tests; when there is nothing to revert, an empty diff, only docs, or only newly added files, it runs no control: it exits 0 but prints `SKIPPED (<reason>): no control was executed`, and `ci-check` reports verify status `skipped`, so a tautological test in a PR that only adds files is not caught; a `.txt` dependency or build manifest such as `requirements.txt` or `CMakeLists.txt` counts as production, not docs; `--base` is resolved by exact name only: a full commit id, a full `refs/...` name, else `refs/remotes/origin/<name>` and then the local `refs/heads/<name>`, so a tag or branch named `origin/main` cannot stand in for the remote branch), and `init --floor-only` wires only Claude `Stop`/`TaskCompleted` completion checks with zero skills installed. |
 | `open-fleet mcp [--repo DIR] [--print-config <host>]` | Starts the standards-compliant MCP JSON-RPC 2.0 stdio server, or prints the exact MCP registration config for your host. |
-| `open-fleet ui [--host 127.0.0.1] [--port 8765] [--repo DIR]` | Starts **open-fleet Mission Control**, a local web cockpit over the catalog, sessions, solo review, readiness workbench, and live fleet state. |
+| `open-fleet ui [--host 127.0.0.1] [--port 8765] [--repo DIR]` | Starts **open-fleet Mission Control**, a local web page that takes a goal to the right mission, tracks sessions and what waits on you, reviews your branch, and shows the evidence. |
 
 ---
 
@@ -128,14 +128,23 @@ Both servers (`open-fleet mcp` and the Python `python -m open_fleet.mcp_server` 
 
 ## Mission Control UI (`open-fleet ui`)
 
-Start locally with `open-fleet ui --port 8765` (binds to `127.0.0.1` by default for safety; pass `--host 0.0.0.0` only on trusted/proxied preview environments). Both the Python and the native server refuse a request whose `Host` is not a loopback name or the bound host on the bound port (403), and a `POST` without `Content-Type: application/json` (415), with a foreign `Origin` or a cross-site `Sec-Fetch-Site` (403), or without the per-process `X-Open-Fleet-Token` the served page carries in its `open-fleet-csrf` meta tag (403). It exposes six interactive tabs:
+Start locally with `open-fleet ui --port 8765` (binds to `127.0.0.1` by default for safety; pass `--host 0.0.0.0` only on trusted/proxied preview environments). Both the Python and the native server refuse a request whose `Host` is not a loopback name or the bound host on the bound port (403), and a `POST` without `Content-Type: application/json` (415), with a foreign `Origin` or a cross-site `Sec-Fetch-Site` (403), or without the per-process `X-Open-Fleet-Token` the served page carries in its `open-fleet-csrf` meta tag (403).
 
-1. **Control Room:** Live KPIs, Environment Doctor diagnostics, Proof Ladder, SQLite fleet state, Retained Run Archive, and Durable Decisions log.
-2. **Mission Router:** Natural-language goal router with quick presets, filterable catalog table, six-point identity inspector, and copy-ready prompts.
-3. **Sessions & Solo Review:** Live `<5K`-token progressive session stepper with one-way human gate approval controls, live solo-review `diff_scope` + `floor_guard` + build-blind packet generator, and copy-ready reusable PR GitHub Action workflow.
-4. **Verification Lab:** 1-click live Negative-Control proof (`selfscore.py` GREEN vs `verify.py` RED), zero-spend standalone `posix` first-run witness (`ro`/`rw`), interactive capability preflight tester, 5 pre-launch negative safety probes (`first_run.py probes`), and live `floor_guard.py` check.
-5. **Runtime & Readiness:** Live certification matrix across all orchestrator providers and locally detected coding-agent harnesses, 1-click `certification.py check`, and the honest Proof-Graduation Workbench.
-6. **Setup & MCP Studio:** Host + runtime config generator with live dry-run setup plan and full 19-tool MCP catalog.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/mission-control-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/mission-control-light.png">
+  <img src="assets/mission-control-light.png" alt="Mission Control over a sample repo. The top asks what you want done. Below it, the decisions waiting on you, each with one button, then the sessions under way, each drawn as a route with its gates.">
+</picture>
+
+It has five sections:
+
+1. **Launch** (`#/`): say what you want done. It names the mission that fits, checks that this machine can run it, and gives you the prompt for your agent or starts a tracked session. The same page lists what is waiting on you, what is under way, and every mission in the catalog.
+2. **Sessions** (`#/sessions`): the progressive `<5K`-token sessions and where each one stands, then the tasks, workers and merge queue from the runtime database. A session's own page is where you approve its scope, record a phase, hand it to an agent, and close it in a named end state.
+3. **Review** (`#/review`): compares the branch you have checked out with the one it will merge into. It says what the change touches, whether it weakens a check (`floor_guard`), and who has to look at it, and it writes the build-blind packet for that reviewer. The GitHub workflow that runs the same checks on every pull request is there too.
+4. **Evidence** (`#/evidence`): the retained runs and whether each one still binds, the decisions log, what every mission has proven and what it needs next, and four self-tests: the negative control, the first run, the pre-launch safety probes, and the certification record.
+5. **Setup** (`#/setup`): the machine check with a fix for each problem, the command and settings that connect your agent, how well each runtime is tested, and the 19 MCP tools.
+
+Every view has its own address after the `#`, so you can link to a goal, a mission, a session or a list, and Back returns to where you were. The page follows your system's light or dark setting until you choose one. It is one self-contained file, `open_fleet/ui_assets/index.html`, which both servers send unchanged apart from the token, and it loads nothing from the network.
 
 ---
 

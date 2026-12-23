@@ -28,7 +28,7 @@ use of_verify::sessions::{
     list_sessions, load_session, start_session, AdvanceSessionArgs, ApproveGateArgs,
     StartSessionArgs,
 };
-use of_verify::solo_review::{run_solo_review, SoloReviewArgs};
+use of_verify::solo_review::{review_defaults, run_solo_review, SoloReviewArgs};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
@@ -556,6 +556,7 @@ impl MissionControlApp {
                     "catalog": catalog_overview(&self.root),
                     "doctor": self.enriched_doctor_json(),
                     "workspace": self.workspace_status(),
+                    "git": review_defaults(&self.repo),
                     "one_way_doors": load_one_way_doors(&self.root),
                     "mcp_tools": tools,
                     "mcp_resources": self.mcp.resource_definitions(),
@@ -1759,6 +1760,10 @@ mod tests {
         // Workspace events/egress include exists boolean
         assert!(ov["workspace"]["events"]["exists"].is_boolean());
         assert!(ov["workspace"]["egress"]["exists"].is_boolean());
+        // What a review would compare, prefilled on the Review page
+        for field in ["branch", "head", "base"] {
+            assert!(ov["git"][field].is_string(), "git.{field}");
+        }
 
         let (st_doc, _, doc_bytes) = app.handle_get("/api/doctor", &HashMap::new());
         assert_eq!(st_doc, 200);
