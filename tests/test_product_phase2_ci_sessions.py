@@ -572,6 +572,22 @@ class TestSoloReviewHardenedGitAR17(unittest.TestCase):
             self.assertIn("auth_backdoor.py", res["blind_review_packet"])
             self.assertNotIn("README.txt", res["blind_review_packet"])
 
+    def test_review_defaults_name_the_branch_and_the_base_it_would_merge_into(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = self._repo(Path(tmp))
+            defaults = OF["solo_review"].review_defaults
+            _git(repo, "checkout", "-q", "-b", "feat/x")
+            self.assertEqual(defaults(repo), {"branch": "feat/x", "head": base_sha, "base": "main"})
+            # A remote's copy of the default branch wins over the local one.
+            _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+            self.assertEqual(defaults(repo)["base"], "origin/main")
+            # What the remote itself calls its default branch wins over a usual name.
+            _git(repo, "update-ref", "refs/remotes/origin/develop", base_sha)
+            _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+            _git(repo, "checkout", "-q", "--detach")
+            self.assertEqual(defaults(repo), {"branch": "", "head": base_sha, "base": "origin/develop"})
+            self.assertEqual(defaults(Path(tmp) / "nowhere"), {"branch": "", "head": "", "base": ""})
+
 
 class TestCIActionPythonFallbackRefusesNativeOnlyInputs(unittest.TestCase):
     """AR-12 (#811): without a native binary the Action runs ci_action.py, which has no auto-nc and
