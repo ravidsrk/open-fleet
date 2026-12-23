@@ -82,6 +82,14 @@ class TestProgressiveSessions(unittest.TestCase):
         for row in bench["missions"]:
             self.assertLess(row["max_phase_tokens"], 5000, row)
 
+    def test_benchmark_parses_the_catalog_once(self):
+        """Mission Control waits on this call. Looking the mission up again for each phase parsed the
+        whole catalog over a hundred times and took a second."""
+        again = AssertionError("the benchmark parsed the catalog again")
+        with mock.patch.object(OF["sessions"], "get_mission", side_effect=again):
+            bench = OF["sessions"].benchmark_progressive_savings(ROOT)
+        self.assertGreaterEqual(bench["mission_count"], 22)
+
     def test_session_lifecycle_enforces_receipts_human_gates_and_terminals(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdir = Path(tmp) / "sessions"
