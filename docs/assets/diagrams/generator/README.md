@@ -52,3 +52,10 @@ The rename to open-fleet (2026-10-23) edited the wordmark in the hero, social-pr
 negative-control and install-stack images (and their `-light` variants) the same way; inputs
 that are not 16:9 were padded to 16:9 for the edit and cropped back, and only the renamed
 region was composited into the full-resolution render, so every other pixel is the original.
+
+`replace_corner_whales.js` takes ids, so one render can be redone alone
+(`node docs/assets/diagrams/generator/replace_corner_whales.js you-say merge-train-light`). It fits the
+background to what surrounds the corner. Until 2026-12-23 it filled a fixed patch with the colour of one
+sampled pixel, which left a visible square where that pixel lay on a line, and bits of the old picture
+where that was larger than the patch. Thirteen renders were redone that day. In `three-layers` and
+`three-layers-light` the patch had cut off the bracket, and its right end was redrawn from its left one.
