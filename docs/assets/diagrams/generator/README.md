@@ -1,9 +1,10 @@
 # Image generator
 
-Source of every image under `docs/assets/` — the hero banners, the social preview, the concept
-diagrams, the README and deep-dive visuals, and one developer-contract card per mission, each
-diagram in a dark and a light variant. The prompts are the diagram source the same way the
-mermaid blocks in the README are: edit the prompt, rerun, review the render.
+Source of every image under `docs/assets/` except the two Mission Control screenshots — the hero
+banners, the social preview, the concept diagrams, the README and deep-dive visuals, and one
+developer-contract card per mission, each diagram in a dark and a light variant. The prompts are
+the diagram source the same way the mermaid blocks in the README are: edit the prompt, rerun,
+review the render.
 
 ```bash
 npm --prefix docs/assets/diagrams/generator install                                       # one-time sharp setup for SVG renderers
@@ -59,3 +60,7 @@ background to what surrounds the corner. Until 2026-12-23 it filled a fixed patc
 sampled pixel, which left a visible square where that pixel lay on a line, and bits of the old picture
 where that was larger than the patch. Thirteen renders were redone that day. In `three-layers` and
 `three-layers-light` the patch had cut off the bracket, and its right end was redrawn from its left one.
+
+`docs/assets/mission-control-light.png` and `mission-control-dark.png` are not renders. They are
+screenshots of the first page of `open-fleet ui` over a sample repo, 1280 wide at double resolution,
+to be taken again when that page changes.

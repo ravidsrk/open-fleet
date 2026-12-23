@@ -61,7 +61,7 @@ flowchart TB
   subgraph ProductShell["Product Shell (open_fleet/ · Python 3.11+ stdlib only)"]
     CLI["Unified CLI<br/>open-fleet doctor | setup | missions | route | session | solo-review | ci-check | readiness | ui"]
     MCP["MCP Server (stdio JSON-RPC 2.0)<br/>19 Tools · 10 Resources · Mission Prompts"]
-    UI["Mission Control Web UI<br/>Control Room · Router · Sessions & Solo Review · Verify Lab · Readiness · Setup"]
+    UI["Mission Control Web UI<br/>Launch · Sessions · Review · Evidence · Setup"]
   end
 
   subgraph CatalogKernel["Verified Core Kernel (strict 3-layer separation preserved)"]
