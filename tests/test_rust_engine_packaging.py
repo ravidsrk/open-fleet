@@ -648,6 +648,26 @@ class TheDownloadChecksumIsEnforcedAR66(unittest.TestCase):
         js = (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8")
         self.assertTrue("if (!expected || expected !== actual) {" in js, "the digest comparison is gone")
 
+    def test_the_npm_wrapper_does_not_turn_a_killed_engine_into_a_verdict(self):
+        """AR-91 (#811): an engine that a signal ended exited 1 through the wrapper, a failed check."""
+        node = shutil.which("node")
+        pkg = self.tmp / "pkg-signal" / "cli"
+        (pkg / "bin").mkdir(parents=True)
+        for rel in ("bin/open-fleet.js", "package.json"):
+            shutil.copy2(ROOT / "cli" / rel, pkg / rel)
+        for script, want in ((("exit 1", 1), ("exit 2", 2), ("kill -9 $$", 2), ("kill -15 $$", 2)) if node else ()):
+            with self.subTest(engine=script):
+                binary, label = f"#!/bin/sh\n{script}\n".encode(), re.sub(r"\W+", "-", script)
+                r = self.run_tool([node, "-r", str(self.tmp / "https-shim.js"),
+                                   str(pkg / "bin" / "open-fleet.js"), "doctor"],
+                                  self.release(f"npm-{label}", binary,
+                                               f"{hashlib.sha256(binary).hexdigest()}  {self.asset}\n"),
+                                  OPEN_FLEET_CACHE_DIR=str(self.tmp / f"npm-cache-{label}"))
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                self.assertEqual("before it finished" in r.stderr, "kill" in script, r.stderr)
+        # Without Node.js on the host only the next-strongest fact holds: no default to 1.
+        self.assertNotIn("? 1", (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8"))
+
     ACTION_TOOLS = ("bash", "sh", "uname", "mktemp", "chmod", "mv", "grep", "tr", "sed", "cat", "dirname",
                     "pwd", "cp", "rm", "env", "awk", "printf", "true", "false", "ls")
 

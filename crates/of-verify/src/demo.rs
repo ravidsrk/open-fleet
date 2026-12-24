@@ -215,7 +215,7 @@ pub fn run_negative_control_demo() -> Value {
 
     let (vf_rc, vf_stdout, vf_stderr) = match verify_out {
         Ok(out) => (
-            out.status.code().unwrap_or(1),
+            of_common::gitexec::exit_code(&out.status),
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         ),

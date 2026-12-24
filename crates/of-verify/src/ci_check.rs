@@ -516,7 +516,7 @@ fn run_verify_child(cmd: &mut Command, timeout: Duration) -> std::io::Result<(i3
         String::from_utf8_lossy(&err)
     );
     Ok(match status {
-        Some(st) => (st.code().unwrap_or(1), text.trim().to_string()),
+        Some(st) => (of_common::gitexec::exit_code(&st), text.trim().to_string()),
         None => (
             124,
             format!("{}\ntimed out after {}s", text.trim(), timeout.as_secs())

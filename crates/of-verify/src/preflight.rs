@@ -2,7 +2,7 @@
 //! hard fail-closed preflight invariants for autonomous fleet runs (#558, #586, M-5).
 
 use crate::quarantine::{load_quarantine, mission_view, violations};
-use of_common::gitexec::{custody_env, git_binary};
+use of_common::gitexec::{custody_env, exit_code, git_binary};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -632,7 +632,7 @@ fn run_cmd_timeout(
                 format!("`{}` timed out after {timeout_secs}s", all.join(" ")),
             )
         }
-        Some(st) => (Some(st.code().unwrap_or(1)), stdout, stderr),
+        Some(st) => (Some(exit_code(&st)), stdout, stderr),
     }
 }
 

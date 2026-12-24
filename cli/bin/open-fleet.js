@@ -192,7 +192,12 @@ function runBinary(binPath, args) {
     process.stderr.write(`open-fleet: failed to exec ${binPath}: ${res.error.message}\n`);
     process.exit(2);
   }
-  process.exit(res.status === null ? 1 : res.status);
+  if (res.status === null) {
+    // Ended by a signal: it reached no verdict, and 1 would name one (AR-91, #811).
+    process.stderr.write(`open-fleet: ${binPath} was ended by ${res.signal} before it finished\n`);
+    process.exit(2);
+  }
+  process.exit(res.status);
 }
 
 async function main() {

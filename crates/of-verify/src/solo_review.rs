@@ -5,7 +5,7 @@ use crate::ci_check::verify_child_timeout;
 use crate::diff_scope::{scope_range_to_json, scope_to_json};
 use crate::verify::authority::{run_bounded, strip_windows_verbatim_prefix};
 use chrono::Utc;
-use of_common::gitexec::{base_commit, driver_blanks, run_git_repo};
+use of_common::gitexec::{base_commit, driver_blanks, exit_code, run_git_repo};
 use of_floor::{evaluate as eval_floor, FloorConfig};
 use of_install::{which, HARNESS_PROFILES};
 use serde_json::{json, Value};
@@ -667,7 +667,7 @@ pub fn run_solo_review(args: &SoloReviewArgs) -> Result<Value, String> {
             .env("OPEN_FLEET_ROOT", &args.root);
         verify_result = match run_bounded(&mut cmd, None, timeout) {
             Ok((Some(status), stdout, stderr)) => {
-                let code = status.code().unwrap_or(1);
+                let code = exit_code(&status);
                 verify_ok = code == 0;
                 json!({
                     "ok": verify_ok,
