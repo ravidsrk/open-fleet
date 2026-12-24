@@ -2094,7 +2094,7 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let mut rnd = [0u8; 6];
-            getrandom::getrandom(&mut rnd).expect("rnd");
+            getrandom::fill(&mut rnd).expect("rnd");
             let p = std::env::temp_dir().join(format!("of-set-{tag}-{}", hex::encode(rnd)));
             fs::create_dir_all(&p).expect("mkdir");
             Self(fs::canonicalize(&p).unwrap_or(p))

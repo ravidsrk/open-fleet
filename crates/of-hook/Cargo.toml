@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-getrandom = "0.2"
+getrandom = "0.4"
 hex.workspace = true
 of-common.workspace = true
 of-install.workspace = true

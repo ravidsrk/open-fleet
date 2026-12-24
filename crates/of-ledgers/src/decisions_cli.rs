@@ -1413,7 +1413,7 @@ pub fn cmd_grant_keygen(out_raw: &Path, in_repo_ok: bool) -> i32 {
         return EXIT_VIOLATION;
     }
     let mut seed = [0u8; 32];
-    if let Err(err) = getrandom::getrandom(&mut seed) {
+    if let Err(err) = getrandom::fill(&mut seed) {
         eprintln!("decisions: could not run: random seed generation failed: {err}");
         return EXIT_CANNOT_RUN;
     }

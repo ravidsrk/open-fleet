@@ -5469,7 +5469,7 @@ mod tests {
     fn temp_events_dir(label: &str) -> PathBuf {
         let mut p = env::temp_dir();
         let mut rand_bytes = [0u8; 6];
-        let _ = getrandom::getrandom(&mut rand_bytes);
+        let _ = getrandom::fill(&mut rand_bytes);
         p.push(format!(
             "of-events-test-{label}-{}-{}",
             std::process::id(),

@@ -243,7 +243,7 @@ fn unix_timestamp() -> f64 {
 
 fn random_id(prefix: &str) -> Result<String, String> {
     let mut bytes = [0u8; 6];
-    getrandom::getrandom(&mut bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("getrandom failed: {e}"))?;
     Ok(format!("{prefix}_{}", hex::encode(bytes)))
 }
 
@@ -971,7 +971,7 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let mut rnd = [0u8; 6];
-            getrandom::getrandom(&mut rnd).expect("rnd");
+            getrandom::fill(&mut rnd).expect("rnd");
             let p = std::env::temp_dir().join(format!("of-tdb-{tag}-{}", hex::encode(rnd)));
             fs::create_dir_all(&p).expect("mkdir");
             Self(fs::canonicalize(&p).unwrap_or(p))
