@@ -3741,9 +3741,8 @@ fn cmd_ingest_state(log: Option<&Path>, args: &IngestDbArgs) -> Result<i32, Even
             .map_err(db_err)?;
         let cols: HashMap<String, usize> = stmt
             .column_names()
-            .iter()
             .enumerate()
-            .map(|(i, n)| ((*n).to_string(), i))
+            .map(|(i, n)| (n.to_string(), i))
             .collect();
         let idx = |name: &str| -> Result<usize, rusqlite::Error> {
             cols.get(name)
