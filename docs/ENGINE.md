@@ -51,6 +51,10 @@ one is refused (`rust-version` in `Cargo.toml`). The Rust project fixes only its
 nothing here proposes the bump: whoever cuts an engine release raises the pin first, in a pull request
 of its own.
 
+`deny.toml` says which licences, sources and version ranges a dependency may have, and CI's `deny` job
+enforces it. The same job reports known vulnerabilities and withdrawn versions without failing: a new
+advisory must not block an unrelated change, so read that step before a release.
+
 ```bash
 cargo build --release -p of-cli        # target/release/open-fleet
 cargo test --workspace                 # Rust unit + integration tests
