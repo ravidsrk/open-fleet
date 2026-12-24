@@ -66,9 +66,18 @@ def plan(jobs, suite=True, ruff=None):
     return steps
 
 
+def root_notice():
+    """What to know before reading a red run made as root, or None for any other user."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    return ("note: running as root. Some tests rely on the system refusing their user something, and "
+            "fail here though the code is right; CI runs them as an ordinary user.")
+
+
 def run_steps(steps, cwd=ROOT, out=sys.stdout):
     """Run every non-skipped step in parallel. Returns [(name, status, seconds, log_tail)],
-    status one of PASS / FAIL / SKIPPED, in the order given."""
+    status one of PASS / FAIL / SKIPPED, in the order given. A failed step's log that is longer
+    than the tail is kept, and the tail names the file."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     started = {}
     done = {}
@@ -93,9 +102,15 @@ def run_steps(steps, cwd=ROOT, out=sys.stdout):
                         continue
                     seconds = time.monotonic() - t0
                     log.seek(0)
-                    tail = "".join(log.readlines()[-TAIL_LINES:])
+                    lines = log.readlines()
+                    tail = "".join(lines[-TAIL_LINES:])
                     log.close()
                     status = "PASS" if rc == 0 else "FAIL"
+                    if rc != 0 and len(lines) > TAIL_LINES:
+                        fd, kept = tempfile.mkstemp(prefix="open-fleet-check-", suffix=".log")
+                        with open(fd, "w", encoding="utf-8", errors="replace") as full:
+                            full.writelines(lines)
+                        tail = tail.rstrip("\n") + f"\n(all {len(lines)} lines: {kept})\n"
                     print(f"{status:7} {steps[idx][0]} ({seconds:.0f}s)", file=out, flush=True)
                     done[idx] = (status, seconds, tail)
                     del pending[idx]
@@ -158,6 +173,8 @@ def main(argv=None):
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _terminate)
+    if root_notice():
+        print(root_notice(), flush=True)
     results = run_steps(steps)
     rc = report(results, args.strict)
     print(f"check: {time.monotonic() - t0:.0f}s wall", flush=True)

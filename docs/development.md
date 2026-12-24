@@ -109,7 +109,9 @@ python3 -m unittest tests.test_docs_navigation tests.test_wire_docs tests.test_r
 Then run the validator and **full suite before committing**, as required by
 [AGENTS.md](../AGENTS.md). A focused pass does not replace the full check.
 
-The suite runs on Linux and macOS. Tests that start real workers (tmux included, when it is
+The suite runs on Linux and macOS, as an ordinary user: as root, tests that rely on the system
+refusing them something fail although the code is right. It needs `git` and `ssh-keygen`, and an
+init that reaps orphaned processes (in a container: `docker run --init`). Tests that start real workers (tmux included, when it is
 installed) launch a fake agent from a temporary `bin` and put a tripwire ahead of every real
 harness on `PATH`, so a test never starts your installed `claude` or other agent CLI.
 

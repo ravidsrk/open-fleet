@@ -707,6 +707,25 @@ class LocalCheckCommand(unittest.TestCase):
         self.assertIn("the cause", out.getvalue(), "a red step must show its own output")
         self.assertIn("check: RED", out.getvalue())
 
+    def test_a_red_step_with_a_long_log_keeps_all_of_it(self):
+        """AR-102 (#811): the log went with its temporary directory, all but the last 60 lines."""
+        loud = "import sys; print(*(f'line {n} of 200' for n in range(1, 201)), sep='\\n'); sys.exit(%d)"
+        out = io.StringIO()
+        steps = [(str(rc), [sys.executable, "-c", loud % rc]) for rc in (1, 0)]
+        self.check.report(self.check.run_steps(steps, out=out), strict=False, out=out)
+        kept = [Path(p) for p in re.findall(r"\(all 200 lines: (.+)\)", out.getvalue())]
+        for path in kept:
+            self.addCleanup(path.unlink)
+        self.assertEqual(len(kept), 1, "one file, for the red step only")
+        self.assertNotIn("line 1 of 200\n", out.getvalue())
+        self.assertEqual(len(kept[0].read_text(encoding="utf-8").splitlines()), 200)
+        self.assertTrue(kept[0].read_text(encoding="utf-8").startswith("line 1 of 200\n"))
+
+    def test_a_run_as_root_says_what_root_breaks(self):
+        for uid, said in ((0, True), (1000, False)):
+            with self.subTest(uid=uid), mock.patch.object(self.check.os, "geteuid", return_value=uid, create=True):
+                self.assertEqual("running as root" in (self.check.root_notice() or ""), said)
+
     def test_each_step_is_timed_when_it_finishes_not_when_its_turn_comes(self):
         slow = [sys.executable, "-c", "import time; time.sleep(1.5)"]
         fast = [sys.executable, "-c", "pass"]
