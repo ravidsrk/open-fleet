@@ -259,5 +259,117 @@ class TheSelfCheckFailsOnEveryContradiction(unittest.TestCase):
         self.assertEqual(report["starts"]["FixtureStarts.test_reads_the_fixture_answer"], 2)
 
 
+
+class AOneSidedTestThatReadsAnotherTestsRun(unittest.TestCase):
+    """A ONE_SIDED test that makes no engine start of its own is a problem, unless a READS_RUN_OF
+    entry names the test whose engine run it reads, and that test is run in the same suite, is
+    not BINARY_INDEPENDENT and starts the engine itself in the oracle's order (#811 AR-132,
+    the corpus time-budget check)."""
+
+    class Shared(unittest.TestCase):
+        binary = None
+        state = {}
+
+        def _shared(self):
+            if not self.state:
+                self.state["answer"] = subprocess.run([str(self.binary)], capture_output=True, text=True)
+            return self.state
+
+        def test_a_makes_the_run(self):
+            self.assertEqual(self._shared()["answer"].returncode, 0)
+
+        def test_b_reads_the_run(self):
+            self.assertNotIn("forbidden", self._shared()["answer"].stdout)
+
+        def test_c_in_process(self):
+            self.assertTrue(True)
+
+        def test_d_after_the_run(self):
+            self.assertEqual(self._shared()["answer"].returncode, 0)
+
+    READER = "Shared.test_b_reads_the_run"
+    ONE_WAY = {READER: "one-way check on the class's one shared engine run, made by another test"}
+    IN_PROCESS = {"Shared.test_c_in_process": "asserts in process and never starts the engine"}
+
+    def setUp(self):
+        self.helper = _load(ROOT / "scripts" / "_rust_oracle.py", "_rust_oracle_reads_run_of")
+        self.module = types.ModuleType("synthetic_reads_run_of")
+        self.module.Shared = self.Shared
+
+    def check(self, *, skip=(), **declared):
+        def build(binary, suite, args):
+            self.Shared.binary = binary
+            self.Shared.state.clear()
+            return self.helper.add_module_tests(suite, self.module, pattern=args.pattern,
+                                                skip_methods=skip, **declared)
+        report = self.helper.self_check(build, argparse.Namespace(pattern=None))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = self.helper.run_oracle("reads_run_of_oracle", "desc", build, ["--self-check"])
+        return report, rc, buf.getvalue()
+
+    def test_a_zero_start_one_sided_test_with_no_entry_is_a_problem(self):
+        report, rc, out = self.check(one_sided=self.ONE_WAY, binary_independent=self.IN_PROCESS)
+        self.assertEqual(report["starts"][self.READER], 0)
+        self.assertEqual(report["problems"], [("one-sided-never-starts", self.READER)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"never starts the engine: {self.READER}: declared in ONE_SIDED", out)
+
+    def test_a_valid_entry_is_accepted(self):
+        report, rc, out = self.check(one_sided=self.ONE_WAY, binary_independent=self.IN_PROCESS,
+                                     reads_run_of={self.READER: "Shared.test_a_makes_the_run"})
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(report["passing"], [self.READER])
+        self.assertEqual(report["starts"]["Shared.test_a_makes_the_run"], 2)
+        self.assertEqual(rc, 0, out)
+
+    def test_an_entry_naming_a_test_not_run_binary_independent_or_startless_is_a_problem(self):
+        cases = (
+            ("reads-run-of-not-selected", "Shared.test_a_makes_the_run", ("Shared.test_a_makes_the_run",),
+             "which this oracle does not run"),
+            ("reads-run-of-not-selected", "Shared.test_gone_away", (), "which this oracle does not run"),
+            ("reads-run-of-binary-independent", "Shared.test_c_in_process", (),
+             "which is declared BINARY_INDEPENDENT"),
+            ("reads-run-of-no-start", "Shared.test_d_after_the_run", (),
+             "which starts the engine 0 times in the oracle's order"),
+        )
+        for kind, payer, skip, words in cases:
+            with self.subTest(kind=kind, payer=payer):
+                report, rc, out = self.check(one_sided=self.ONE_WAY, binary_independent=self.IN_PROCESS,
+                                             reads_run_of={self.READER: payer}, skip=skip)
+                self.assertIn((kind, self.READER), report["problems"])
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"reads the run of: {self.READER}: READS_RUN_OF", out)
+                self.assertIn(payer, out)
+                self.assertIn(words, out)
+
+    def test_an_entry_for_a_test_that_is_not_one_sided_is_a_problem(self):
+        report, rc, out = self.check(one_sided={}, binary_independent=self.IN_PROCESS,
+                                     reads_run_of={self.READER: "Shared.test_a_makes_the_run"})
+        self.assertIn(("reads-run-of-not-one-sided", self.READER), report["problems"])
+        self.assertEqual(rc, 1, out)
+
+
+class TheCorpusTimeBudgetCheckRunsAgainstTheEngine(unittest.TestCase):
+    """`TestBoundedCorpus.test_the_bounded_corpus_fits_its_time_budget` asserts the wall time of
+    the bounded corpus run through the engine: an engine that is too slow fails it, so the
+    conformance oracle runs it (ONE_SIDED, with the test that makes the run named)."""
+
+    QUAL = "TestBoundedCorpus.test_the_bounded_corpus_fits_its_time_budget"
+
+    def setUp(self):
+        self.addCleanup(setattr, subprocess, "run", subprocess.run)
+
+    def test_the_conformance_oracle_runs_it(self):
+        oracle = _load(ROOT / "scripts" / "rust_deny_hook_oracle.py", "rust_deny_hook_oracle_budget")
+        suite = unittest.TestSuite()
+        oracle._build_suite(Path("open-fleet"), suite, argparse.Namespace(suite=["conformance"],
+                                                                          pattern=None))
+        run = {".".join(t.id().split(".")[-2:]) for t in oracle._oracle._flatten(suite)}
+        self.assertIn(self.QUAL, run)
+        self.assertNotIn(self.QUAL, oracle.BINARY_INDEPENDENT)
+        self.assertIn(self.QUAL, oracle.ONE_SIDED)
+
+
 if __name__ == "__main__":
     unittest.main()
