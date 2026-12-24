@@ -78,7 +78,7 @@ jobs:
           python3 -I scripts/verify_wheel.py --out-dir "$RUNNER_TEMP/pypi-dist"
           (cd "$RUNNER_TEMP/pypi-dist" && sha256sum open_fleet-*.whl > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - name: Upload verified wheel and checksums artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: open-fleet-wheel-${{ steps.tag.outputs.tag }}
           path: ${{ runner.temp }}/pypi-dist/
