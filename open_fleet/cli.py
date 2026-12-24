@@ -16,7 +16,7 @@ from open_fleet.catalog import (
     list_missions,
     route_intent,
 )
-from open_fleet.ci_action import render_step_summary, render_workflow_snippet, run_ci_verify
+from open_fleet.ci_action import ci_exit_code, refuse, render_step_summary, render_workflow_snippet, run_ci_verify
 from open_fleet.mcp_server import (
     OpenFleetMCPServer,
     run_inert_first_run,
@@ -368,27 +368,30 @@ def _cmd_ci_check(args: argparse.Namespace, root: Path) -> int:
         print(render_workflow_snippet(base_branch=args.workflow_base, include_manifest=args.with_manifest_example), end="")
         return 0
     repo = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
-    res = run_ci_verify(
-        base=args.base,
-        root=root,
-        repo=repo,
-        run_floor_guard=not args.skip_floor,
-        run_diff_scope=not args.skip_scope,
-        strict_scope=args.strict_scope,
-        fail_on_risk_lenses=args.fail_on_risk_lenses,
-        manifest=args.manifest or "",
-        contract_source=args.contract_source or "",
-        contract_digest=args.contract_digest or "",
-        execute_nc=args.execute_nc,
-        nc_command=args.nc_command or "",
-        allow_static_nc=args.allow_static_nc,
-        no_gh=args.no_gh,
-    )
+    try:
+        res = run_ci_verify(
+            base=args.base,
+            root=root,
+            repo=repo,
+            run_floor_guard=not args.skip_floor,
+            run_diff_scope=not args.skip_scope,
+            strict_scope=args.strict_scope,
+            fail_on_risk_lenses=args.fail_on_risk_lenses,
+            manifest=args.manifest or "",
+            contract_source=args.contract_source or "",
+            contract_digest=args.contract_digest or "",
+            execute_nc=args.execute_nc,
+            nc_command=args.nc_command or "",
+            allow_static_nc=args.allow_static_nc,
+            no_gh=args.no_gh,
+        )
+    except ValueError as err:
+        return refuse(err, as_json=args.json)
     if args.json:
         _print_json(res)
     else:
         print(render_step_summary(res))
-    return 0 if res["ok"] else 1
+    return ci_exit_code(res)
 
 
 def _cmd_readiness(args: argparse.Namespace, root: Path) -> int:

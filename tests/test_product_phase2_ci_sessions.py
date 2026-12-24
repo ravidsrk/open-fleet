@@ -524,6 +524,64 @@ class TestSoloReviewAndCIAction(unittest.TestCase):
             self.assertIn("execute-nc", snippet)
 
 
+class TestCiCheckExitCodes(unittest.TestCase):
+    """AR-84 (#811): `ci-check --execute-nc --nc-command …` without a manifest said PASS and ran no
+    control, and a base no check could resolve exited 1, the status of a failed check."""
+
+    def _run(self, repo, *argv):
+        with open(os.devnull, encoding="utf-8") as devnull:
+            return subprocess.run([sys.executable, "-m", "open_fleet", "--root", str(ROOT), "ci-check",
+                                   "--repo", str(repo), *argv], cwd=str(ROOT), stdin=devnull,
+                                  env={k: v for k, v in os.environ.items()
+                                       if k not in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")},
+                                  capture_output=True, text=True, timeout=120)
+
+    def test_each_outcome_has_its_own_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "change")
+            clean = self._run(repo, "--base", base_sha)
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            for argv, says in ((("--execute-nc",), "--execute-nc needs --manifest"),
+                               (("--nc-command", "true"), "--nc-command needs --manifest"),
+                               (("--execute-nc", "--nc-command", "true", "--json"),
+                                "--execute-nc and --nc-command need --manifest")):
+                with self.subTest(argv=argv):
+                    r = self._run(repo, "--base", base_sha, *argv)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(says, json.loads(r.stdout)["error"] if "--json" in argv else r.stderr)
+            for argv in ((), ("--skip-floor",), ("--skip-scope",)):
+                with self.subTest(unresolvable_base=argv):
+                    r = self._run(repo, "--base", "origin/nope", *argv)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertNotIn("PASS", r.stdout)
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b  # no" + "qa\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "a suppression")
+            self.assertEqual(self._run(repo, "--base", base_sha).returncode, 1)
+
+    def test_a_leg_without_a_verdict_outranks_a_failed_one(self):
+        code = OF["ci_action"].ci_exit_code
+        ran = {"ok": True, "could_not_run": False}
+        failed, stuck = {"ok": False, "could_not_run": False}, {"ok": False, "could_not_run": True}
+        for legs, want in (((ran, ran, {"skipped": True, "ok": True}), 0), ((failed, ran, ran), 1),
+                           ((ran, stuck, ran), 2), ((failed, ran, stuck), 2)):
+            with self.subTest(legs=legs):
+                result = dict(zip(("floor_guard", "diff_scope", "verify"), legs, strict=True),
+                              ok=all(leg["ok"] for leg in legs))
+                self.assertEqual(code(result), want)
+
+    def test_the_verifiers_own_exit_codes_are_read_as_it_means_them(self):
+        """verify.py exits 2 for a unit that is NOT done, 1 for a call it could not read."""
+        for returncode, want in ((0, 0), (2, 1), (1, 2), (124, 2), (127, 2), (-9, 2)):
+            with self.subTest(verify=returncode), mock.patch.object(
+                    OF["ci_action"], "_run_script",
+                    lambda *a, rc=returncode, **k: {"ok": rc == 0, "returncode": rc, "stdout": "", "stderr": ""}):
+                res = OF["ci_action"].run_ci_verify(base="HEAD", root=ROOT, repo=ROOT, run_floor_guard=False,
+                                                    run_diff_scope=False, manifest="unit.json")
+                self.assertEqual(OF["ci_action"].ci_exit_code(res), want)
+
+
 class TestSoloReviewHardenedGitAR17(unittest.TestCase):
     """Solo review refuses an option-shaped base and ignores replace refs (AR-17)."""
 
