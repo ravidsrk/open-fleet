@@ -84,7 +84,7 @@ services:
       - "127.0.0.1:3000:3000"
 
   loki:
-    image: grafana/loki:3.1.0@sha256:d947e68a84d9e44915dfa08c3bec27e2124efd5ba6c83443eb53578101ec69e3
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
     volumes:
       - ./observability/loki-config.yml:/etc/loki/config.yml:ro
       - loki-data:/loki
