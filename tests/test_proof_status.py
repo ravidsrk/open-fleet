@@ -66,6 +66,15 @@ class ProofStatus(unittest.TestCase):
         self.assertEqual(sorted(r["dir"] for r in self.records),
                          ["alpha-doc", "beta-good", "gamma-bad"])
 
+    def test_ac1_evidence_resolution_through_the_command_line(self):
+        """#811 CT-21: the case below, on whichever engine answers the command."""
+        code, out = self._report("--json")
+        by = {r["name"]: r for r in json.loads(out)}
+        self.assertEqual(code, 0)
+        self.assertIs(by["beta-good"]["evidence_resolves"], True)
+        self.assertIs(by["gamma-bad"]["evidence_resolves"], False)
+        self.assertIsNone(by["alpha-doc"]["proof_evidence"])
+
     def test_ac1_evidence_resolution(self):
         by = {r["dir"]: r for r in self.records}
         self.assertTrue(by["beta-good"]["evidence_resolves"])

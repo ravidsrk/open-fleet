@@ -291,24 +291,24 @@ def stub_survivors(build_suite, args):
 # never start the engine) are not.
 MIN_SELECTED = {
     "rust_chain_check_oracle": 11,
-    "rust_decisions_oracle": 109,
+    "rust_decisions_oracle": 112,
     "rust_deny_hook_oracle": 381,
     "rust_deny_hook_oracle:conformance": 24,
     "rust_deny_hook_oracle:deny_hook": 272,
     "rust_deny_hook_oracle:multi": 52,
     "rust_deny_hook_oracle:trajectory": 33,
     "rust_diff_scope_oracle": 66,
-    "rust_dispatch_sign_oracle": 20,
-    "rust_egress_oracle": 59,
+    "rust_dispatch_sign_oracle": 22,
+    "rust_egress_oracle": 60,
     "rust_events_oracle": 100,
-    "rust_floor_oracle": 140,
+    "rust_floor_oracle": 153,
     "rust_inventory_oracle": 55,
     "rust_preflight_oracle": 36,
     "rust_product_oracle": 15,
-    "rust_proof_status_oracle": 7,
-    "rust_quarantine_oracle": 23,
+    "rust_proof_status_oracle": 8,
+    "rust_quarantine_oracle": 25,
     "rust_run_report_oracle": 85,
-    "rust_verify_oracle": 49,
+    "rust_verify_oracle": 55,
 }
 
 

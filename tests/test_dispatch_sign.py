@@ -246,6 +246,24 @@ class TranscriptSigning(unittest.TestCase):
                          {"unit", "manifest", "manifest_sha256", "args", "fatal", "notes",
                           "exit", "toolchain", "timestamp"})
 
+    def test_a_reordered_verdict_with_an_extra_key_gets_the_same_signature(self):
+        """#811 CT-21: the case above through the command line. The key's signature is deterministic,
+        so equal signatures mean equal signed bytes."""
+        with tempfile.TemporaryDirectory() as d:
+            key, transcript = Path(d) / "dispatch-key", Path(d) / "verdict.json"
+            self.assertEqual(_gen_key(key)[0], 0)
+            signed = []
+            for record in (self._RECORD, dict(reversed(list(self._RECORD.items())), extra="ignored"),
+                           {**self._RECORD, "unit": "u2"}):
+                transcript.write_text(json.dumps(record), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = dispatch_sign.main(["sign-transcript", "--key", str(key), "--transcript", str(transcript)])
+                self.assertEqual(rc, 0)
+                signed.append(json.loads(out.getvalue()))
+        self.assertEqual(signed[0], signed[1])
+        self.assertNotIn("extra", signed[1]["record"])
+        self.assertNotEqual(signed[0]["sig_b64"], signed[2]["sig_b64"])
+
     def test_sign_transcript_cli_wraps_the_verdict_in_a_verifying_envelope(self):
         with tempfile.TemporaryDirectory() as d:
             key = Path(d) / "dispatch-key"

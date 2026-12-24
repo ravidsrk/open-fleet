@@ -2082,6 +2082,114 @@ class TestImperativeSkipsSection5(FloorGuardBase):
             err, r"\[test-made-easier\] tests/test_thing\.py:1 \(renamed-out-of-discovery\)")
 
 
+class TestTheSameChangeOnEitherEngineCT21(FloorGuardBase):
+    """#811 CT-21: nine rules pinned above by calling the reference engine's functions, driven here
+    through the command line, so the native engine's oracle holds it to them as well."""
+
+    def _findings(self, base, work):
+        """(exit status, {(rule, path, line, detail)}) of a change from `base` to `work`."""
+        for rel, text in base.items():
+            write(self.repo, rel, text)
+        if base:
+            self.commit("base")
+        git(self.repo, "branch", "-f", "main", "HEAD")
+        for rel, text in work.items():
+            write(self.repo, rel, text)
+        self.commit("work")
+        r = run_guard(self.repo, "--base", "main")
+        found = re.findall(r"^  \[([a-z-]+)\] (.*):(\d+) \((.*)\)$", r.stderr, re.M)
+        return r.returncode, {(rule, path, int(line), detail) for rule, path, line, detail in found}
+
+    def _each_appended_line_is_flagged(self, name, lines, first="# x\n"):
+        """Each line of `lines` appended to its own copy of the config `name`, in one change."""
+        code, found = self._findings({f"d{i}/{name}": first for i in range(len(lines))},
+                                     {f"d{i}/{name}": f"{first}{line}\n" for i, line in enumerate(lines)})
+        self.assertEqual((code, found), (1, {("guard-surface", f"d{i}/{name}", 2, f"d{i}/{name}")
+                                             for i in range(len(lines))}))
+
+    def test_a_required_read_that_fails_is_exit_2(self):
+        write(self.repo, "src/app.py", "def compute():\n    return 5\n")
+        self.commit()
+        blob = git(self.repo, "rev-parse", "main:src/app.py").stdout.strip()
+        (self.repo / ".git" / "objects" / blob[:2] / blob[2:]).rename(Path(self.tmp) / "blob")
+        gone = run_guard(self.repo, "--base", "main")
+        (Path(self.tmp) / "blob").rename(self.repo / ".git" / "objects" / blob[:2] / blob[2:])
+        self.assertEqual(run_guard(self.repo, "--base", "main").returncode, 0)
+        (self.repo / ".git" / "index").write_bytes(b"not an index\n")
+        for r in (gone, run_guard(self.repo, "--base", "main")):
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("could not run", r.stderr)
+            self.assertNotIn("floor-guard: clean", r.stdout)
+
+    def test_each_imperative_call_form_is_flagged(self):
+        calls = TestImperativeSkipsSection5.CALLS
+        code, found = self._findings({}, {"tests/test_thing.py": BASE_TEST + "".join(text + "\n" for text, _ in calls)})
+        first = BASE_TEST.count("\n") + 1
+        self.assertEqual((code, found), (1, {("test-made-easier", "tests/test_thing.py", first + i, name)
+                                             for i, (_, name) in enumerate(calls)}))
+
+    def test_only_a_rename_out_of_discovery_is_flagged(self):
+        out = (("def test_thing():", "def _test_thing():"), ("def test_thing():", "def disabled_test_thing():"),
+               ("    async def test_io(self):", "    async def xtest_io(self):"),
+               ("class TestThing(unittest.TestCase):", "class DisabledTestThing(unittest.TestCase):"),
+               ("func TestParse(t *testing.T) {", "func testParse(t *testing.T) {"))
+        stays = (("def test_thing():", "def test_thing_again():"), ("def helper_thing():", "def _helper_thing():"))
+        before = {f"tests/test_r{i}.py": old + "\n" for i, (old, _) in enumerate(out + stays)}
+        after = {f"tests/test_r{i}.py": new + "\n" for i, (_, new) in enumerate(out + stays)}
+        code, found = self._findings({**before, "src/app.py": "def test_thing():\n"},
+                                     {**after, "src/app.py": "def _test_thing():\n"})
+        self.assertEqual((code, found), (1, {("test-made-easier", f"tests/test_r{i}.py", 1, "renamed-out-of-discovery")
+                                             for i in range(len(out))}))
+
+    def test_a_name_git_quotes_is_reported_as_it_is(self):
+        names = ("tests/t\u00e9st x.py", 'tests/test_q"uote\\back\tt.py')
+        weaker = "def test_a():\n    assert f() == 1\n"
+        code, found = self._findings({name: weaker + "    assert g() == 2\n" for name in names},
+                                     {name: weaker for name in names})
+        self.assertEqual((code, found), (1, {("assertion-removed", name, 3, "assertion") for name in names}))
+
+    def test_every_line_of_the_coverage_config_and_the_grant_key_is_guard_surface(self):
+        lines = ("fail_under: 50", "omit: tests/*", "branch: false", "[report]", "[paths]", "[run]")
+        key = ".orca/human-grant-pubkey"
+        code, found = self._findings({".coveragerc": "[html]\n"}, {
+            ".coveragerc": "[html]\n" + "".join(line + "\n" for line in lines), key: "00" * 32 + "\n"})
+        self.assertEqual((code, found), (1, {("guard-surface", key, 1, key)} | {
+            ("guard-surface", ".coveragerc", 2 + i, ".coveragerc") for i in range(len(lines))}))
+
+    def test_a_flipped_dropped_or_kept_beside_threshold_is_lowered(self):
+        flipped, dropped = "comparator direction flipped", "criterion no longer compares against a number"
+        rows = (("| L0 | >= 80% |", "| L0 | <= 80% |", flipped), ("| L1 | > 5 |", "| L1 | < 5 |", flipped),
+                ("| L2 | \u2265 90% |", "| L2 | \u2264 90% |", flipped), ("| L3 | >= 80% |", "| L3 | 80% |", dropped),
+                ("| L4 | >= 80% |", "| L4 | >= 10% (was 80%) |", "80 -> 10"),
+                ("- L5: coverage >= 80%", "- L5: coverage <= 80%", flipped),
+                ("- L6: coverage >= 80%", "- L6: coverage 80%", dropped),
+                ("- L7: coverage >= 80%", "- L7: coverage >= 10% (was 80%)", "80 -> 10"))
+        code, found = self._findings({"CONSTRAINTS.md": "".join(old + "\n" for old, _, _ in rows)},
+                                     {"CONSTRAINTS.md": "".join(new + "\n" for _, new, _ in rows)})
+        self.assertEqual((code, found), (1, {("threshold-lowered", "CONSTRAINTS.md", 1 + i, why)
+                                             for i, (_, _, why) in enumerate(rows)}))
+
+    def test_a_shadowing_ruff_config_is_guard_surface_wherever_it_is(self):
+        paths = (".ruff.toml", "sub/ruff.toml", "sub/.ruff.toml", "a/b/.ruff.toml")
+        code, found = self._findings({}, {path: 'ignore = ["E501"]\n' for path in paths})
+        self.assertEqual((code, found), (1, {("guard-surface", path, 1, path) for path in paths}))
+
+    def test_each_ruff_key_that_narrows_the_rules_is_guard_surface(self):
+        self._each_appended_line_is_flagged("ruff.toml", (
+            'include = ["only_one.py"]', 'extend = "other.toml"', 'extend-include = ["x.py"]',
+            'per-file-ignores = { "a.py" = ["E501"] }', 'extend-per-file-ignores = { "a.py" = ["F401"] }',
+            'lint.select = ["E"]', 'lint.ignore = ["F401"]'), first="line-length = 100\n")
+
+    def test_each_guarded_table_of_a_shared_config_is_guard_surface(self):
+        self._each_appended_line_is_flagged("pyproject.toml", (
+            "[tool.ruff]", "[tool.ruff.lint]", "[tool.coverage.report]", 'tool.ruff.ignore = ["F401"]',
+            "tool.coverage.report.fail_under = 50"))
+        for name in ("setup.cfg", "tox.ini"):
+            self._each_appended_line_is_flagged(name, ("[tool.ruff]", "[tool.coverage]", "[coverage:report]", "[coverage:run]"))
+        unguarded = {"pyproject.toml": "[project]\n", "setup.cfg": "[metadata]\n", "tox.ini": "[metadata]\n"}
+        self.assertEqual(self._findings({}, unguarded), (0, set()))
+
+
 class TestWaiversFromTheBaseRefP17(FloorGuardBase):
     """P1-7: a waiver is a one-way human grant on the BASE ref, never the change's own line."""
 
