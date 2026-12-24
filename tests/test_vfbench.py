@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("vfbench", ROOT / "bench" / "vf-bench" / "vfbench.py")
@@ -137,6 +138,23 @@ class VFBenchShallowSkips(unittest.TestCase):
         self.assertIsNotNone(reason)
         self.assertIn("shallow clone", reason)
         self.assertIn("0" * 12, reason)
+
+    def test_a_full_clone_that_lacks_the_commit_is_told_to_fetch_the_tags(self):
+        """AR-99 (#811): it was told `fetch-depth: 0`, which changes nothing there."""
+        with tempfile.TemporaryDirectory() as td:
+            full, shallow = Path(td) / "full", Path(td) / "shallow"
+            for args in (["init", "-q", str(full)],
+                         *(["-C", str(full), "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c",
+                            "commit.gpgsign=false", "commit", "-qm", m, "--allow-empty", "--no-verify"]
+                           for m in ("one", "two")),
+                         ["clone", "-q", "--depth", "1", full.as_uri(), str(shallow)]):
+                subprocess.run(["git", *args], check=True, capture_output=True)
+            for root, starts, remedy in ((full, "pinned commit 000000000000", "git fetch --tags origin"),
+                                         (shallow, "shallow clone: pinned commit", None)):
+                with self.subTest(root=root.name), mock.patch.object(vfbench, "ROOT", root):
+                    reason = vfbench.skip_reason({"requires_commits": ["0" * 40]})
+                    self.assertTrue(reason.startswith(starts), reason)
+                    self.assertEqual("--tags" in reason, remedy is not None, reason)
 
     def test_no_skip_when_the_commit_is_present(self):
         head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
