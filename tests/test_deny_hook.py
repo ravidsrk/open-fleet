@@ -4148,6 +4148,15 @@ class TestARefusalSurvivesAStreamItCannotWrite(ReviewHookBase):
                         r = self.run_with(payload, self.LANES[lane], **kw)
                         self.assertEqual((r.returncode, r.stderr), (2, want.stderr))
 
+    def test_an_unexpected_argument_with_a_broken_stderr_still_exits_2(self):
+        """AR-140: a wrong registration must not turn into a status the host lets pass."""
+        env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB}
+        for how, stderr in self.unwritable().items():
+            with self.subTest(stderr=how):
+                r = subprocess.run(["sh", str(REVIEW_HOOK), "bogus"], input="", text=True, env=env,
+                                   cwd=str(self.repo), stdout=subprocess.PIPE, stderr=stderr, timeout=60)
+                self.assertEqual((r.returncode, r.stdout), (2, ""))
+
     def test_a_stdin_that_never_ends_is_refused_at_the_deadline(self):
         """AR-139: the shell's trap waits for a running child, so a stdin the host never closes
         held the hook past its deadline until the host gave up on it, which renders no decision."""

@@ -1,5 +1,5 @@
 //! The installed deny hook, run as the host runs it, with an output stream it cannot write
-//! (#811 AR-137, AR-138). Whatever cannot be written, a refusal ends with exit 2: hosts let the call run
+//! (#811 AR-137, AR-138, AR-140). Whatever cannot be written, a refusal ends with exit 2: hosts let the call run
 //! on any other failure status. The streams are pipes and devices, so this file is Unix-only.
 #![cfg(unix)]
 
@@ -114,4 +114,26 @@ fn a_decision_into_the_null_device_is_a_refusal_where_exit_zero_would_carry_it()
         "an allowed call says nothing and stays allowed"
     );
     assert!(allowed.stderr.is_empty());
+}
+
+/// AR-140: a wrong `--mode` in an installed hook is refused before any mode runs, outside the
+/// fail-closed wrapper, so the panic on its report ended with 101.
+#[test]
+fn an_unknown_mode_refuses_when_stderr_cannot_be_written() {
+    let mut child = open_fleet(&["hook", "--mode", "bogus"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(no_reader())
+        .spawn()
+        .expect("spawn");
+    let status = wait_or_kill(&mut child);
+    assert_eq!(status.and_then(|s| s.code()), Some(2));
+    let healthy = open_fleet(&["hook", "--mode", "bogus"])
+        .output()
+        .expect("spawn");
+    assert_eq!(healthy.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&healthy.stderr),
+        "open-fleet hook: unknown --mode \"bogus\" (expected 'floor' or 'deny')\n"
+    );
 }

@@ -53,6 +53,7 @@ use of_verify::solo_review::{run_solo_review, SoloReviewArgs};
 use of_verify::verify::run_raw as verify_run_raw;
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -2037,7 +2038,12 @@ fn run() -> i32 {
             ),
             "deny" => of_hook::run_raw(&rest),
             other => {
-                eprintln!("open-fleet hook: unknown --mode {other:?} (expected 'floor' or 'deny')");
+                // Best effort: `eprintln!` panics on a stderr it cannot write, and a host lets the
+                // call run on that status, 101 (AR-140).
+                let _ = writeln!(
+                    io::stderr(),
+                    "open-fleet hook: unknown --mode {other:?} (expected 'floor' or 'deny')"
+                );
                 2
             }
         },
