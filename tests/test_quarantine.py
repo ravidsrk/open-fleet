@@ -146,6 +146,32 @@ class Cli(unittest.TestCase):
             result = self.run_cli("--root", tmp, "--mission", "ship-it")
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
+    def test_a_mission_file_that_cannot_be_read_is_never_cleared(self):
+        """Characterization (#811 CT-14): exit 3 (could not evaluate), never exit 0."""
+        good = b"---\nname: ship-it\ndescription: Use when shipping.\n---\n\nComposes `risk-review`.\n"
+        cases = (
+            ("a readable mission", good, 0),
+            ("not UTF-8", good + b"\xff\xfe\n", 3),
+            ("frontmatter without a name", good.replace(b"name: ship-it\n", b""), 3),
+            ("frontmatter never closed", good.replace(b"\n---\n\n", b"\n\n"), 3),
+            ("another mission's name", good.replace(b"ship-it", b"other-it"), 3),
+        )
+        for name, text, want in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                skill, _ = write_catalog(Path(tmp), [])
+                (skill / "SKILL.md").write_bytes(text)
+                result = self.run_cli("--root", tmp, "--mission", "ship-it")
+                self.assertEqual(result.returncode, want, result.stdout + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_deny_list_that_is_not_utf8_clears_no_mission(self):
+        """Characterization (#811 CT-14)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            write_catalog(Path(tmp), [])
+            (Path(tmp) / "runtime" / "quarantine.json").write_bytes(b'{"quarantined": [], "x": "\xff"}')
+            result = self.run_cli("--root", tmp, "--mission", "ship-it")
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+
     def test_catalog_mode_clean_when_nothing_routes(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_catalog(Path(tmp), [entry(component="mission:ship-it")])

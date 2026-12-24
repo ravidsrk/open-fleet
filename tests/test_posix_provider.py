@@ -2455,6 +2455,54 @@ class TestPosixAdversarialRemediation750(PosixRealProcessBase):
             [ws["agentTerminalHandle"]],
         )
 
+    def test_a_worker_bound_to_one_run_cannot_reach_another_runs_dispatch(self):
+        """Characterization (#811 CT-18): nor stop a peer of its own run; the refusal comes first."""
+        self.fake_agent("claude", "exit 0")
+        started = []
+        for run in ("run-1", "run-1", "run-2"):
+            if run not in [r for r, _ in started]:
+                self.prov.state.run_create(run=run, sender=f"coord-{run}")
+            task = self.prov.task_create(spec=f"in {run}", run=run)["task"]["id"]
+            ws = self.prov.worker_start(task_id=task, worktree="new-child", agent="claude", profile="ro", run=run)
+            started.append((run, ws["dispatchId"]))
+        mine, peer, theirs = (dispatch for _, dispatch in started)
+        for dispatch in (mine, peer, theirs):
+            self.assertTrue(self.wait_monitor_done(dispatch))
+        before = self.prov.state.dispatch_state(theirs)
+        bound = self.providers.get_provider("posix", env={**self.env, "OPEN_FLEET_DISPATCH_ID": mine})
+        cases = [(f"fence {op}", "cross_run_access", lambda op=op: bound.worker_fence(op, theirs))
+                 for op in ("stop", "kill", "retain")]
+        cases += [("show", "cross_run_access", lambda: bound.worker_show(theirs)),
+                  ("read", "cross_run_access", lambda: bound.worker_read(theirs)),
+                  ("fence a peer", "worker_forbidden", lambda: bound.worker_fence("stop", peer))]
+        for name, code, call in cases:
+            with self.subTest(name):
+                with self.assertRaises(self.posix.ProviderError) as ctx:
+                    call()
+                self.assertEqual(ctx.exception.code, code)
+        self.assertEqual(self.prov.state.dispatch_state(theirs), before)
+
+    def test_a_sandbox_git_that_is_not_the_prepared_one_is_refused(self):
+        """Characterization (#811 CT-18): a danger lane needs a linked worktree, and its git
+        directory is the one the coordinator made, not a link put in its place."""
+        base = self.repo.parent
+        main, bare = base / "main-checkout", base / "no-git"
+        (main / ".git").mkdir(parents=True)
+        bare.mkdir()
+        for path in (main, bare):
+            with self.subTest(prepare=path.name):
+                with self.assertRaises(self.posix.ProviderError) as ctx:
+                    self.posix.prepare_sandbox_git(str(path), base / "lane")
+                self.assertEqual(ctx.exception.code, "danger_requires_linked_worktree")
+        link = base / "link"
+        link.symlink_to(main)
+        for path in (link, base / "gone"):
+            with self.subTest(sync=path.name):
+                with self.assertRaises(self.posix.ProviderError) as ctx:
+                    self.posix.sync_sandbox_git({"sandbox_git": str(path), "common_dir": str(base), "branch": "b",
+                                                 "base": "x", "wt": str(base)}, "disp_x")
+                self.assertEqual(ctx.exception.code, "sandbox_git_tampered")
+
     def test_c32_send_body_flag_and_fence_retry_request_idempotency(self):
         from unittest import mock
 
