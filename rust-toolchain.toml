@@ -1,0 +1,6 @@
+# The compiler that builds, lints and tests the engine, on every machine and in CI (#811 UP-01).
+# rustup installs it on first use. Nothing proposes a newer one: raise it by hand (docs/ENGINE.md).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

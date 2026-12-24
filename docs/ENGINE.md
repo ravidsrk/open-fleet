@@ -46,6 +46,11 @@ crates/
 
 ## Build, Test, and Oracle Gates
 
+`rust-toolchain.toml` pins the compiler, and rustup installs it on the first `cargo` command. An older
+one is refused (`rust-version` in `Cargo.toml`). The Rust project fixes only its latest release, and
+nothing here proposes the bump: whoever cuts an engine release raises the pin first, in a pull request
+of its own.
+
 ```bash
 cargo build --release -p of-cli        # target/release/open-fleet
 cargo test --workspace                 # Rust unit + integration tests

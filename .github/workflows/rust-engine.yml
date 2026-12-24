@@ -24,10 +24,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-rust-verify-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          key: ${{ runner.os }}-rust-verify-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-rust-verify-${{ hashFiles('Cargo.lock') }}-
-            ${{ runner.os }}-rust-verify-
+            ${{ runner.os }}-rust-verify-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-rust-verify-${{ hashFiles('rust-toolchain.toml') }}-
       # Use ubuntu-latest's root-owned 0755 /usr/bin/python3 (not setup-python's 0775 toolcache
       # binary) so verify's #750 C19 executable-custody check passes honestly during VF-Bench.
       - name: Check Rust toolchain
@@ -152,10 +152,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-rust-musl-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          key: ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-rust-musl-${{ hashFiles('Cargo.lock') }}-
-            ${{ runner.os }}-rust-musl-
+            ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-rust-musl-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Verify static musl Linux build
         run: |
           set -euo pipefail
@@ -194,10 +194,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-rust-cross-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          key: ${{ runner.os }}-rust-cross-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-rust-cross-${{ hashFiles('Cargo.lock') }}-
-            ${{ runner.os }}-rust-cross-
+            ${{ runner.os }}-rust-cross-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-rust-cross-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Cargo workspace tests on ${{ matrix.os }}
         # Every failure in one run: nobody can rerun these on a Linux machine.
         shell: bash
