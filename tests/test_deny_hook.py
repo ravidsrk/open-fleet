@@ -4147,3 +4147,22 @@ class TestARefusalSurvivesAStreamItCannotWrite(ReviewHookBase):
                     with self.subTest(stdout=how, lane=lane, payload=name):
                         r = self.run_with(payload, self.LANES[lane], **kw)
                         self.assertEqual((r.returncode, r.stderr), (2, want.stderr))
+
+    def test_a_stdin_that_never_ends_is_refused_at_the_deadline(self):
+        """AR-139: the shell's trap waits for a running child, so a stdin the host never closes
+        held the hook past its deadline until the host gave up on it, which renders no decision."""
+        env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB}
+        env["OPEN_FLEET_HOOK_DEADLINE_MS"] = "1000"
+        started = event("Bash", command="ls").encode()
+        for how, sent in (("nothing sent", b""), ("a whole event, no end of input", started)):
+            with self.subTest(stdin=how):
+                reader, writer = os.pipe()
+                try:
+                    os.write(writer, sent)
+                    r = subprocess.run(["sh", str(REVIEW_HOOK)], stdin=reader, capture_output=True,
+                                       text=True, env=env, cwd=str(self.repo), timeout=20)
+                finally:
+                    os.close(writer)   # last, so that only the deadline can have ended the hook
+                    os.close(reader)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertIn("did not finish within 1000 ms", r.stderr)
