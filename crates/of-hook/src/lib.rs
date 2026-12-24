@@ -12,7 +12,7 @@ pub mod touch_db;
 pub mod types;
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -48,6 +48,18 @@ where
         }
     });
     tx
+}
+
+/// Report an expired budget on `err` and return the status that refuses. The report is best effort
+/// (AR-138): `eprintln!` panics when stderr cannot be written, and a panic on the watchdog's thread
+/// ends only that thread, so the refusal would never happen.
+fn deadline_refusal<E: Write>(err: &mut E, budget: Duration) -> i32 {
+    let _ = writeln!(
+        err,
+        "deny-hook: the hook did not finish within {} ms. Fail-closed: refusing tool call.",
+        budget.as_millis()
+    );
+    2
 }
 
 /// Run `f` under `catch_unwind`, returning exit code `2` with a fail-closed decision on panic.
@@ -121,11 +133,7 @@ fn run_raw_inner(args: &[OsString]) -> i32 {
     // stdout), so a slow hook is a refused call, never an unchecked one.
     let budget = deadline_budget();
     let _deadline = spawn_watchdog(budget, move || {
-        eprintln!(
-            "deny-hook: the hook did not finish within {} ms. Fail-closed: refusing tool call.",
-            budget.as_millis()
-        );
-        std::process::exit(2);
+        std::process::exit(deadline_refusal(&mut io::stderr(), budget));
     });
 
     let cfg = HookConfig::from_env();
@@ -259,6 +267,30 @@ mod tests {
         });
         drop(released);
         assert!(quiet_rx.recv_timeout(Duration::from_millis(600)).is_err());
+    }
+
+    /// AR-138 (#811): the deadline refuses whether or not its report can be written.
+    #[test]
+    fn the_deadline_refusal_survives_a_stderr_it_cannot_write() {
+        struct Failing(io::ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(self.0))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(self.0))
+            }
+        }
+        let budget = Duration::from_millis(300);
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::StorageFull] {
+            assert_eq!(deadline_refusal(&mut Failing(kind), budget), 2, "{kind:?}");
+        }
+        let mut err = Vec::new();
+        assert_eq!(deadline_refusal(&mut err, budget), 2);
+        assert_eq!(
+            String::from_utf8(err).expect("utf8"),
+            "deny-hook: the hook did not finish within 300 ms. Fail-closed: refusing tool call.\n"
+        );
     }
 
     #[test]

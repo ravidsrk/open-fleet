@@ -4109,3 +4109,13 @@ class TestARefusalSurvivesAStreamItCannotWrite(ReviewHookBase):
                 r = self.run_with("this is not json", **kw)
                 self.assertEqual(r.returncode, 2)
                 self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+
+    def test_the_deadline_refuses_with_a_broken_stderr(self):
+        """AR-138: the native watchdog died on a stderr it could not write, and the evaluation ran
+        on past its deadline to an allow. The command is benign once it is judged to the end."""
+        slow = event("Bash", command="env " * 12000 + "ls")
+        for how, stderr in self.unwritable().items():
+            with self.subTest(stderr=how):
+                r = self.run_with(slow, {"OPEN_FLEET_HOOK_DEADLINE_MS": "300"}, stderr=stderr)
+                self.assertEqual((r.returncode, r.stdout), (2, ""),
+                                 "the evaluation ran on past its deadline")
