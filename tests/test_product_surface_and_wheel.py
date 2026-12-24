@@ -365,5 +365,16 @@ class TestTheInstallDocsNameOurOwnPackage(unittest.TestCase):
         self.assertEqual(told, [], "a doc tells the reader to install someone else's package")
 
 
+class TestTheDocumentedInstallBuildsInAFreshEnvironment(unittest.TestCase):
+    """AR-89, UP-04 (#811): the docs passed --no-build-isolation, which needs a setuptools that a
+    virtual environment has not had since Python 3.12."""
+
+    def test_no_doc_turns_build_isolation_off(self):
+        for doc in ("README.md", "docs/cli-and-mcp.md"):
+            text = (ROOT / doc).read_text(encoding="utf-8")
+            self.assertIn("pip install -e .", text, doc)
+            self.assertNotIn("--no-build-isolation", text, doc)
+
+
 if __name__ == "__main__":
     unittest.main()
