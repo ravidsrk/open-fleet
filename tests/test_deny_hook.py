@@ -4119,3 +4119,31 @@ class TestARefusalSurvivesAStreamItCannotWrite(ReviewHookBase):
                 r = self.run_with(slow, {"OPEN_FLEET_HOOK_DEADLINE_MS": "300"}, stderr=stderr)
                 self.assertEqual((r.returncode, r.stdout), (2, ""),
                                  "the evaluation ran on past its deadline")
+
+    # What a stdout nobody can read looks like when the write to it does not fail.
+    DISCARDED = {"null device": {"stdout": subprocess.DEVNULL},
+                 "closed": {"stdout": None, "preexec_fn": lambda: os.close(1)}}
+
+    def test_a_null_or_closed_stdout_refuses_where_exit_zero_would_carry_the_decision(self):
+        """AR-137: both engines exited 0 here with nothing delivered, and exit 0 without output is
+        an allow, so the refused call ran."""
+        for how, kw in self.DISCARDED.items():
+            for lane in ("nested", "goose"):
+                for name, payload in (("deny", self.DENY), ("ask", self.ASK)):
+                    with self.subTest(stdout=how, lane=lane, payload=name):
+                        r = self.run_with(payload, self.LANES[lane], **kw)
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                        self.assertIn("could not be written to stdout (it is closed or the null device)",
+                                      r.stderr)
+                        self.assertIn("Fail-closed: refusing tool call.", r.stderr)
+
+    def test_an_exit_two_lane_keeps_its_status_and_its_stderr_on_a_null_or_closed_stdout(self):
+        for lane in ("strict", "headless"):
+            for name, payload in (("deny", self.DENY), ("ask", self.ASK)):
+                want = self.run_with(payload, self.LANES[lane])
+                self.assertEqual(want.returncode, 2, want.stderr)
+                self.assertTrue(want.stderr.strip())
+                for how, kw in self.DISCARDED.items():
+                    with self.subTest(stdout=how, lane=lane, payload=name):
+                        r = self.run_with(payload, self.LANES[lane], **kw)
+                        self.assertEqual((r.returncode, r.stderr), (2, want.stderr))

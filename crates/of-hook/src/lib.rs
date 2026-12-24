@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
-use types::{emit_decision, truthy_env, DecisionKind, HookConfig};
+use types::{emit_decision, note_discarded_stdout, truthy_env, DecisionKind, HookConfig};
 
 /// Wall-clock budget for one hook evaluation (AR-02), well under the host's hook timeout: a
 /// timed-out hook renders no decision, so the call would run unchecked.
@@ -128,6 +128,8 @@ fn run_raw_inner(args: &[OsString]) -> i32 {
             }
         }
     }
+
+    note_discarded_stdout();
 
     // AR-02: an evaluation that outlives its budget ends here with exit 2 (nothing more on
     // stdout), so a slow hook is a refused call, never an unchecked one.

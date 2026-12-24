@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sentinel recorded when a nested body cannot be parsed/split cleanly.
 pub const UNSPLIT_SENTINEL: &str = "\x00UNSPLIT";
@@ -402,13 +403,77 @@ pub fn emit_decision(
     goose_mode: bool,
 ) -> i32 {
     let decision = format_decision(kind, reason, strict, headless_strict, goose_mode);
-    emit_decision_to(&mut io::stdout().lock(), &mut io::stderr(), decision)
+    emit_decision_unless_discarded(
+        &mut io::stdout().lock(),
+        &mut io::stderr(),
+        decision,
+        STDOUT_IS_DISCARDED.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether nothing can be read from this process's stdout. Set by the CLI entry point only: a
+/// library caller or an in-process test evaluates with whatever stdout its own process was given.
+static STDOUT_IS_DISCARDED: AtomicBool = AtomicBool::new(false);
+
+/// Look at descriptor 1 once, before the evaluation (AR-137).
+pub fn note_discarded_stdout() {
+    STDOUT_IS_DISCARDED.store(stdout_is_null_device(), Ordering::Relaxed);
+}
+
+/// Is descriptor 1 the null device? A stdout closed before start reads the same, because the
+/// runtime reopens a closed standard descriptor on the null device before `main`.
+#[cfg(unix)]
+fn stdout_is_null_device() -> bool {
+    use std::os::fd::AsFd;
+    let Ok(copy) = io::stdout().as_fd().try_clone_to_owned() else {
+        return true; // descriptor 1 is not open: nothing can be written to it
+    };
+    match (
+        std::fs::File::from(copy).metadata(),
+        std::fs::metadata("/dev/null"),
+    ) {
+        (Ok(out), Ok(null)) => is_same_char_device(&out, &null),
+        (Err(_), _) => true,
+        (_, Err(_)) => false,
+    }
+}
+
+#[cfg(unix)]
+fn is_same_char_device(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    a.file_type().is_char_device() && b.file_type().is_char_device() && a.rdev() == b.rdev()
+}
+
+/// Not looked at on Windows: telling `NUL` apart needs a dependency or `unsafe`, so a hook whose
+/// stdout is discarded there still exits 0 in the lanes below.
+#[cfg(not(unix))]
+fn stdout_is_null_device() -> bool {
+    false
+}
+
+/// A lane that exits 0 tells the host to read stdout. Where stdout is closed or the null device
+/// there is nothing to read and the call would run, so the decision is refused with exit 2
+/// (AR-137). A lane that exits 2 anyway keeps its status and its stderr bytes.
+fn emit_decision_unless_discarded<O: Write, E: Write>(
+    out: &mut O,
+    err: &mut E,
+    decision: (String, Option<String>, i32),
+    stdout_is_discarded: bool,
+) -> i32 {
+    if stdout_is_discarded && decision.2 == 0 {
+        let _ = writeln!(
+            err,
+            "deny-hook: the hook decision could not be written to stdout (it is closed or the null device). Fail-closed: refusing tool call."
+        );
+        return 2;
+    }
+    emit_decision_to(out, err, decision)
 }
 
 /// Write a formatted decision (AR-72). A decision that cannot be written in full (a reader gone,
 /// a full device) is a refusal: exit 2 with the reason on stderr, never a panic (exit 101).
-/// Writes to stderr never panic either. (A stdout closed before start is not seen here: the
-/// runtime reopens a closed standard descriptor on the null device before `main`.)
+/// Writes to stderr never panic either. A write to a closed or a null stdout does not fail:
+/// `emit_decision` looks for those first (AR-137).
 pub fn emit_decision_to<O: Write, E: Write>(
     out: &mut O,
     err: &mut E,
@@ -505,6 +570,60 @@ mod tests {
             format_decision(DecisionKind::Deny, "why", true, false, false),
         );
         assert_eq!(code, 2, "a broken stderr too must not panic");
+    }
+
+    /// AR-137: where exit 0 tells the host to read stdout, a discarded stdout refuses; a lane that
+    /// exits 2 anyway, and a stdout that can be read, change by nothing.
+    #[test]
+    fn a_discarded_stdout_refuses_only_where_exit_zero_carries_the_decision() {
+        let lanes = [
+            (DecisionKind::Deny, false, false, false),
+            (DecisionKind::Ask, false, false, false),
+            (DecisionKind::Deny, false, false, true),
+            (DecisionKind::Ask, false, false, true),
+            (DecisionKind::Deny, true, false, false),
+            (DecisionKind::Ask, false, true, false),
+        ];
+        for (kind, strict, headless, goose) in lanes {
+            let lane = format!("{kind:?} strict={strict} headless={headless} goose={goose}");
+            let run = |discarded: bool| {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let decision = format_decision(kind, "why", strict, headless, goose);
+                let code = emit_decision_unless_discarded(&mut out, &mut err, decision, discarded);
+                let text = |b: Vec<u8>| String::from_utf8(b).expect("utf8");
+                (code, text(out), text(err))
+            };
+            let (line, _, own_code) = format_decision(kind, "why", strict, headless, goose);
+            let (code, out, err) = run(false);
+            assert_eq!((code, out.trim_end()), (own_code, line.as_str()), "{lane}");
+            let (discarded_code, discarded_out, discarded_err) = run(true);
+            assert_eq!(discarded_code, 2, "{lane}");
+            if own_code == 0 {
+                assert_eq!((discarded_out.as_str(), err.as_str()), ("", ""), "{lane}");
+                assert!(
+                    discarded_err.contains("could not be written to stdout")
+                        && discarded_err.contains("Fail-closed"),
+                    "{lane}: {discarded_err}"
+                );
+            } else {
+                assert_eq!((discarded_out, discarded_err), (out, err), "{lane}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_null_device_is_told_from_a_file_and_from_another_device() {
+        let null = std::fs::metadata("/dev/null").expect("/dev/null");
+        let opened = std::fs::File::open("/dev/null").expect("open");
+        assert!(is_same_char_device(
+            &opened.metadata().expect("fstat"),
+            &null
+        ));
+        let zero = std::fs::metadata("/dev/zero").expect("/dev/zero");
+        assert!(!is_same_char_device(&zero, &null));
+        let dir = std::fs::metadata(std::env::temp_dir()).expect("a directory");
+        assert!(!is_same_char_device(&dir, &null));
     }
 
     #[test]

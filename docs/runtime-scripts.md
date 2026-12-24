@@ -505,9 +505,9 @@ and strict mode (`ORCA_HOOK_STRICT_EXIT=1`, `OPEN_FLEET_HOOK_STRICT_EXIT=1`,
 `OPEN_FLEET_HOOK_EXIT2=1`, a set `JCODE_HOOK_TOOL_NAME`, or a non-Claude tool name), where an ask
 also becomes a deny. Outside strict mode, `CODEX_CI`, `CODEX_SANDBOX` or
 `OPEN_FLEET_HEADLESS_STRICT` (headless-strict) also turn an ask into a deny, and a deny exits 2
-with the reason on stderr. A deny or an ask that cannot be written to stdout (the reader is gone,
-the device is full) is a refusal in every mode, exit 2, and a stderr that cannot be written never
-changes an exit 2. On Claude Code's own path (none of those set, no `GOOSE_MODE`) the
+with the reason on stderr. A deny or an ask that stdout cannot deliver (the reader is gone, the
+device is full, stdout is closed or the null device) is a refusal in every mode, exit 2, and a
+stderr that cannot be written never changes an exit 2. On Claude Code's own path (none of those set, no `GOOSE_MODE`) the
 output is the `hookSpecificOutput` object alone: the host validates the whole reply, and a
 top-level `decision` other than `approve`/`block` makes it drop the reply and run the call.
 `--verify-settings` for a Claude registration refuses a probe reply of that shape. Minimum
