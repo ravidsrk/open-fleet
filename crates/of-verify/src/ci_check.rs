@@ -613,49 +613,51 @@ pub fn render_step_summary(result: &Value) -> String {
     lines.join("\n")
 }
 
-fn write_github_outputs(res: &Value) {
-    if let Ok(out_path) = env::var("GITHUB_OUTPUT") {
-        let p = out_path.trim();
-        if !p.is_empty() {
-            if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(p) {
-                let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                let fg_s = res
-                    .get("floor_guard")
-                    .and_then(|o| o.get("status"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("skipped");
-                let ds_s = res
-                    .get("diff_scope")
-                    .and_then(|o| o.get("status"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("skipped");
-                let vr_s = res
-                    .get("verify")
-                    .and_then(|o| o.get("status"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("skipped");
-                let lenses: Vec<&str> = res
-                    .get("triggered_lenses")
-                    .and_then(|v| v.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str())
-                    .collect();
-                let _ = writeln!(fh, "overall-ok={}", if ok { "true" } else { "false" });
-                let _ = writeln!(fh, "floor-guard-status={fg_s}");
-                let _ = writeln!(fh, "diff-scope-status={ds_s}");
-                let _ = writeln!(fh, "verify-status={vr_s}");
-                let _ = writeln!(fh, "triggered-lenses={}", lenses.join(","));
-            }
-        }
+/// Where a runner collects this step's outputs or summary; unset or blank means nowhere.
+fn runner_file(name: &str) -> Option<PathBuf> {
+    let path = env::var(name).ok()?;
+    let path = path.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Append `text` to a file the runner reads, in one write. The file belongs to the whole step, so
+/// another `ci-check` may be appending too, and `writeln!` straight to a file writes piece by piece.
+fn append_whole(path: &Path, text: &str) {
+    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = fh.write_all(text.as_bytes());
     }
-    if let Ok(sum_path) = env::var("GITHUB_STEP_SUMMARY") {
-        let p = sum_path.trim();
-        if !p.is_empty() {
-            if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(fh, "{}", render_step_summary(res));
-            }
-        }
+}
+
+fn render_outputs(res: &Value) -> String {
+    let status = |check: &str| {
+        res.get(check)
+            .and_then(|o| o.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("skipped")
+    };
+    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let lenses: Vec<&str> = res
+        .get("triggered_lenses")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    format!(
+        "overall-ok={ok}\nfloor-guard-status={}\ndiff-scope-status={}\nverify-status={}\ntriggered-lenses={}\n",
+        status("floor_guard"),
+        status("diff_scope"),
+        status("verify"),
+        lenses.join(",")
+    )
+}
+
+fn write_github_outputs(res: &Value) {
+    if let Some(path) = runner_file("GITHUB_OUTPUT") {
+        append_whole(&path, &render_outputs(res));
+    }
+    if let Some(path) = runner_file("GITHUB_STEP_SUMMARY") {
+        append_whole(&path, &format!("{}\n", render_step_summary(res)));
     }
 }
 
@@ -876,6 +878,34 @@ mod tests {
         assert_eq!(sarif["runs"][0]["results"], json!([]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar141_checks_that_share_an_output_file_never_split_a_line() {
+        // GitHub fails a step whose output file holds one line without a `key=`, whatever the checks said.
+        let res = json!({"ok": true, "triggered_lenses": ["security", "tests"], "floor_guard": {"status": "passed"},
+                         "diff_scope": {"status": "passed"}, "verify": {"status": "skipped"}});
+        let block = render_outputs(&res);
+        assert_eq!(
+            block,
+            "overall-ok=true\nfloor-guard-status=passed\ndiff-scope-status=passed\nverify-status=skipped\ntriggered-lenses=security,tests\n"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("output");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        append_whole(&path, &block);
+                    }
+                });
+            }
+        });
+        let written = std::fs::read_to_string(&path).expect("read the output file");
+        assert!(
+            written == block.repeat(8 * 200),
+            "a line was split or a block interleaved"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -92,6 +93,48 @@ class RustEnginePackaging(unittest.TestCase):
         self.assertIn("open-fleet.rb", release_wf)
         self.assertIn("publish-npm", release_wf)
 
+    def _published(self) -> list[list[str]]:
+        """The `npm` command lines of the release workflow's publish step, run against a stand-in npm."""
+        text = (ROOT / ".github" / "workflows" / "release-engine.yml").read_text(encoding="utf-8")
+        step = text.split("      - name: Publish @open-fleet/cli and platform packages", 1)[1]
+        script = "\n".join(ln[10:] for ln in step.split("        run: |\n", 1)[1].splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / "cli", root / "cli")
+            (root / "dist").mkdir()
+            for plat in (root / "cli" / "platform-packages").iterdir():
+                ext = ".exe" if plat.name.startswith("windows") else ""
+                (root / "dist" / f"open-fleet-{plat.name}{ext}").write_text("binary\n", encoding="utf-8")
+            npm = root / "bin" / "npm"
+            npm.parent.mkdir()
+            npm.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NPM_LOG"\n', encoding="utf-8")
+            npm.chmod(0o755)
+            env = {**os.environ, "PATH": f"{npm.parent}{os.pathsep}{os.environ['PATH']}", "TAG_NAME": "engine-v0.0.0",
+                   "NODE_AUTH_TOKEN": "none", "NPM_LOG": str(root / "log"), "GITHUB_STEP_SUMMARY": str(root / "summary")}
+            r = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return [ln.split() for ln in (root / "log").read_text(encoding="utf-8").splitlines()]
+
+    def test_the_release_publishes_our_folders_not_registry_packages(self):
+        """AR-142 (#811): `npm publish cli` packs the registry's unrelated package named `cli`; only a
+        path that starts with ./ is certain to mean the folder."""
+        names = []
+        for command, target, *_ in self._published():
+            self.assertEqual(command, "publish")
+            self.assertTrue(target.startswith("./"), f"npm may read {target!r} as a registry package")
+            names.append(json.loads((ROOT / target / "package.json").read_text(encoding="utf-8"))["name"])
+        wrapper = json.loads((ROOT / "cli" / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(names, [*sorted(wrapper["optionalDependencies"]), wrapper["name"]])
+
+    def test_every_npm_package_names_its_own_repository(self):
+        """UP-28 (#811): npm ties a package to its source, and to a trusted publisher, by this field,
+        letter for letter, and nothing else in CI would notice a typo in it."""
+        for folder in ("cli", *(f"cli/platform-packages/{p.name}" for p in (ROOT / "cli" / "platform-packages").iterdir())):
+            with self.subTest(folder):
+                package = json.loads((ROOT / folder / "package.json").read_text(encoding="utf-8"))
+                self.assertEqual(package["repository"], {
+                    "type": "git", "url": "https://github.com/ravidsrk/open-fleet.git", "directory": folder})
+
     def test_docs_and_contract_exist(self):
         contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
         self.assertIn("open-fleet floor", contract)
@@ -104,10 +147,41 @@ class RustEnginePackaging(unittest.TestCase):
         self.assertIn("engine_binary_sha256", engine_doc)
         self.assertIn("v1.0.0", engine_doc)
 
+    def test_ci_runs_the_compiled_binary_smoke_test_with_a_binary(self):
+        """AR-101 (#811): no job had both the test and a binary, so it returned early everywhere."""
+        name = "tests.test_rust_engine_packaging.RustEnginePackaging.test_compiled_binary_smoke_if_present"
+        self.assertEqual(self.id().rsplit(".", 1)[0], name.rsplit(".", 1)[0])
+        workflow = (ROOT / ".github" / "workflows" / "rust-engine.yml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"OPEN_FLEET_REQUIRE_BINARY=1 python3 -I -m unittest discover -s tests "
+                                   r"-p test_rust_engine_packaging\.py -k " + re.escape(name.split(".", 2)[2]))
+        env = {**os.environ, "OPEN_FLEET_REQUIRE_BINARY": "1"}
+        with tempfile.TemporaryDirectory() as td:  # the same test where there is no binary
+            for rel in ("tests/test_rust_engine_packaging.py", "ENGINE_VERSION"):
+                (Path(td) / rel).parent.mkdir(exist_ok=True)
+                shutil.copy2(ROOT / rel, Path(td) / rel)
+            r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=td, env=env,
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("there is no engine at", r.stderr)
+
+    def test_ci_runs_the_action_with_each_engine(self):
+        """AR-100 (#811): only the pinned release was run, so nothing tested the other two ways."""
+        workflow = (ROOT / ".github" / "workflows" / "product-package.yml").read_text(encoding="utf-8")
+        gate, wiring = workflow.split("  pr-gate:\n", 1)[1].split("  pr-gate-wiring:\n", 1)
+        for job in (gate, wiring):
+            self.assertIn("uses: ./.github/actions/open-fleet-verify", job)
+        self.assertNotIn("GITHUB_ENV", gate, "the gate runs the pinned release")
+        self.assertIn("engine: [this-pull-request, python]", wiring)
+        for setting in ("cargo build --release --locked -p of-cli", '"OPEN_FLEET_BIN=', '"OPEN_FLEET_ENGINE=python"',
+                        'auto-download: "false"'):
+            self.assertIn(setting, wiring)
+
     def test_compiled_binary_smoke_if_present(self):
         ext = ".exe" if os.name == "nt" else ""
         binary = ROOT / "target" / "release" / f"open-fleet{ext}"
         if not binary.is_file():
+            if os.environ.get("OPEN_FLEET_REQUIRE_BINARY") == "1":
+                self.fail(f"OPEN_FLEET_REQUIRE_BINARY=1, and there is no engine at {binary}")
             return
         version = (ROOT / "ENGINE_VERSION").read_text(encoding="utf-8").strip()
         r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True)

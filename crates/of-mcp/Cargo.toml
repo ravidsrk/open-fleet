@@ -2,16 +2,18 @@
 name = "of-mcp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 
 [dependencies]
-of-catalog = { path = "../of-catalog" }
-of-common = { path = "../of-common" }
-of-floor = { path = "../of-floor" }
-of-install = { path = "../of-install" }
-of-ledgers = { path = "../of-ledgers" }
-of-verify = { path = "../of-verify" }
+of-catalog.workspace = true
+of-common.workspace = true
+of-floor.workspace = true
+of-install.workspace = true
+of-ledgers.workspace = true
+of-verify.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

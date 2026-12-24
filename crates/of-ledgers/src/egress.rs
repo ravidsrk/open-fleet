@@ -1196,7 +1196,7 @@ fn write_receipt_portable(input: &PortableReceiptInput<'_>) -> Result<EgressReco
     let line = format!("{}\n", rec.canonical_line());
 
     let mut rand_bytes = [0u8; 12];
-    getrandom::getrandom(&mut rand_bytes).map_err(|e| format!("rng failed: {e}"))?;
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("rng failed: {e}"))?;
     let tmp_name = format!(
         ".egress-{}-{}.tmp",
         std::process::id(),
@@ -1790,7 +1790,7 @@ mod tests {
     fn test_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         let mut rand_bytes = [0u8; 6];
-        let _ = getrandom::getrandom(&mut rand_bytes);
+        let _ = getrandom::fill(&mut rand_bytes);
         p.push(format!(
             "of-egress-test-{label}-{}-{}",
             std::process::id(),

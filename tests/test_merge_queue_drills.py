@@ -339,6 +339,68 @@ class RestartDrills(DrillCase):
         self.assertIn("ack", out["steps"][0], "the restart did not settle the owed acknowledgement first")
 
 
+class InFlightMergeSameOwner(DrillCase):
+    """Characterization (#811 CT-10): the owner whose merge stopped half way cannot leave, replace
+    or outrun it; it settles first. The stop is the in-process boundary hook, so nothing is timed."""
+
+    class Stopped(Exception):
+        pass
+
+    def stop_at(self, stage: str) -> tuple[str, dict]:
+        """The token and first unit of a two-unit train whose head merge stopped at `stage`."""
+        rc, out = self.w.cli("acquire", "--base", W.BASE, "--holder", "A")
+        self.assertEqual(rc, 0, out)
+        token, units = out["token"], [self.w.unit(n) for n in ("alpha", "beta")]
+        for u in units:
+            self.assertEqual(self.w.cli("enqueue", "--token", token, "--payload", json.dumps(u), "--run", "r1")[0], 0)
+        self.assertEqual(self.w.cli("plan", "--token", token)[0], 0)
+        mq = self.w.queue(W.load_module())
+
+        def boundary(at, _info):
+            if at == stage:
+                raise self.Stopped(at)
+
+        mq.on_boundary = boundary
+        with self.assertRaises(self.Stopped):
+            mq.merge(token)
+        self.assertEqual(self.states(), ["merging", "queued"])
+        return token, units[0]
+
+    def states(self) -> list[str]:
+        return [e["state"] for e in self.status()["all"]]
+
+    def test_a_merge_that_never_reached_the_remote_is_requeued(self):
+        token, unit = self.stop_at("intent_recorded")
+        rc, out = self.w.cli("release", "--token", token)
+        self.assertEqual((rc, out.get("code")), (1, "merge_in_flight"), out)
+        rc, out = self.w.cli("enqueue", "--token", token, "--run", "r1", "--payload",
+                             json.dumps({**unit, "reviewed_sha": "0123456789" * 4}))
+        self.assertEqual((rc, out.get("code")), (1, "unit_in_flight"), out)
+        rc, out = self.w.cli("reconcile", "--token", token)
+        self.assertEqual((rc, [(d["resolution"], d["reason"]) for d in out["reconciled"]]),
+                         (0, [("requeued", "remote merge never landed")]), out)
+        self.assertEqual(self.states(), ["queued", "queued"])
+        self.assertEqual(self.w.merge_log(), [])
+
+    def test_a_merge_the_remote_took_is_adopted(self):
+        token, _unit = self.stop_at("remote_merged")
+        rc, out = self.w.cli("reconcile", "--token", token)
+        self.assertEqual((rc, [(d["resolution"], d["treeMatchesTested"]) for d in out["reconciled"]]),
+                         (0, [("merged", True)]), out)
+        self.assertEqual(self.states(), ["merged", "queued"])
+        self.assertEqual(len(self.w.merge_log()), 1)
+
+    def test_nothing_proceeds_while_the_outcome_is_unknown(self):
+        token, _unit = self.stop_at("intent_recorded")
+        self.w.set_gh(lambda s: s.__setitem__("offline", True))
+        for op in ("reconcile", "merge", "plan"):
+            with self.subTest(op):
+                rc, out = self.w.cli(op, "--token", token)
+                self.assertEqual((rc, out.get("code")), (1, "merge_outcome_unknown"), out)
+        self.assertEqual(self.states(), ["merging", "queued"])
+        self.assertEqual(self.w.merge_log("start"), [])
+
+
 class LocalMergeRecoveryDrill(RestartDrills):
     """The same restarts on the no-gh lane: reconciled through git ancestry alone."""
 

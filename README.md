@@ -107,7 +107,7 @@ Pre-built binaries, SHA-256 checksums, and a Homebrew formula (`open-fleet.rb`) 
 
 ```bash
 git clone https://github.com/ravidsrk/open-fleet.git && cd open-fleet
-pip install --no-build-isolation -e .   # or run directly via `python3 -m open_fleet`
+pip install -e .                        # or run directly via `python3 -m open_fleet`
 open-fleet doctor                       # check Python, git, runtime, harnesses & hooks
 open-fleet demo --include-first-run     # see verify.py catch a gamed manifest live (zero spend)
 open-fleet route "review PR #42"        # pick the right mission + copy-ready launch prompt

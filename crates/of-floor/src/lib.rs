@@ -1701,6 +1701,20 @@ mod tests {
         }
     }
 
+    /// UP-08 (#811): the guarded values of a file do not depend on its line endings, and a file
+    /// that uses TOML 1.1 elsewhere still shows what changed in them.
+    #[test]
+    fn up08_guarded_toml_values_survive_crlf_and_toml_1_1() {
+        let sections = |text: &str| rules::pyproject_guarded_sections(Some(text)).expect(text);
+        let unix = "[tool.coverage.run]\nnote = \"\"\"a\nb\"\"\"\nbranch = true\n";
+        assert_eq!(sections(unix), sections(&unix.replace('\n', "\r\n")));
+
+        let newer = "[tool.x]\nt = {\n  a = 1, # one\n}\nesc = \"\\x41\"\n\n[tool.ruff]\nline-length = 100\n";
+        assert_eq!(sections(newer), sections(&newer.replace("a = 1", "a = 2")));
+        assert_ne!(sections(newer), sections(&newer.replace("100", "200")));
+        assert!(rules::pyproject_guarded_sections(Some("[tool.ruff\n")).is_err());
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         let nanos = std::time::SystemTime::now()
