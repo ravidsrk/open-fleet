@@ -13,7 +13,8 @@ delegation, never drifting from exit codes or fail-closed guarantees.
 ## Global Contract
 
 - Binary name: `open-fleet` (Cargo package `of-cli`).
-- Version: `open-fleet --version` prints `open-fleet <ENGINE_VERSION>`.
+- Version: `open-fleet --version` prints `open-fleet <ENGINE_VERSION>`. The Python CLI is versioned
+  with the catalog, not the engine, and says which it is: `open-fleet <VERSION> (python)`.
 - Never exits `0` on an unreadable repository, malformed diff, invalid key, or missing ref:
   every could-not-run condition exits `2` (`EXIT_CANNOT_RUN`).
 - No secret value or matched credential text is ever printed to stdout or stderr; only rule IDs,
