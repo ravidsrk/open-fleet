@@ -413,13 +413,19 @@ def _blocking_requirements(state: dict[str, Any]) -> list[str]:
     return blockers
 
 
-def build_phase_packet(state: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
-    """Build the <5K-token progressive context packet for the session's active phase only."""
+def build_phase_packet(
+    state: dict[str, Any], root: Path | None = None, *, mission: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build the <5K-token progressive context packet for the session's active phase only.
+
+    ``mission`` is the session's catalog entry when the caller already holds it. Looking it up parses
+    the whole catalog, which adds up for a caller that builds many packets.
+    """
     base_root = (root or find_catalog_root()).resolve()
     phases = state.get("phases") or []
     idx = min(max(0, int(state.get("current_phase_index") or 0)), max(0, len(phases) - 1))
     phase = phases[idx] if phases else {"id": "unknown", "title": "Unknown", "playbooks": [], "directive": ""}
-    mission_info = get_mission(state["mission"], base_root) or {}
+    mission_info = mission or get_mission(state["mission"], base_root) or {}
 
     # Load only the current phase's playbooks, budgeted tightly to guarantee <5K tokens total.
     playbooks_in = list(phase.get("playbooks") or [])
@@ -703,7 +709,7 @@ def benchmark_progressive_savings(root: Path | None = None) -> dict[str, Any]:
                 "receipts": {},
                 "full_activation_budget_tokens": m["activation_budget_tokens"],
             }
-            pkt = build_phase_packet(stub, base_root)
+            pkt = build_phase_packet(stub, base_root, mission=m)
             tok = pkt["token_budget"]["phase_tokens_est"]
             max_phase_tok = max(max_phase_tok, tok)
             min_phase_tok = min(min_phase_tok, tok)

@@ -11,6 +11,7 @@ use of_install::{which, HARNESS_PROFILES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -193,15 +194,53 @@ fn stage_pinned_checkout(repo: &Path, head_sha: &str) -> Result<tempfile::TempDi
     Ok(tmp)
 }
 
+/// What a git call printed, or nothing when it failed.
+fn git_text(repo: &Path, args: &[&str], blanks: &[(OsString, OsString)]) -> String {
+    run_git_repo(repo, args, blanks)
+        .ok()
+        .filter(|o| o.code == 0)
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The branch and commit checked out in `repo`, and the base a review of it most likely wants.
+/// Each is empty when git cannot say: outside a repository, or, for the branch, on a detached HEAD.
+pub fn review_defaults(repo: &Path) -> Value {
+    const USUAL: [&str; 4] = ["origin/main", "origin/master", "main", "master"];
+    let blanks = driver_blanks(repo).unwrap_or_default();
+    let ask = |args: &[&str]| git_text(repo, args, &blanks);
+    let mut base = ask(&[
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+    ]);
+    if base.is_empty() {
+        // no remote, or a clone that never recorded its default branch
+        let known = ask(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+            "refs/heads/main",
+            "refs/heads/master",
+        ]);
+        base = USUAL
+            .into_iter()
+            .find(|usual| known.lines().any(|line| line == *usual))
+            .unwrap_or_default()
+            .to_string();
+    }
+    json!({
+        "branch": ask(&["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        "head": ask(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+        "base": base,
+    })
+}
+
 fn git_info(repo: &Path, base: &str, pinned_head: Option<&str>) -> GitMeta {
     let blanks = driver_blanks(repo).unwrap_or_default();
-    let run_s = |args: &[&str]| -> String {
-        run_git_repo(repo, args, &blanks)
-            .ok()
-            .filter(|o| o.code == 0)
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    };
+    let run_s = |args: &[&str]| git_text(repo, args, &blanks);
     let head_target = pinned_head.unwrap_or("HEAD");
     let base_spec = format!("{base}^{{commit}}");
     let head_commit_spec = format!("{head_target}^{{commit}}");
@@ -739,6 +778,47 @@ mod tests {
             ],
         );
         git_ok(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn review_defaults_name_the_branch_and_the_base_it_would_merge_into() {
+        let tmp = TempDir::new().expect("tmp");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir");
+        let base_sha = init_repo(&repo);
+        git_ok(&repo, &["checkout", "-q", "-b", "feat/x"]);
+        assert_eq!(
+            review_defaults(&repo),
+            json!({"branch": "feat/x", "head": base_sha, "base": "main"})
+        );
+        // A remote's copy of the default branch wins over the local one.
+        git_ok(
+            &repo,
+            &["update-ref", "refs/remotes/origin/main", &base_sha],
+        );
+        assert_eq!(review_defaults(&repo)["base"], "origin/main");
+        // What the remote itself calls its default branch wins over a usual name.
+        git_ok(
+            &repo,
+            &["update-ref", "refs/remotes/origin/develop", &base_sha],
+        );
+        git_ok(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
+        );
+        git_ok(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            review_defaults(&repo),
+            json!({"branch": "", "head": base_sha, "base": "origin/develop"})
+        );
+        assert_eq!(
+            review_defaults(&tmp.path().join("nowhere")),
+            json!({"branch": "", "head": "", "base": ""})
+        );
     }
 
     #[test]

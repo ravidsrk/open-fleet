@@ -481,6 +481,17 @@ fn blocking_requirements(state: &Map<String, Value>) -> Vec<String> {
 }
 
 pub fn build_phase_packet(state: &Map<String, Value>, root: &Path) -> Value {
+    let mission_name = state.get("mission").and_then(|v| v.as_str()).unwrap_or("");
+    phase_packet_for(state, root, get_mission(root, mission_name).as_ref())
+}
+
+/// The packet for a mission the caller already holds. Looking a mission up parses the whole
+/// catalog, which adds up for a caller that builds many packets.
+fn phase_packet_for(
+    state: &Map<String, Value>,
+    root: &Path,
+    mission_info: Option<&Mission>,
+) -> Value {
     let empty_phases: Vec<Value> = Vec::new();
     let phases = state
         .get("phases")
@@ -497,7 +508,6 @@ pub fn build_phase_packet(state: &Map<String, Value>, root: &Path) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
     let mission_name = state.get("mission").and_then(|v| v.as_str()).unwrap_or("");
-    let mission_info = get_mission(root, mission_name);
 
     let playbooks_in: Vec<&str> = phase
         .and_then(|p| p.get("playbooks"))
@@ -1195,7 +1205,7 @@ pub fn benchmark_progressive_savings(root: &Path) -> Value {
                 "receipts": {},
                 "full_activation_budget_tokens": m.activation_budget_tokens,
             });
-            let pkt = build_phase_packet(stub_val.as_object().expect("obj"), root);
+            let pkt = phase_packet_for(stub_val.as_object().expect("obj"), root, Some(m));
             let tok = pkt
                 .get("token_budget")
                 .and_then(|t| t.get("phase_tokens_est"))
@@ -1241,6 +1251,32 @@ pub fn benchmark_progressive_savings(root: &Path) -> Value {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_packet_is_the_same_whether_its_mission_is_looked_up_or_handed_in() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let missions = list_missions(&root, None, None, true);
+        assert!(missions.len() >= 22);
+        for m in missions.iter().take(3) {
+            let phases = build_phase_plan(m);
+            for i in 0..phases.len() {
+                let state = json!({
+                    "session_id": "same",
+                    "mission": m.name,
+                    "status": "active",
+                    "current_phase_index": i,
+                    "phases": phases,
+                });
+                let state = state.as_object().expect("obj");
+                assert_eq!(
+                    phase_packet_for(state, &root, Some(m)),
+                    build_phase_packet(state, &root),
+                    "{} phase {i}",
+                    m.name
+                );
+            }
+        }
+    }
 
     #[test]
     fn planted_traversal_session_id_and_playbooks_rejected_without_escape() {
