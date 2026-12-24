@@ -93,6 +93,39 @@ class RustEnginePackaging(unittest.TestCase):
         self.assertIn("open-fleet.rb", release_wf)
         self.assertIn("publish-npm", release_wf)
 
+    def _published(self) -> list[list[str]]:
+        """The `npm` command lines of the release workflow's publish step, run against a stand-in npm."""
+        text = (ROOT / ".github" / "workflows" / "release-engine.yml").read_text(encoding="utf-8")
+        step = text.split("      - name: Publish @open-fleet/cli and platform packages", 1)[1]
+        script = "\n".join(ln[10:] for ln in step.split("        run: |\n", 1)[1].splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / "cli", root / "cli")
+            (root / "dist").mkdir()
+            for plat in (root / "cli" / "platform-packages").iterdir():
+                ext = ".exe" if plat.name.startswith("windows") else ""
+                (root / "dist" / f"open-fleet-{plat.name}{ext}").write_text("binary\n", encoding="utf-8")
+            npm = root / "bin" / "npm"
+            npm.parent.mkdir()
+            npm.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NPM_LOG"\n', encoding="utf-8")
+            npm.chmod(0o755)
+            env = {**os.environ, "PATH": f"{npm.parent}{os.pathsep}{os.environ['PATH']}", "TAG_NAME": "engine-v0.0.0",
+                   "NODE_AUTH_TOKEN": "none", "NPM_LOG": str(root / "log"), "GITHUB_STEP_SUMMARY": str(root / "summary")}
+            r = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return [ln.split() for ln in (root / "log").read_text(encoding="utf-8").splitlines()]
+
+    def test_the_release_publishes_our_folders_not_registry_packages(self):
+        """AR-142 (#811): `npm publish cli` packs the registry's unrelated package named `cli`; only a
+        path that starts with ./ is certain to mean the folder."""
+        names = []
+        for command, target, *_ in self._published():
+            self.assertEqual(command, "publish")
+            self.assertTrue(target.startswith("./"), f"npm may read {target!r} as a registry package")
+            names.append(json.loads((ROOT / target / "package.json").read_text(encoding="utf-8"))["name"])
+        wrapper = json.loads((ROOT / "cli" / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(names, [*sorted(wrapper["optionalDependencies"]), wrapper["name"]])
+
     def test_docs_and_contract_exist(self):
         contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
         self.assertIn("open-fleet floor", contract)
