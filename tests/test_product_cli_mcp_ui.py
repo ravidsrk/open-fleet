@@ -458,6 +458,28 @@ class TestMCPServer(unittest.TestCase):
         self.assertFalse(demo["result"]["isError"])
         self.assertTrue(demo["result"]["structuredContent"]["verifier_caught_gamed_manifest"])
 
+    def test_a_call_without_a_required_argument_is_an_error_for_every_tool(self):
+        """AR-81 (#811): fleet_preflight answered ok for a mission nobody named."""
+        checked = 0
+        for tool in self.server.tool_definitions():
+            required = tool["inputSchema"].get("required", [])
+            for missing in required:
+                with self.subTest(tool=tool["name"], missing=missing):
+                    out = self.server.call_tool(tool["name"], {k: "x" for k in required if k != missing})
+                    self.assertTrue(out["isError"], out)
+                    checked += 1
+        self.assertGreaterEqual(checked, 14)
+        for mission in ({}, {"mission": " "}, {"mission": None}):
+            with self.subTest(arguments=mission):
+                out = self.server.call_tool("fleet_preflight", mission)
+                self.assertEqual(out["structuredContent"]["error"], "mission is required")
+
+    def test_an_unknown_demo_kind_is_refused_not_replaced(self):
+        """AR-81 (#811): any unknown kind ran the negative-control demo and said ok."""
+        out = self.server.call_tool("fleet_run_demo", {"kind": "bogus"})
+        self.assertTrue(out["isError"], out)
+        self.assertIn("unsupported demo kind 'bogus'", out["structuredContent"]["error"])
+
     def test_framing_supports_jsonl_and_content_length(self):
         payload = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         buf_jsonl = io.BytesIO((json.dumps(payload) + "\n").encode("utf-8"))
