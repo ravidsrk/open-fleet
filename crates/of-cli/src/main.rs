@@ -843,7 +843,13 @@ fn delegate_python(subcmd: &[OsString]) -> i32 {
     }
 
     match cmd.status() {
-        Ok(st) => st.code().unwrap_or(1),
+        Ok(st) => st.code().unwrap_or_else(|| {
+            // Ended by a signal: it reached no verdict, and 1 would name one (AR-91, #811).
+            eprintln!(
+                "open-fleet: the python delegate for {name:?} was ended before it finished ({st})"
+            );
+            2
+        }),
         Err(err) => {
             eprintln!("open-fleet: failed to launch python delegate for {name:?}: {err}");
             2
