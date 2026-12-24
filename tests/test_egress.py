@@ -624,6 +624,29 @@ class TestEveryByteIsBound(EgressBase):
         self._rewrite_last(lambda r: r.update(bytes="12"))
         self._assert_tamper("bytes")
 
+    def test_a_field_the_writer_never_writes_is_tamper_with_the_chain_intact(self):
+        """Characterization (#811 CT-19): the forger recomputes the id, so only the field rules stand."""
+        self.write_one()
+        self.write_one(sink="issue-close")
+        first, last = self.lines()
+        for field, value, why in (("payload_sha256", "abc", "payload_sha256 is neither null nor a sha256"),
+                                  ("ts", "2026-01-02T00:00:00", "ts is not an ISO-8601 instant with an offset"),
+                                  ("id", "xyz", "id is not a sha256")):
+            with self.subTest(field):
+                record = {**json.loads(last), field: value}
+                if field != "id":
+                    body = json.dumps({k: v for k, v in record.items() if k != "id"}, separators=(",", ":"))
+                    record["id"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                self.ledger.write_text(first + "\n" + json.dumps(record, separators=(",", ":")) + "\n", encoding="utf-8")
+                r = self.run_egress("verify")
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn(f":2 — {why}", r.stderr)
+        self.ledger.write_text(f"{first}\n{last}\n", encoding="utf-8")
+        body = json.dumps({k: v for k, v in json.loads(last).items() if k != "id"}, separators=(",", ":"))
+        self.assertEqual(json.loads(last)["id"], hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                         "the forged ids above are the writer's own rule")
+        self.assertEqual(self.run_egress("verify").returncode, 0)
+
     def test_a_duplicated_key_is_tamper_even_with_the_same_value(self):
         self.write_one()
         lines = self.lines()

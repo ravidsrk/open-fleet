@@ -126,6 +126,13 @@ class TestArgv(unittest.TestCase):
 
 
 class TestCli(unittest.TestCase):
+    def test_disagreeing_ambient_handles_are_refused_before_orca_is_called(self):
+        """Characterization (#811 CT-20): two ambient names for this terminal, so neither is used."""
+        rc, out, err, calls = run_cli(["--question", "ship it?"], env_extra={
+            "OPEN_FLEET_TERMINAL_HANDLE": "term_a", "ORCA_TERMINAL_HANDLE": "term_b"})
+        self.assertEqual((rc, out, calls), (2, "", ""), err)
+        self.assertIn("OPEN_FLEET_TERMINAL_HANDLE='term_a' disagrees with ORCA_TERMINAL_HANDLE='term_b'", err)
+
     def test_answer_prints_verbatim(self):
         rc, out, err, calls = run_cli(["--question", "did it flake?"])
         self.assertEqual(rc, 0, err)
