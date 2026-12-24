@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -294,6 +295,57 @@ class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):
             found = self._run(ROOT, Path(tmp), "import open_fleet; print(open_fleet.find_catalog_root())")
             self.assertEqual(found.returncode, 0, found.stderr)
             self.assertEqual(found.stdout.strip(), str(ROOT.resolve()))
+
+
+class TestThePythonCliStatesItsOwnVersion(unittest.TestCase):
+    """AR-87 (#811): the engine said 1.1.1, the Python CLI 1.1.0 and an installed copy 0.0.0, with
+    nothing to tell them apart."""
+
+    LINE = re.compile(r"open-fleet (\S+) \(python\)\n")
+    CODE = "import sys; sys.path.insert(0, sys.argv.pop()); from open_fleet import cli; sys.exit(cli.main(sys.argv[1:]))"
+
+    def _version(self, site, *argv, **env):
+        r = subprocess.run([sys.executable, "-I", "-c", self.CODE, *argv, "--version", str(site)],
+                           capture_output=True, text=True, timeout=60, cwd=str(site),
+                           env={**{k: v for k, v in os.environ.items()
+                                   if k not in ("OPEN_FLEET_ROOT", "ORCA_FLEET_ROOT")}, **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        found = self.LINE.fullmatch(r.stdout)
+        self.assertIsNotNone(found, r.stdout)
+        return found.group(1)
+
+    def _site(self, base, *metadata):
+        site = base / "site"
+        shutil.copytree(ROOT / "open_fleet", site / "open_fleet", ignore=shutil.ignore_patterns("__pycache__"))
+        for where, version in metadata:
+            info = where / f"open_fleet-{version}.dist-info"
+            info.mkdir(parents=True)
+            (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: open-fleet\nVersion: {version}\n",
+                                           encoding="utf-8")
+        return site
+
+    def test_a_checkout_states_the_version_beside_the_package(self):
+        self.assertRegex(self._version(ROOT), r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+    def test_an_installed_copy_states_its_own_version_with_and_without_a_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            site = self._site(base, (base / "site", "7.8.9"))
+            self.assertEqual(self._version(site), "7.8.9")
+            self.assertEqual(self._version(site, "--root", str(ROOT)), "7.8.9")
+            self.assertEqual(self._version(site, OPEN_FLEET_ROOT=str(ROOT)), "7.8.9")
+
+    def test_without_metadata_it_names_no_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._version(self._site(Path(tmp).resolve())), "unknown")
+
+    def test_another_projects_package_of_that_name_is_not_its_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            site = self._site(base, (base / "other", "0.0.7"))
+            code = f"import sys; sys.path.append({str(base / 'other')!r}); " + self.CODE
+            with mock.patch.object(self, "CODE", code):
+                self.assertEqual(self._version(site), "unknown")
 
 
 class TestTheInstallDocsNameOurOwnPackage(unittest.TestCase):

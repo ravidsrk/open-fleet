@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from open_fleet import catalog_version, find_catalog_root
+from open_fleet import find_catalog_root, program_version
 from open_fleet.catalog import (
     catalog_overview,
     certification_summary,
@@ -638,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError as exc:
         # Never fall back to the cwd: a repository under check must not supply its own verifier.
         if args.version:
-            print(f"open-fleet {catalog_version(Path(__file__).resolve().parent.parent)}")
+            print(f"open-fleet {program_version()} (python)")
             return 0
         if not args.command:
             parser.print_help()
@@ -647,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.version:
-        print(f"open-fleet {catalog_version(root)}")
+        print(f"open-fleet {program_version()} (python)")
         return 0
     if not args.command:
         parser.print_help()
