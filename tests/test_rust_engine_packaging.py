@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -104,10 +105,40 @@ class RustEnginePackaging(unittest.TestCase):
         self.assertIn("engine_binary_sha256", engine_doc)
         self.assertIn("v1.0.0", engine_doc)
 
+    def test_ci_runs_the_compiled_binary_smoke_test_with_a_binary(self):
+        """AR-101 (#811): no job had both the test and a binary, so it returned early everywhere."""
+        name = "tests.test_rust_engine_packaging.RustEnginePackaging.test_compiled_binary_smoke_if_present"
+        self.assertEqual(self.id().rsplit(".", 1)[0], name.rsplit(".", 1)[0])
+        workflow = (ROOT / ".github" / "workflows" / "rust-engine.yml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"OPEN_FLEET_REQUIRE_BINARY=1 python3 -m unittest " + re.escape(name))
+        env = {**os.environ, "OPEN_FLEET_REQUIRE_BINARY": "1"}
+        with tempfile.TemporaryDirectory() as td:  # the same test where there is no binary
+            for rel in ("tests/test_rust_engine_packaging.py", "ENGINE_VERSION"):
+                (Path(td) / rel).parent.mkdir(exist_ok=True)
+                shutil.copy2(ROOT / rel, Path(td) / rel)
+            r = subprocess.run([sys.executable, "-m", "unittest", name], cwd=td, env=env,
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("there is no engine at", r.stderr)
+
+    def test_ci_runs_the_action_with_each_engine(self):
+        """AR-100 (#811): only the pinned release was run, so nothing tested the other two ways."""
+        workflow = (ROOT / ".github" / "workflows" / "product-package.yml").read_text(encoding="utf-8")
+        gate, wiring = workflow.split("  pr-gate:\n", 1)[1].split("  pr-gate-wiring:\n", 1)
+        for job in (gate, wiring):
+            self.assertIn("uses: ./.github/actions/open-fleet-verify", job)
+        self.assertNotIn("GITHUB_ENV", gate, "the gate runs the pinned release")
+        self.assertIn("engine: [this-pull-request, python]", wiring)
+        for setting in ("cargo build --release --locked -p of-cli", '"OPEN_FLEET_BIN=', '"OPEN_FLEET_ENGINE=python"',
+                        'auto-download: "false"'):
+            self.assertIn(setting, wiring)
+
     def test_compiled_binary_smoke_if_present(self):
         ext = ".exe" if os.name == "nt" else ""
         binary = ROOT / "target" / "release" / f"open-fleet{ext}"
         if not binary.is_file():
+            if os.environ.get("OPEN_FLEET_REQUIRE_BINARY") == "1":
+                self.fail(f"OPEN_FLEET_REQUIRE_BINARY=1, and there is no engine at {binary}")
             return
         version = (ROOT / "ENGINE_VERSION").read_text(encoding="utf-8").strip()
         r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True)

@@ -41,9 +41,45 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
+      # The gate: a released engine, pinned by digest, that this pull request cannot change.
       - name: Dogfood reusable open-fleet-verify PR action
         uses: ./.github/actions/open-fleet-verify
         with:
           base-ref: origin/${{ github.base_ref }}
           run-floor-guard: "true"
           run-diff-scope: "true"
+
+  # AR-100 (#811): the gate above runs the released engine, so nothing ran the two other ways the
+  # Action works. These legs test the wiring; the pull request is judged by the job above.
+  pr-gate-wiring:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [this-pull-request, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Build this pull request's engine
+        if: matrix.engine == 'this-pull-request'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p of-cli
+          echo "OPEN_FLEET_BIN=$PWD/target/release/open-fleet" >> "$GITHUB_ENV"
+      - name: Use the Python fallback
+        if: matrix.engine == 'python'
+        run: echo "OPEN_FLEET_ENGINE=python" >> "$GITHUB_ENV"
+      - name: Run the Action with the ${{ matrix.engine }} engine
+        uses: ./.github/actions/open-fleet-verify
+        with:
+          base-ref: origin/${{ github.base_ref }}
+          run-floor-guard: "true"
+          run-diff-scope: "true"
+          auto-download: "false"
