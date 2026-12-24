@@ -56,9 +56,9 @@ enforces it. The same job reports known vulnerabilities and withdrawn versions w
 advisory must not block an unrelated change, so read that step before a release.
 
 ```bash
-cargo build --release -p of-cli        # target/release/open-fleet
-cargo test --workspace                 # Rust unit + integration tests
-cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --locked -p of-cli  # target/release/open-fleet
+cargo test --workspace --locked           # Rust unit + integration tests
+cargo clippy --workspace --all-targets --locked -- -D warnings
 python3 -I scripts/rust_floor_oracle.py          # 153 end-to-end floor_guard CLI tests
 python3 -I scripts/rust_egress_oracle.py         # 60 end-to-end egress CLI tests
 python3 -I scripts/rust_decisions_oracle.py      # 112 end-to-end decisions CLI tests

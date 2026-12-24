@@ -43,7 +43,7 @@ jobs:
       - name: Clippy lint
         run: |
           set -euo pipefail
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Cargo unit tests
         run: |
           set -euo pipefail
