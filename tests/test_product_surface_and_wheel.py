@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -186,6 +187,26 @@ class TestWheelBuildAndFreshVenvInstall(unittest.TestCase):
         self.assertGreaterEqual(rep["mcp_tools"], 19)
         self.assertGreaterEqual(rep["mcp_resources"], 10)
         self.assertTrue(rep["cli_version"].startswith("open-fleet "))
+
+
+class TestTheEngineDocsClaimWhatIsTested(unittest.TestCase):
+    """The native engine's contract cites files that exist and claims the parity the oracles check:
+    verdicts and exit codes, not every byte (AR-83, #811)."""
+
+    def test_every_script_and_test_the_contract_cites_exists(self):
+        contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
+        cited = set(re.findall(r"(?<![\w/.-])((?:tests|scripts|runtime/scripts|open_fleet)/[\w./-]+\.(?:py|sh))",
+                               contract))
+        self.assertGreaterEqual(len(cited), 10)
+        self.assertEqual(sorted(c for c in cited if not (ROOT / c).is_file()), [])
+
+    def test_no_parity_statement_promises_identical_bytes(self):
+        for rel in ("CLI-CONTRACT.md", "docs/ENGINE.md", "docs/README.md",
+                    "crates/of-floor/src/lib.rs", "crates/of-verify/src/lib.rs"):
+            with self.subTest(file=rel):
+                text = " ".join((ROOT / rel).read_text(encoding="utf-8").replace("//!", " ").split())
+                self.assertNotRegex(text, r"(?i)(pinned|compatible|contract|behaviou?r)[^.]{0,40}byte-for-byte"
+                                          r"|(?i:byte-for-byte)[^.]{0,20}(compatible|CLI)")
 
 
 class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):

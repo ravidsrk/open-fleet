@@ -5,15 +5,15 @@
 at the repository root.
 
 Every hot-path guardrail, diff scanner, cryptographic verifier, and multi-harness installer
-moves into this binary wave by wave while staying pinned byte-for-byte to the repository's
-existing adversarial test suites (`CLI-CONTRACT.md`).
+moves into this binary wave by wave while the repository's existing adversarial test suites hold
+it to the reference's verdicts and exit codes (`CLI-CONTRACT.md`).
 
 ## Workspace Layout
 
 ```text
 Cargo.toml                    Cargo workspace root (fat LTO, stripped release binary)
 ENGINE_VERSION                Pinned engine release version (read by launchers and CI)
-CLI-CONTRACT.md               Byte-for-byte CLI behavior and exit-code contract
+CLI-CONTRACT.md               CLI behavior and exit-code contract
 scripts/open-fleet            Thin POSIX launcher (local target -> cache -> verified release)
 cli/                          npm wrapper (`npx @open-fleet/cli`) + per-platform optional packages
 crates/
