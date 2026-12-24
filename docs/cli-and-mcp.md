@@ -8,7 +8,7 @@ The `open_fleet` package provides a single zero-dependency (Python 3.11+ stdlib)
 
 ## Install the CLI
 
-From your clone of `open-fleet` (no third-party packages required):
+The Python CLI is not published on PyPI: the `open-fleet` project there is unrelated, so do not run `pip install open-fleet`. Install from your clone of this repository (no third-party packages required):
 
 ```bash
 # Editable install into your current Python environment:

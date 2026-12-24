@@ -296,5 +296,22 @@ class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):
             self.assertEqual(found.stdout.strip(), str(ROOT.resolve()))
 
 
+class TestTheInstallDocsNameOurOwnPackage(unittest.TestCase):
+    """AR-90 (#811): the PyPI name `open-fleet` belongs to an unrelated project."""
+
+    def test_no_doc_installs_the_name_from_pypi(self):
+        text = (ROOT / "docs" / "cli-and-mcp.md").read_text(encoding="utf-8")
+        install = text.split("## Install the CLI", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("not published on PyPI", install)
+        self.assertIn("do not run `pip install open-fleet`", install)
+        docs = [ROOT / "README.md", ROOT / "CLI-CONTRACT.md", ROOT / "cli" / "package.json",
+                *sorted((ROOT / "docs").glob("*.md")), *sorted((ROOT / "runtime").glob("*.md"))]
+        told = [(str(p.relative_to(ROOT)), line.strip()[:120]) for p in docs if p.is_file()
+                for line in p.read_text(encoding="utf-8").splitlines()
+                if re.search(r"\b(?:pip3?|pipx|uv(?: pip| tool)?) install\s+(?:-\S+\s+)*open-fleet\b", line)
+                and "do not run" not in line]
+        self.assertEqual(told, [], "a doc tells the reader to install someone else's package")
+
+
 if __name__ == "__main__":
     unittest.main()
