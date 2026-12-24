@@ -1,12 +1,14 @@
 # CLI Contract — `open-fleet` Engine
 
-Every native Rust verb in the `open-fleet` binary is specified here and pinned byte-for-byte
-against the repository's adversarial oracle suites (`tests/test_floor_guard.py`,
-`tests/test_rust_floor_oracle.py`, and subsequent wave oracles).
+Every native Rust verb in the `open-fleet` binary is specified here and held to the verdicts and
+exit codes of its Python or shell reference by the tests its parity oracle selects
+(`scripts/rust_<name>_oracle.py`, such as `scripts/rust_floor_oracle.py` over
+`tests/test_floor_guard.py`). The wording of a diagnostic and the key order of JSON output may
+differ between the engines, except where a selected test compares them.
 
 The canonical Markdown catalog (`skills/`, `playbooks/`, `runtime/*.md`) stays plain Markdown.
 The native binary replaces interpreter-bound hot paths one wave at a time via strangler-fig
-delegation, never drifting from exit codes, stderr diagnostics, or fail-closed guarantees.
+delegation, never drifting from exit codes or fail-closed guarantees.
 
 ## Global Contract
 
@@ -173,7 +175,7 @@ open-fleet hook --mode deny [ARGS...]
   - Self-guard over all harness hook configs, `.orca/*-pubkey` trust anchors, and `deny-hook.sh` / `open-fleet` itself; read-only (`ro`) write floor; 32-hop symlink & 64-match glob worktree boundary check; Never-list + 14 ERE regexes.
   - Native `rusqlite` WAL file-touch conflict recorder (`SCHEMA_VERSION=2` compatible with `LocalStateStore`) with coordinator escalations.
   - Multi-harness `--settings` & `--verify-settings` across all 11 supported harnesses (`claude`, `codex`, `openhands`, `goose`, `crush`, `hermes`, `opencode`, `omp`, `pi`, `jcode`, `generic`) with SHA-256 identity, C18 interpreter custody walk, and live scrubbed probes.
-- Pinned byte-for-byte via `scripts/rust_deny_hook_oracle.py` (**381/381 tests** across `test_deny_hook.py`, `test_deny_hook_multi_harness.py`, `test_deny_hook_conformance.py`, and `test_trajectory_evals.py`). Exits `0` on allow / Claude-mode JSON verdict, `2` on strict-mode deny / unreadable payload / CLI usage or `--verify-settings` refusal.
+- Held to the reference's decisions and exit codes by `scripts/rust_deny_hook_oracle.py` (**381/381 tests** across `test_deny_hook.py`, `test_deny_hook_multi_harness.py`, `test_deny_hook_conformance.py`, and `test_trajectory_evals.py`). Exits `0` on allow / Claude-mode JSON verdict, `2` on strict-mode deny / unreadable payload / CLI usage or `--verify-settings` refusal.
 
 ### `open-fleet ui | demo | status` & Binary-Bound Provenance (Phase B/C `v1.0.0`)
 

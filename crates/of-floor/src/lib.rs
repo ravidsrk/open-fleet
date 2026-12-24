@@ -1,4 +1,5 @@
-//! Native Rust `floor_guard` engine — byte-for-byte compatible with `runtime/scripts/floor_guard.py`.
+//! Native Rust `floor_guard` engine: the verdicts and exit codes of `runtime/scripts/floor_guard.py`,
+//! as far as the tests `scripts/rust_floor_oracle.py` selects compare them.
 
 pub mod rules;
 pub mod thresholds;
