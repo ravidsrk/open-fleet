@@ -122,8 +122,13 @@ fn run_raw_inner(args: &[OsString]) -> i32 {
             "--settings" => return settings::run_settings(&args[1..]),
             "--verify-settings" => return settings::run_verify_settings(&args[1..]),
             other => {
-                eprintln!("deny-hook.sh: unexpected argument: {other}");
-                eprint!("{}", settings::usage_text());
+                // Best effort, as in `deadline_refusal`: `eprintln!` panics on a stderr that cannot
+                // be written, and the panic handler would print a decision for a call never read.
+                let _ = write!(
+                    std::io::stderr(),
+                    "deny-hook.sh: unexpected argument: {other}\n{}",
+                    settings::usage_text()
+                );
                 return 2;
             }
         }

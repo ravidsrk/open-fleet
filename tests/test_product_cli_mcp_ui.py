@@ -835,6 +835,18 @@ class TestTheInstalledEntryPointHandsOverAndPassesThroughAR57(unittest.TestCase)
                     self.assertEqual(calls, [None])
                     self.assertFalse(log.exists())
 
+    def test_an_engine_that_a_signal_ended_is_not_a_verdict(self):
+        """AR-91 (#811): its negative return code left as an arbitrary exit status."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, _ = self._stub_engine(tmp)
+            stub.write_text("#!/bin/sh\nkill -9 $$\n", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc, calls = self._console(["floor", "--base", "HEAD"],
+                                          {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None})
+            self.assertEqual((rc, calls), (2, []))
+            self.assertIn("was ended by signal 9 before it finished", err.getvalue())
+
     def test_the_installed_script_and_module_run_use_the_console_entry(self):
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('open-fleet = "open_fleet.cli:console_main"', pyproject)

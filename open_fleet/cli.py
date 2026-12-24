@@ -778,6 +778,10 @@ def _maybe_exec_native(argv: list[str]) -> int | None:
     ):
         env["OPEN_FLEET_ROOT"] = str(pkg_root)
     proc = subprocess.run([str(native), *argv], env=env)
+    if proc.returncode < 0:
+        # Ended by a signal: it reached no verdict (AR-91, #811).
+        print(f"open-fleet: {native} was ended by signal {-proc.returncode} before it finished", file=sys.stderr)
+        return 2
     return proc.returncode
 
 

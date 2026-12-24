@@ -593,8 +593,9 @@ class TestCiCheckExitCodes(unittest.TestCase):
         with open(os.devnull, encoding="utf-8") as devnull:
             return subprocess.run([sys.executable, "-m", "open_fleet", "--root", str(ROOT), "ci-check",
                                    "--repo", str(repo), *argv], cwd=str(ROOT), stdin=devnull,
-                                  env={k: v for k, v in os.environ.items()
-                                       if k not in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")},
+                                  env={**{k: v for k, v in os.environ.items()
+                                          if k not in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")},
+                                       "OPEN_FLEET_ENGINE": "python"},
                                   capture_output=True, text=True, timeout=120)
 
     def test_each_outcome_has_its_own_exit_code(self):
