@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -414,6 +415,36 @@ class TestConstraintsFile(FloorGuardBase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("new-exception", r.stderr)
 
+    def test_what_each_shape_of_threshold_row_means(self):
+        """Characterization (#811 CT-16): one edited row per branch of the comparison that no test
+        reached, with the finding it gives. None is a row that must stay silent."""
+        rows = (
+            ("| T01 | retries | at most 3 retries |", "| T01 | retries | at most 30 retries, 1 warmup |", "3 -> 30"),
+            ("| T02 | memory | max 100 MB |", "| T02 | memory | max 200 MB, 3 workers |", "100 -> 200"),
+            ("| T03 | coverage | 80% line coverage |", "| T03 | coverage | 80% line, 70% branch |", "80 -> 70"),
+            ("| T04 | coverage | 80 |", "| T04 | coverage | 80 | effective 60 |", "a floor-shaped number was added: 60"),
+            ("| T05 | coverage | 80 |", "| T05 | coverage | 80 | see 2 notes |", None),
+            ("- N06: coverage 80% of lines", "- N06: coverage 80% of lines, 60% of branches", "80 -> 60"),
+            ("- N07: budget 100 ms, 5 retries", "- N07: budget 200 ms, 5 retries, 3 s warmup", None),
+            ("- N08: 80% lines, 100 cases", "- N08: 80% lines, 200 cases, 50% branches, 7 files", "80 -> 50"),
+            ("- N09: at most 3 -> 5 after review", "- N09: at most 3 -> 50 after review", "5 -> 50"),
+        )
+        head = "# CONSTRAINTS\n\n| id | dimension | floor |\n|----|-----------|-------|\n"
+        write(self.repo, "CONSTRAINTS.md", head + "".join(before + "\n" for before, _, _ in rows))
+        self.commit("the rows before")
+        git(self.repo, "branch", "-f", "main", "HEAD")
+        write(self.repo, "CONSTRAINTS.md", head + "".join(after + "\n" for _, after, _ in rows))
+        self.commit("the rows after")
+        r = run_guard(self.repo, "--base", "main")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        found = {int(line): why for line, why in
+                 re.findall(r"\[threshold-lowered\] CONSTRAINTS\.md:(\d+) \((.*)\)$", r.stderr, re.M)}
+        first = head.count("\n") + 1
+        for offset, (_before, after, why) in enumerate(rows):
+            with self.subTest(row=after):
+                self.assertEqual(found.get(first + offset), why)
+        self.assertEqual(len(found), sum(why is not None for _, _, why in rows), r.stderr)
+
     def test_a_differently_named_constraints_file_is_honored(self):
         write(self.repo, "FLOOR.md", "| D1 | coverage | 10 |\n")
         self.commit("lower floor")
@@ -695,6 +726,15 @@ class TestUntrackedAndWaivers(FloorGuardBase):
         r = self._decisions(self._row(self.ID))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("1 waived", r.stdout)
+
+    def test_a_bare_glob_or_a_substring_scope_waives_nothing(self):
+        """Characterization (#811 CT-15): a scope is matched one path segment at a time."""
+        for scope, waived in (("src/new.py", True), ("src/**", True), ("**", False), ("/**", False),
+                              ("sr/**", False), ("src/new.pyc", False), ("src", False)):
+            with self.subTest(scope=scope):
+                r = self._decisions(self._row(f"floor-waiver:silenced-checker:{scope}"))
+                self.assertEqual(r.returncode, 0 if waived else 1, r.stdout + r.stderr)
+                self.assertEqual("(1 waived)" in r.stdout, waived, r.stdout)
 
     def test_a_waiver_for_a_different_path_does_not_exempt(self):
         r = self._decisions(self._row("floor-waiver:silenced-checker:src/other.py"))
@@ -1051,6 +1091,26 @@ class TestGuardSurfaceEndToEnd(FloorGuardBase):
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "lower the floor")
         return repo
+
+    def test_a_pyproject_that_no_longer_parses_is_a_guard_surface_finding(self):
+        """Characterization (#811 CT-06): what the guard cannot read, it cannot call unchanged."""
+        base = '[project]\nname = "x"\n\n[tool.ruff]\nline-length = 100\nselect = [\n    "E",\n    "F",\n]\n'
+        cases = (("broken TOML", base.replace('    "E",\n', '    "E"\n').encode(), 1),
+                 ("not UTF-8", base.encode() + b'\n[project.urls]\nx = "\xff\xfe"\n', 1),
+                 ("deleted", None, 1),
+                 ("an unguarded table edited", base.replace('"x"', '"y"').encode(), 0))
+        for index, (what, after, want) in enumerate(cases):
+            with self.subTest(case=what):
+                repo = self._surface_repo("pyproject.toml", base, name=f"toml{index}")
+                if after is None:
+                    (repo / "pyproject.toml").unlink()
+                else:
+                    (repo / "pyproject.toml").write_bytes(after)
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "edit")
+                r = run_guard(repo, "--base", "main")
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                self.assertEqual("[guard-surface] pyproject.toml:" in r.stderr, bool(want), r.stderr)
 
     def test_an_ini_file_the_strict_parser_refuses_is_flagged(self):
         # setup.cfg / tox.ini are read with strict configparser: a repeated section or option is
@@ -2060,6 +2120,21 @@ class TestWaiversFromTheBaseRefP17(FloorGuardBase):
         code, out, err = run_main(self.repo, "--base", "main")
         self.assertEqual(code, 0, err)
         self.assertIn("(1 waived)", out)
+
+    def test_a_signed_row_on_a_base_that_pins_no_key_grants_nothing(self):
+        """Characterization (#811 CT-05): a signature that nothing can verify is no grant, also when
+        the change itself brings the key."""
+        seed = os.urandom(32)
+        for name, pin in (("no pin", {}), ("the change pins it", self._pin(seed))):
+            with self.subTest(name):
+                land_on_base(self.repo, {"docs/DECISIONS.md": self._signed_row(seed) + "\n"})
+                for rel, text in pin.items():
+                    write(self.repo, rel, text)
+                r = run_guard(self.repo, "--base", "main")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("[silenced-checker] src/new.py", r.stderr)
+                self.assertIn("carries a grant signature but no human grant pubkey is pinned", r.stderr)
+                self.assertNotIn("waived", r.stdout)
 
     def test_a_taste_or_unsourced_allow_on_the_base_does_not_grant_and_is_named(self):
         for klass, source, why in (("taste", "", "not one-way"),
