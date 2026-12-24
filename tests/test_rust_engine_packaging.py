@@ -126,6 +126,15 @@ class RustEnginePackaging(unittest.TestCase):
         wrapper = json.loads((ROOT / "cli" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(names, [*sorted(wrapper["optionalDependencies"]), wrapper["name"]])
 
+    def test_every_npm_package_names_its_own_repository(self):
+        """UP-28 (#811): npm ties a package to its source, and to a trusted publisher, by this field,
+        letter for letter, and nothing else in CI would notice a typo in it."""
+        for folder in ("cli", *(f"cli/platform-packages/{p.name}" for p in (ROOT / "cli" / "platform-packages").iterdir())):
+            with self.subTest(folder):
+                package = json.loads((ROOT / folder / "package.json").read_text(encoding="utf-8"))
+                self.assertEqual(package["repository"], {
+                    "type": "git", "url": "https://github.com/ravidsrk/open-fleet.git", "directory": folder})
+
     def test_docs_and_contract_exist(self):
         contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
         self.assertIn("open-fleet floor", contract)
