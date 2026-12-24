@@ -206,8 +206,10 @@ runs:
               chmod 700 "$dl_dir"
               bin_path="$dl_dir/open-fleet"
               base_url="https://github.com/ravidsrk/open-fleet/releases/download/engine-v${OF_ENGINE_VERSION}"
-              curl -fsSL -o "$dl_dir/$asset" "$base_url/$asset"
-              curl -fsSL -o "$dl_dir/$asset.sha256" "$base_url/$asset.sha256"
+              # AR-97 (#811): HTTPS only, also across redirects, and bounded in time.
+              for file in "$asset" "$asset.sha256"; do
+                curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 300 -o "$dl_dir/$file" "$base_url/$file"
+              done
               # AR-133 (#811): compare the digest of the file that was downloaded, as the three
               # installers do. The .sha256's file-name column is not trusted (`--check` verified
               # whatever file a line named), and only a 64-hex SHA-256 is accepted.

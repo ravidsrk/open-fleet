@@ -668,6 +668,65 @@ class TheDownloadChecksumIsEnforcedAR66(unittest.TestCase):
         # Without Node.js on the host only the next-strongest fact holds: no default to 1.
         self.assertNotIn("? 1", (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8"))
 
+    def test_every_download_is_https_only_and_bounded(self):
+        """AR-97 (#811): a stalled release host held the launcher, the wrapper and the CI step for good."""
+        for rel in ("scripts/open-fleet", "scripts/install-engine.sh",
+                    ".github/actions/open-fleet-verify/action.yml"):
+            lines = [ln.strip() for ln in (ROOT / rel).read_text(encoding="utf-8").splitlines()]
+            curls = [ln for ln in lines if ln.startswith("curl -")]
+            wgets = [ln for ln in lines if ln.startswith("wget -")]
+            self.assertTrue(curls, rel)
+            for ln in curls:
+                for flag in ("--proto '=https'", "--tlsv1.2", "--connect-timeout 15", "--max-time 300",
+                             "--retry 3", "--retry-max-time 300"):
+                    self.assertIn(flag, ln, rel)
+            for ln in wgets:
+                self.assertRegex(ln, r"(--timeout=|-T )30\b", rel)
+
+    # What a host does that never answers, answers for ever, or trickles. Each long timer of the
+    # wrapper runs out at once here, and `timeout` is the event Node raises for the option.
+    BAD_HOST_SHIM = (
+        "const https = require('https'); const { EventEmitter } = require('events');\n"
+        "const { Readable } = require('stream'); const later = global.setTimeout;\n"
+        "global.setTimeout = (f, ms, ...a) => later(f, ms >= 60000 ? 300 : ms, ...a);\n"
+        "https.get = function (url, opts, cb) {\n"
+        "  const req = new EventEmitter(); let res; const block = Buffer.alloc(8 << 20);\n"
+        "  req.destroy = () => { if (res) res.destroy(); };\n"
+        "  if (process.env.BAD_HOST === 'silent') {\n"
+        "    if (opts.timeout > 0) later(() => req.emit('timeout'), 10);\n"
+        "    later(() => process.exit(77), 5000);\n"
+        "    return req;\n"
+        "  }\n"
+        "  let sent = 0;\n"
+        "  res = process.env.BAD_HOST === 'endless'\n"
+        "    ? new Readable({ read() { this.push(sent++ < 40 ? block : null); } })\n"
+        "    : new Readable({ read() { later(() => this.push(sent++ < 200 ? 'x' : null), 25); } });\n"
+        "  res.statusCode = 200; res.headers = {}; process.nextTick(() => cb(res));\n"
+        "  return req;\n"
+        "};\n"
+    )
+
+    def test_the_npm_wrapper_gives_up_on_a_host_that_stalls_or_never_ends(self):
+        node = shutil.which("node")
+        pkg = self.tmp / "pkg-bounds" / "cli"
+        (pkg / "bin").mkdir(parents=True)
+        for rel in ("bin/open-fleet.js", "package.json"):
+            shutil.copy2(ROOT / "cli" / rel, pkg / rel)
+        (self.tmp / "bad-host.js").write_text(self.BAD_HOST_SHIM, encoding="utf-8")
+        cases = {"silent": "nothing received for 30 s", "endless": "more than 268435456 bytes",
+                 "trickle": "no complete answer within 300 s"}
+        for host, why in (cases.items() if node else ()):
+            with self.subTest(host=host):
+                r = self.run_tool([node, "-r", str(self.tmp / "bad-host.js"),
+                                   str(pkg / "bin" / "open-fleet.js"), "doctor"], self.tmp,
+                                  BAD_HOST=host, OPEN_FLEET_CACHE_DIR=str(self.tmp / f"cache-{host}"))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(why, r.stderr)
+        # Without Node.js on the host only the next-strongest fact holds: the three limits.
+        js = (ROOT / "cli" / "bin" / "open-fleet.js").read_text(encoding="utf-8")
+        for limit in ("timeout: IDLE_TIMEOUT_MS", "size > MAX_DOWNLOAD_BYTES", "DOWNLOAD_TIMEOUT_MS\n    );"):
+            self.assertIn(limit, js)
+
     ACTION_TOOLS = ("bash", "sh", "uname", "mktemp", "chmod", "mv", "grep", "tr", "sed", "cat", "dirname",
                     "pwd", "cp", "rm", "env", "awk", "printf", "true", "false", "ls")
 

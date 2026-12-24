@@ -11,6 +11,10 @@ const path = require("path");
 const pkg = require("../package.json");
 const VERSION = pkg.version;
 const DEFAULT_RELEASE_REPO = "ravidsrk/open-fleet";
+// No download waits, or grows in memory, without a bound (AR-97, #811).
+const IDLE_TIMEOUT_MS = 30 * 1000;
+const DOWNLOAD_TIMEOUT_MS = 300 * 1000;
+const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 
 const PLATFORM_MAP = {
   "darwin-arm64": { pkg: "@open-fleet/cli-darwin-arm64", asset: "open-fleet-darwin-arm64", bin: "open-fleet" },
@@ -119,8 +123,26 @@ function downloadBuffer(rawUrl, redirectsLeft = 5) {
       reject(err);
       return;
     }
-    https
-      .get(parsed, { headers: { "User-Agent": `open-fleet-cli/${VERSION}` } }, (res) => {
+    const stop = (why) => {
+      reject(new Error(`${why} fetching ${parsed.toString()}`));
+      req.destroy();
+    };
+    const deadline = setTimeout(
+      () => stop(`no complete answer within ${DOWNLOAD_TIMEOUT_MS / 1000} s`),
+      DOWNLOAD_TIMEOUT_MS
+    );
+    const done = (settle) => (value) => {
+      clearTimeout(deadline);
+      settle(value);
+    };
+    resolve = done(resolve);
+    reject = done(reject);
+    const options = {
+      headers: { "User-Agent": `open-fleet-cli/${VERSION}` },
+      timeout: IDLE_TIMEOUT_MS,
+    };
+    const req = https
+      .get(parsed, options, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           if (redirectsLeft <= 0) {
             res.resume();
@@ -145,10 +167,19 @@ function downloadBuffer(rawUrl, redirectsLeft = 5) {
           return;
         }
         const chunks = [];
-        res.on("data", (c) => chunks.push(c));
+        let size = 0;
+        res.on("data", (c) => {
+          size += c.length;
+          if (size > MAX_DOWNLOAD_BYTES) {
+            stop(`more than ${MAX_DOWNLOAD_BYTES} bytes`);
+            return;
+          }
+          chunks.push(c);
+        });
         res.on("end", () => resolve(Buffer.concat(chunks)));
         res.on("error", reject);
       })
+      .on("timeout", () => stop(`nothing received for ${IDLE_TIMEOUT_MS / 1000} s`))
       .on("error", reject);
   });
 }
