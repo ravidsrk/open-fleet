@@ -173,7 +173,7 @@ open-fleet hook --mode deny [ARGS...]
   - Self-guard over all harness hook configs, `.orca/*-pubkey` trust anchors, and `deny-hook.sh` / `open-fleet` itself; read-only (`ro`) write floor; 32-hop symlink & 64-match glob worktree boundary check; Never-list + 14 ERE regexes.
   - Native `rusqlite` WAL file-touch conflict recorder (`SCHEMA_VERSION=2` compatible with `LocalStateStore`) with coordinator escalations.
   - Multi-harness `--settings` & `--verify-settings` across all 11 supported harnesses (`claude`, `codex`, `openhands`, `goose`, `crush`, `hermes`, `opencode`, `omp`, `pi`, `jcode`, `generic`) with SHA-256 identity, C18 interpreter custody walk, and live scrubbed probes.
-- Pinned byte-for-byte via `scripts/rust_deny_hook_oracle.py` (**371/371 tests** across `test_deny_hook.py`, `test_deny_hook_multi_harness.py`, `test_deny_hook_conformance.py`, and `test_trajectory_evals.py`). Exits `0` on allow / Claude-mode JSON verdict, `2` on strict-mode deny / unreadable payload / CLI usage or `--verify-settings` refusal.
+- Pinned byte-for-byte via `scripts/rust_deny_hook_oracle.py` (**376/376 tests** across `test_deny_hook.py`, `test_deny_hook_multi_harness.py`, `test_deny_hook_conformance.py`, and `test_trajectory_evals.py`). Exits `0` on allow / Claude-mode JSON verdict, `2` on strict-mode deny / unreadable payload / CLI usage or `--verify-settings` refusal.
 
 ### `open-fleet ui | demo | status` & Binary-Bound Provenance (Phase B/C `v1.0.0`)
 

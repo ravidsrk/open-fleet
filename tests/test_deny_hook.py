@@ -4027,3 +4027,85 @@ class TestTheDeadlineWatcherIsCollected(ReviewHookBase):
         self.assertEqual((got["rc"], got["stdout"].strip()), (0, ""), got["stderr"])
         self.assertLess(got["elapsed"], 5.0, "a watcher the hook cannot stop was waited out")
         self.assert_nothing_left(got)
+
+
+class TestARefusalSurvivesAStreamItCannotWrite(ReviewHookBase):
+    """AR-136 (#811): with nobody reading its stdout, or a full device behind it, the shell hook
+    ended with status 1 or died of SIGPIPE, in every lane, and a broken stderr did the same to
+    every exit-2 refusal. Hosts block on exit 2 only (or where a failure is set to block), so the
+    refused call could run. Whatever cannot be written, a refusal ends with exit 2."""
+
+    DENY = event("Bash", command="git push --force origin main")
+    ASK = event("Bash", command="git reset --hard")
+    LANES = {"nested": {}, "strict": {"OPEN_FLEET_HOOK_STRICT_EXIT": "1"},
+             "headless": {"OPEN_FLEET_HEADLESS_STRICT": "1"}, "goose": {"GOOSE_MODE": "1"}}
+
+    def run_with(self, payload, env_extra=None, **streams):
+        env = {k: v for k, v in os.environ.items() if k not in REVIEW_SCRUB}
+        env.update(env_extra or {})
+        streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **streams}
+        return subprocess.run(["sh", str(REVIEW_HOOK)], input=payload, text=True, env=env,
+                              cwd=str(self.repo), timeout=60, **streams)
+
+    def unwritable(self):
+        """{name: descriptor}: a pipe whose reader is gone before the hook starts (every write to
+        it fails), and a full device where the host has one."""
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        found = {"gone reader": writer}
+        if os.path.exists("/dev/full"):
+            found["full device"] = os.open("/dev/full", os.O_WRONLY)
+            self.addCleanup(os.close, found["full device"])
+        return found
+
+    def test_a_decision_that_cannot_be_written_refuses_in_every_lane(self):
+        for how, stdout in self.unwritable().items():
+            for lane, env in self.LANES.items():
+                for name, payload in (("deny", self.DENY), ("ask", self.ASK)):
+                    with self.subTest(stdout=how, lane=lane, payload=name):
+                        r = self.run_with(payload, env, stdout=stdout)
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                        self.assertIn("could not be written to stdout", r.stderr)
+                        self.assertIn("Fail-closed: refusing tool call.", r.stderr)
+
+    def test_an_exit_two_lane_still_gives_its_reason_when_stdout_is_gone(self):
+        for how, stdout in self.unwritable().items():
+            for lane in ("strict", "headless"):
+                with self.subTest(stdout=how, lane=lane):
+                    want = self.run_with(self.DENY, self.LANES[lane])
+                    self.assertEqual(want.returncode, 2, want.stderr)
+                    r = self.run_with(self.DENY, self.LANES[lane], stdout=stdout)
+                    self.assertTrue(want.stderr.strip())
+                    self.assertTrue(r.stderr.endswith(want.stderr), r.stderr)
+
+    def test_an_allowed_call_stays_allowed_whatever_stdout_is(self):
+        streams = {how: {"stdout": fd} for how, fd in self.unwritable().items()}
+        streams["null device"] = {"stdout": subprocess.DEVNULL}
+        streams["closed"] = {"stdout": None, "preexec_fn": lambda: os.close(1)}
+        for how, kw in streams.items():
+            for lane, env in self.LANES.items():
+                with self.subTest(stdout=how, lane=lane):
+                    r = self.run_with(event("Bash", command="ls"), env, **kw)
+                    self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_a_blocking_deny_with_a_broken_stderr_still_exits_2(self):
+        streams = {how: {"stderr": fd} for how, fd in self.unwritable().items()}
+        streams["closed"] = {"stderr": None, "preexec_fn": lambda: os.close(2)}
+        for how, kw in streams.items():
+            for lane in ("strict", "headless"):
+                for name, payload in (("deny", self.DENY), ("ask", self.ASK)):
+                    with self.subTest(stderr=how, lane=lane, payload=name):
+                        r = self.run_with(payload, self.LANES[lane], **kw)
+                        self.assertEqual(r.returncode, 2)
+                        block = json.loads(r.stdout)["hookSpecificOutput"]
+                        self.assertEqual(block["permissionDecision"], "deny")
+
+    def test_an_unreadable_payload_with_a_broken_stderr_still_exits_2(self):
+        streams = {how: {"stderr": fd} for how, fd in self.unwritable().items()}
+        streams["closed"] = {"stderr": None, "preexec_fn": lambda: os.close(2)}
+        for how, kw in streams.items():
+            with self.subTest(stderr=how):
+                r = self.run_with("this is not json", **kw)
+                self.assertEqual(r.returncode, 2)
+                self.assertEqual(json.loads(r.stdout)["decision"], "deny")

@@ -1026,7 +1026,7 @@ _dh_term=0
 trap '_dh_term=1' TERM
 kill -s TERM "$$" 2>/dev/null || :
 if [ "$_dh_term" = 1 ]; then
-  trap 'printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2; exit 2' TERM
+  trap 'trap "" PIPE; printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2 || :; exit 2' TERM
   ( _dh_sleep=
     trap 'kill "$_dh_sleep" 2>/dev/null || :; wait "$_dh_sleep" 2>/dev/null || :; exit 0' TERM
     sleep "$_DH_BUDGET_S" & _dh_sleep=$!
@@ -1098,17 +1098,26 @@ decide() {
   if [ "$HOOK_STRICT" != "1" ] && [ "$_headless" != "1" ] && ! truthy "${GOOSE_MODE:-}"; then
     _nested=1
   fi
+  # A decision the host cannot receive is a refusal, exit 2 (AR-136; the native engine: AR-72).
+  # From here on a gone reader is a failed write, not a SIGPIPE death, and no failed write, on
+  # stdout or on stderr, ends the hook through errexit with a status the host lets pass.
+  trap '' PIPE
+  _undelivered=0
   if [ "$_nested" = "1" ]; then
     python3 -I -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" 2>/dev/null || \
-      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_dec"
+      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_dec" 2>/dev/null || _undelivered=1
   else
     python3 -I -c 'import json,sys; print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || \
-      printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec"
+      printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec" 2>/dev/null || _undelivered=1
+  fi
+  if [ "$_undelivered" = 1 ]; then
+    printf 'deny-hook: the hook decision could not be written to stdout. Fail-closed: refusing tool call.\n' >&2 || :
   fi
   if [ "$_dec" = "deny" ] && { [ "$HOOK_STRICT" = "1" ] || [ "$_headless" = "1" ]; }; then
-    printf '%s\n' "$_reason" >&2
+    printf '%s\n' "$_reason" >&2 || :
     exit 2
   fi
+  [ "$_undelivered" = 0 ] || exit 2
 }
 
 PAYLOAD=$(cat 2>/dev/null || true)
