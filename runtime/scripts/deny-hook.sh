@@ -1009,8 +1009,8 @@ fi
 # host's pipes (it would keep the host waiting) and is stopped AND waited for when the hook
 # exits, as it waits for its own sleep (AR-127): an uncollected child stays a zombie wherever
 # pid 1 does not reap, and two per call exhaust a pids limit. The trap waits for a running
-# child, so the one long child, the payload reader, carries the same budget as signal.alarm:
-# killed, it exits non-zero and the payload is refused below.
+# child, so the two that can be long, the read of stdin and the payload reader, carry the same
+# budget as signal.alarm: killed, they exit non-zero and the payload is refused below.
 _DH_BUDGET_MS=10000
 case "${OPEN_FLEET_HOOK_DEADLINE_MS:-}" in
   ''|*[!0-9]*) ;;
@@ -1147,7 +1147,12 @@ if stat.S_ISCHR(out.st_mode) and out.st_rdev == null:
   [ "$_sent" = 0 ] || exit 2
 }
 
-PAYLOAD=$(cat 2>/dev/null || true)
+# The deadline's trap cannot run while a substitution waits for its child, so the read of stdin
+# carries the budget itself (AR-139): killed, it delivers nothing and the trap, or the
+# unreadable-payload refusal below, answers. It writes only what it has read to the end.
+PAYLOAD=$(python3 -I -S -c 'import signal,sys
+signal.alarm(int(sys.argv[1]))
+sys.stdout.buffer.write(sys.stdin.buffer.read())' "$_DH_BUDGET_S" 2>/dev/null || true)
 
 # Extract tool_name, tool_input.command and tool_input.file_path as three lines.
 # A parse failure (or no python3) exits non-zero here and DENIES below.
