@@ -113,11 +113,15 @@ open-fleet mcp --print-config cursor
 
 ### Exposed MCP Primitives
 
-- **19 Tools:**
+The two servers do not expose the same set. The native engine's `open-fleet mcp` serves 25 tools and 7 resources; the Python server (`python -m open_fleet.mcp_server`) serves 19 tools and 10 resources.
+
+- **Tools in both servers (19):**
   - *Core & Verification:* `fleet_doctor`, `fleet_route_mission`, `fleet_list_missions`, `fleet_get_mission`, `fleet_preflight`, `fleet_verify_manifest`, `fleet_floor_check`, `fleet_diff_scope`, `fleet_status`, `fleet_certification`, `fleet_decisions`, `fleet_run_demo`.
   - *Progressive State Machines (<5K tok/phase):* `fleet_session_start`, `fleet_session_packet`, `fleet_session_approve_gate`, `fleet_session_advance`, `fleet_session_list`.
   - *Solo Review & Readiness:* `fleet_solo_review`, `fleet_readiness`.
-- **10 Resources:** `open-fleet://catalog/overview`, `open-fleet://catalog/missions`, `open-fleet://runtime/capabilities`, `open-fleet://runtime/certification`, `open-fleet://runtime/pins`, `open-fleet://runtime/quarantine`, `open-fleet://state/status`, `open-fleet://governance/decisions`, `open-fleet://sessions/list`, `open-fleet://readiness/report` (plus `open-fleet://catalog/mission/<name>`).
+- **Tools in the native server only (6):** `fleet_chain_check`, `fleet_egress_verify`, `fleet_events_report`, `fleet_proof_status`, `fleet_quarantine_check`, `fleet_run_report_check`.
+- **Resources in both servers (7):** `open-fleet://catalog/overview`, `open-fleet://catalog/missions`, `open-fleet://runtime/capabilities`, `open-fleet://runtime/certification`, `open-fleet://runtime/pins`, `open-fleet://runtime/quarantine`, `open-fleet://governance/decisions` (plus `open-fleet://catalog/mission/<name>`).
+- **Resources in the Python server only (3):** `open-fleet://state/status`, `open-fleet://sessions/list`, `open-fleet://readiness/report`.
 - **Prompts:** `mission/<name>` for every catalog mission with a structured `goal` argument.
 
 ### MCP security boundary
@@ -142,7 +146,7 @@ It has five sections:
 2. **Sessions** (`#/sessions`): the progressive `<5K`-token sessions and where each one stands, then the tasks, workers and merge queue from the runtime database. A session's own page is where you approve its scope, record a phase, hand it to an agent, and close it in a named end state.
 3. **Review** (`#/review`): compares the branch you have checked out with the one it will merge into. It says what the change touches, whether it weakens a check (`floor_guard`), and who has to look at it, and it writes the build-blind packet for that reviewer. The GitHub workflow that runs the same checks on every pull request is there too.
 4. **Evidence** (`#/evidence`): the retained runs and whether each one still binds, the decisions log, what every mission has proven and what it needs next, and four self-tests: the negative control, the first run, the pre-launch safety probes, and the certification record.
-5. **Setup** (`#/setup`): the machine check with a fix for each problem, the command and settings that connect your agent, how well each runtime is tested, and the 19 MCP tools.
+5. **Setup** (`#/setup`): the machine check with a fix for each problem, the command and settings that connect your agent, how well each runtime is tested, and the MCP tools of the server you run.
 
 Every view has its own address after the `#`, so you can link to a goal, a mission, a session or a list, and Back returns to where you were. The page follows your system's light or dark setting until you choose one. It is one self-contained file, `open_fleet/ui_assets/index.html`, which both servers send unchanged apart from the token, and it loads nothing from the network.
 

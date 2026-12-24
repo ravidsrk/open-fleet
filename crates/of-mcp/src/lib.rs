@@ -2148,6 +2148,39 @@ mod tests {
         }
     }
 
+    /// AR-88 (#811): the contract lists exactly the tools this server serves, and the MCP page
+    /// names each tool and resource and how many there are.
+    #[test]
+    fn ar88_the_docs_list_the_tools_and_resources_this_server_serves() {
+        let srv = OpenFleetMcpServer::new(checkout_root(), checkout_root());
+        let read = |rel: &str| fs::read_to_string(checkout_root().join(rel)).expect("doc");
+        let (contract, page) = (read("CLI-CONTRACT.md"), read("docs/cli-and-mcp.md"));
+        let served = |defs: Vec<Value>, key: &str| -> std::collections::BTreeSet<String> {
+            defs.iter()
+                .map(|d| d[key].as_str().expect("a string").to_string())
+                .collect()
+        };
+        let tools = served(srv.tool_definitions(), "name");
+        let resources = served(srv.resource_definitions(), "uri");
+        let start = contract.find("native tools (").expect("the tool list");
+        let list = &contract[start..];
+        let listed: std::collections::BTreeSet<String> = list
+            [..list.find("), resources, and prompts").expect("its end")]
+            .split('`')
+            .filter(|w| w.starts_with("fleet_"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(listed, tools);
+        for name in tools.iter().chain(&resources) {
+            assert!(page.contains(&format!("`{name}`")), "{name} is missing");
+        }
+        assert!(page.contains(&format!(
+            "`open-fleet mcp` serves {} tools and {} resources",
+            tools.len(),
+            resources.len()
+        )));
+    }
+
     /// AR-81 (#811): a call without an argument its schema requires is an error, for every tool.
     #[test]
     fn ar81_every_required_argument_is_required_by_its_handler() {

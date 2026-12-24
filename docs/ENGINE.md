@@ -64,7 +64,7 @@ python3 -I scripts/rust_events_oracle.py         # 100 end-to-end events ledger 
 python3 -I scripts/rust_run_report_oracle.py     # 85 end-to-end run_report proof-binding CLI tests
 python3 -I scripts/rust_verify_oracle.py         # 49: VF-Bench (0% false-done, 0% false-reject) + test_verify CLI tests
 python3 -I scripts/rust_deny_hook_oracle.py      # 381 end-to-end deny-hook, multi-harness, bash-conformance & trajectory tests
-python3 -I scripts/rust_product_oracle.py        # 15: catalog, router, sessions, solo/ci/readiness & 23-tool MCP parity
+python3 -I scripts/rust_product_oracle.py        # 15: catalog, router, sessions, solo/ci/readiness & 25-tool MCP server
 ```
 
 A count is the number of tests the oracle runs against the binary, and each one starts the
