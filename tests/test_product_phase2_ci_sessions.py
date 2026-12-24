@@ -524,6 +524,67 @@ class TestSoloReviewAndCIAction(unittest.TestCase):
             self.assertIn("execute-nc", snippet)
 
 
+class TestSessionWritersTakeTurns(unittest.TestCase):
+    """AR-85 (#811): an approval and an advance that ran together both succeeded and one was lost."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.where = {"repo": Path(tmp.name).resolve(), "sessions_dir": Path(tmp.name).resolve() / "sessions"}
+        self.sessions = OF["sessions"]
+        started = self.sessions.start_session("ship-it", "Ship it", root=ROOT, **self.where)
+        self.sid = started["session"]["session_id"]
+        self.lock = self.where["sessions_dir"] / f"{self.sid}.json.lock"
+
+    def _writers(self):
+        return {
+            "approve": lambda: self.sessions.approve_gate(self.sid, "freeze", "Ravindra Kumar", "Reviewed and frozen",
+                                                          root=ROOT, **self.where),
+            "advance": lambda: self.sessions.advance_session(self.sid, receipt={"ok": True}, root=ROOT, **self.where),
+        }
+
+    def test_each_update_waits_for_the_writer_before_it_and_keeps_what_that_one_stored(self):
+        for name, write in self._writers().items():
+            with self.subTest(writer=name):
+                done = threading.Event()
+                thread = threading.Thread(target=lambda write=write, done=done: (write(), done.set()), daemon=True)
+                with self.sessions._session_lock(self.sid, **self._lock_args()):
+                    thread.start()
+                    self.assertFalse(done.wait(0.4), "it did not wait for the lock")
+                    state = self.sessions.load_session(self.sid, **self.where)
+                    state["goal"] = f"stored before {name}"
+                    self.sessions._atomic_write_json(self.where["sessions_dir"] / f"{self.sid}.json", state)
+                self.assertTrue(done.wait(30), "it never got the lock")
+                self.assertEqual(self.sessions.load_session(self.sid, **self.where)["goal"], f"stored before {name}")
+        state = self.sessions.load_session(self.sid, **self.where)
+        self.assertTrue(state["approvals"]["freeze"]["approved"])
+        self.assertEqual(state["current_phase"], "freeze")
+
+    def _lock_args(self):
+        return {"repo": self.where["repo"], "sdir": self.where["sessions_dir"]}
+
+    def test_a_lock_that_stays_taken_or_cannot_be_had_refuses_the_update(self):
+        before = self.sessions.load_session(self.sid, **self.where)
+        with self.sessions._session_lock(self.sid, **self._lock_args()), \
+                mock.patch.object(self.sessions, "SESSION_LOCK_WAIT_S", 0.05):
+            for name, write in self._writers().items():
+                with self.subTest(writer=name), self.assertRaisesRegex(ValueError, "locked by another writer"):
+                    write()
+        with mock.patch.object(self.sessions, "fcntl", None):
+            for name, write in self._writers().items():
+                with self.subTest(writer=name, locks=False), self.assertRaisesRegex(ValueError, "no file locks"):
+                    write()
+        self.assertEqual(self.sessions.load_session(self.sid, **self.where), before)
+
+    def test_a_refused_session_id_makes_no_lock_file_and_the_lock_is_not_listed(self):
+        with self.assertRaises(FileNotFoundError):
+            self.sessions.advance_session("no-such-session", receipt={"ok": True}, root=ROOT, **self.where)
+        self.assertEqual([p.name for p in self.where["sessions_dir"].iterdir()], [f"{self.sid}.json"])
+        self._writers()["advance"]()
+        self.assertTrue(self.lock.is_file())
+        self.assertEqual([s["session_id"] for s in self.sessions.list_sessions(**self.where)], [self.sid])
+
+
 class TestCiCheckExitCodes(unittest.TestCase):
     """AR-84 (#811): `ci-check --execute-nc --nc-command …` without a manifest said PASS and ran no
     control, and a base no check could resolve exited 1, the status of a failed check."""
