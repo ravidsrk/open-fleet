@@ -126,7 +126,7 @@ jobs:
           fi
       - id: app
         if: vars.VERDICT_GATE_CLIENT_ID != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (Node 24)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0 (Node 24)
         with:
           client-id: ${{ vars.VERDICT_GATE_CLIENT_ID }}
           private-key: ${{ secrets.VERDICT_GATE_PRIVATE_KEY }}
