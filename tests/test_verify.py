@@ -1983,6 +1983,102 @@ class MutationFixture(RepoCase):
         return rc, buf.getvalue(), errbuf.getvalue()
 
 
+class AnExecutedControlMustBeAControl(MutationFixture):
+    """Characterization (#811 CT-01 to CT-04): what `--execute-nc` refuses to run, or to count as a
+    kill, through the command line, so that the parity oracle runs each case on the native engine
+    too. No test reached these refusals, and removing them left both engines' suites green."""
+
+    REVERT = {"tool": "revert", "result": "RED — the bound test failed under the control"}
+
+    def _unit(self, artifact="reverted; proof went RED — mutant KILLED\n", check=None):
+        """A fresh base and head whose range changes app.py alone; the evidence is in the base."""
+        self.write("app.py", "def f():\n    return 1\n")
+        if check:
+            self.write("check.py", check)
+        self.nc_artifact = self.artifact(artifact)
+        self.base_sha = self.commit("base")
+        self.write("app.py", "def f():\n    return 2\n")
+        self._head()
+
+    def _head(self):
+        self.head_sha = self.commit("head")
+        self.head_tree = self.git("rev-parse", "HEAD^{tree}")
+
+    def _args(self, nc):
+        path = self._manifest(lighting="dark-eligible",
+                              nc={**nc, "artifact": self.nc_artifact, "command": self.proof_cmd})
+        return (path, "--lighting", "dark-eligible", "--execute-nc", "--nc-command", self.proof_cmd)
+
+    def _assert_refused(self, result, why):
+        rc, out, err = result
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn(why, out + err)
+        self.assertNotIn("verify: OK", out)
+
+    def test_a_linear_production_only_range_is_reverted_without_paths(self):
+        self._unit()
+        rc, out, err = self._run_main(*self._args(self.REVERT))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("verify: OK", out)
+
+    def test_a_merge_commit_in_the_range_needs_paths(self):
+        self._unit()
+        self.git("checkout", "-q", "-b", "side", self.base_sha)
+        self.write("side.py", "x = 1\n")
+        side = self.commit("side")
+        self.git("checkout", "-q", "-")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge", side)
+        self.head_sha, self.head_tree = self.git("rev-parse", "HEAD"), self.git("rev-parse", "HEAD^{tree}")
+        self._assert_refused(self._run_main(*self._args(self.REVERT)),
+                             "negative_control.paths is required: base_sha..head_sha contains merge commits")
+
+    def test_a_base_that_is_not_an_ancestor_needs_paths(self):
+        self._unit()
+        self.git("checkout", "-q", "-b", "other", self.base_sha)
+        self.write("other.py", "y = 1\n")
+        self.base_sha = self.commit("a base beside the head")
+        self.git("checkout", "-q", "-")
+        self._assert_refused(self._run_main(*self._args(self.REVERT)),
+                             "is not linear (base is not an ancestor of head)")
+
+    def test_a_non_zero_exit_that_names_no_assertion_is_not_a_kill(self):
+        for output, why in (("print('boom')", "its output names no assertion failure"),
+                            ("pass", "produced NO output at all")):
+            with self.subTest(output=output):
+                self._unit(check=f"import app, sys\nif app.f() != 2:\n    {output}\n    sys.exit(3)\n")
+                self._assert_refused(self._run_main(*self._args({**self.REVERT, "paths": ["app.py"]})), why)
+
+    def test_paths_must_be_a_non_empty_list_of_plain_production_paths(self):
+        self._unit()
+        for paths, why in (([], "negative_control.paths must be a non-empty list of repo-relative path strings"),
+                           ("app.py", "negative_control.paths must be a non-empty list"),
+                           (["--output=x"], "refusing option-like path in negative_control.paths: --output=x"),
+                           (["check.py"], "which is a TEST path")):
+            with self.subTest(paths=paths):
+                self._assert_refused(self._run_main(*self._args({**self.REVERT, "paths": paths})), why)
+
+    def test_a_hand_mutant_must_quote_a_diff_that_parses_and_binds(self):
+        head = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+        hand = {"tool": "hand", "result": "RED — mutant KILLED"}
+        for diff, why in (
+            (head + "@@ -2 +2 @@\n-    return 2\n+    return 1\n", None),
+            (head + "@@ bogus @@\n-    return 2\n+    return 1\n", "malformed hunk header"),
+            (head + "@@ -2 +2 @@\n-    return 2\n-    return 2\n+    return 1\n", "incomplete diff hunk"),  # AR-74
+            ("diff --git a/app.py b/app.py\nold mode 100644\nnew mode 100755\n",
+             "a deleted, renamed or mode-only path without bound hunks"),
+            ("diff --git a/app.py b/app2.py\nsimilarity index 100%\nrename from app.py\nrename to app2.py\n",
+             "a deleted, renamed or mode-only path without bound hunks"),
+            ("the mutant was applied by hand\n", "must quote the hand-written diff"),
+        ):
+            with self.subTest(diff=diff.splitlines()[-1], why=why):
+                self._unit(artifact=diff + "\nproof went RED — mutant KILLED\n")
+                result = self._run_main(*self._args(hand))
+                if why is None:  # the same unit with a diff that parses and binds is a kill
+                    self.assertEqual(result[0], 0, result)
+                else:
+                    self._assert_refused(result, why)
+
+
 class EndToEndMutationGreen(MutationFixture):
     """#183: a complete mutation manifest must drive verify() to GREEN (exit 0) END-TO-END — every
     mutation lane (scope, SHAs, review, negative control, intent, lighting, reviewer_mode) passing
