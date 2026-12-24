@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -41,9 +42,11 @@ class TestCapabilityMatrix(unittest.TestCase):
 
     def test_provider_classes_report_the_matrix(self):
         prov = _providers()
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
         base = importlib.import_module("runtime.providers.base")
         for name in ("posix", "orca"):
-            cls = prov.get_provider(name, env={"OPEN_FLEET_STATE_DB": "/tmp/_capmatrix.db"}).__class__
+            cls = prov.get_provider(name, env={"OPEN_FLEET_STATE_DB": str(Path(state.name) / "state.db")}).__class__
             self.assertEqual(cls.capabilities(cls.__new__(cls)), set(MATRIX["providers"][name]["native_capabilities"]))
         self.assertNotIn("capabilities", vars(prov.PosixWorktreeProvider), "no per-class override of the matrix")
         self.assertTrue(callable(base.RuntimeProvider.capabilities))
