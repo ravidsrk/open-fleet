@@ -292,9 +292,9 @@ def stub_survivors(build_suite, args):
 MIN_SELECTED = {
     "rust_chain_check_oracle": 11,
     "rust_decisions_oracle": 109,
-    "rust_deny_hook_oracle": 371,
+    "rust_deny_hook_oracle": 376,
     "rust_deny_hook_oracle:conformance": 24,
-    "rust_deny_hook_oracle:deny_hook": 262,
+    "rust_deny_hook_oracle:deny_hook": 267,
     "rust_deny_hook_oracle:multi": 52,
     "rust_deny_hook_oracle:trajectory": 33,
     "rust_diff_scope_oracle": 66,
