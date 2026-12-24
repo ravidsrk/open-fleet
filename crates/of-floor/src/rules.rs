@@ -498,11 +498,17 @@ const RUFF_GUARDED_KEYS: &[&str] = &[
     "builtins",
 ];
 
+/// A TOML document, line endings read as the reference reads them: `tomllib` turns CRLF into LF
+/// before it parses, inside a multi-line string too (#811 UP-08).
+pub fn toml_document(text: &str) -> Result<toml::Value, toml::de::Error> {
+    toml::from_str(&text.replace("\r\n", "\n"))
+}
+
 pub fn ruff_guarded_sections(text: Option<&str>) -> Result<BTreeMap<String, toml::Value>, String> {
     let Some(src) = text else {
         return Ok(BTreeMap::new());
     };
-    let data: toml::Value = toml::from_str(src).map_err(|e| format!("invalid TOML: {e}"))?;
+    let data = toml_document(src).map_err(|e| format!("invalid TOML: {e}"))?;
     let mut out = BTreeMap::new();
     if let Some(table) = data.as_table() {
         for &key in RUFF_GUARDED_KEYS {
@@ -527,7 +533,7 @@ pub fn pyproject_guarded_sections(
     let Some(src) = text else {
         return Ok(BTreeMap::new());
     };
-    let data: toml::Value = toml::from_str(src).map_err(|e| format!("invalid TOML: {e}"))?;
+    let data = toml_document(src).map_err(|e| format!("invalid TOML: {e}"))?;
     let mut out = BTreeMap::new();
     if let Some(tool) = data.get("tool").and_then(|v| v.as_table()) {
         for key in ["ruff", "coverage"] {

@@ -2583,8 +2583,7 @@ impl VerifyCtx {
                         .and_then(|s| s.to_str())
                         .map(|n| !n.eq_ignore_ascii_case("pyproject.toml"))
                         .unwrap_or(false);
-                    let val: toml::Value =
-                        text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+                    let val = of_floor::rules::toml_document(text).map_err(|e| e.to_string())?;
                     let mut sections: Vec<&toml::Table> = Vec::new();
                     if let Some(tool_pt) = val
                         .get("tool")
@@ -4845,5 +4844,17 @@ mod tests {
             .map(|_| ())
             .expect_err("an unreadable document is refused");
         assert!(refused.contains("pyproject.toml") && refused.contains("fail-closed"));
+    }
+
+    /// UP-08 (#811): TOML 1.1, which pytest reads on Python 3.15, no longer stops the verifier.
+    #[test]
+    fn up08_a_toml_1_1_pyproject_names_the_tests() {
+        let matcher = matcher_from_pyproject(
+            "[tool.x]\ntable = {\n  a = 1, # one\n  b = 07:32,\n}\nesc = \"\\x41\\e\"\n\n\
+             [tool.pytest.ini_options]\npython_files = [\"*_check.py\"]\n",
+        )
+        .expect("a readable document");
+        assert!(matcher.matches("checks/add_check.py"));
+        assert!(!matcher.matches("checks/calc.py"));
     }
 }
