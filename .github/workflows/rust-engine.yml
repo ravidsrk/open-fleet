@@ -199,10 +199,11 @@ jobs:
             ${{ runner.os }}-rust-cross-${{ hashFiles('Cargo.lock') }}-
             ${{ runner.os }}-rust-cross-
       - name: Cargo workspace tests on ${{ matrix.os }}
+        # Every failure in one run: nobody can rerun these on a Linux machine.
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
       - name: Build and smoke-test native binary on ${{ matrix.os }}
         shell: bash
         run: |
