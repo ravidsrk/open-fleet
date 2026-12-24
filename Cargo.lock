@@ -570,11 +570,8 @@ dependencies = [
  "hex",
  "libc",
  "regex",
- "serde",
- "serde_json",
  "sha2",
  "tempfile",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -628,7 +625,6 @@ dependencies = [
  "of-common",
  "regex",
  "rusqlite",
- "serde",
  "serde_json",
  "sha2",
  "unicode-normalization",
