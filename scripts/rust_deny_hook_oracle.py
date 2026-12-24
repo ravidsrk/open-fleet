@@ -62,8 +62,9 @@ _SHELL_WATCHER = ("probes the shell hook's own deadline watcher (`runtime/script
                   "which the native engine does not have; it never starts the engine")
 _CORPUS_TOOLING = ("checks the bash-conformance corpus, its stored fixtures or its tooling in Python; "
                    "it never starts the engine")
-_SHARED_RUN_TIME = ("reads the wall time of the module's one shared corpus run, which an earlier test "
-                    "of its class starts and is charged for; it never starts the engine itself")
+_SHARED_RUN_TIME = ("time property: asserts the wall time of the module's one shared bounded-corpus "
+                    "run THROUGH the engine is under budget; a do-nothing engine satisfies it, an "
+                    "engine that is too slow does not (the run is paid by the test READS_RUN_OF names)")
 _TRAJECTORY_IN_PYTHON = ("checks the trajectory suite's own pinning, schema, fixtures or grading in "
                          "Python; it never starts the engine")
 _STAYS_ALLOWED = ("one-way check: asserts the hook ALLOWS (prints nothing for) a command or edit that "
@@ -84,8 +85,6 @@ BINARY_INDEPENDENT_BY_SUITE = {
     },
     "multi": {},
     "conformance": {
-        "TestBoundedCorpus.test_the_bounded_corpus_fits_its_time_budget":
-            _SHARED_RUN_TIME,
         "TestBoundedCorpus.test_the_corpus_is_deterministic_and_covers_every_dimension":
             _CORPUS_TOOLING,
         "TestCorpusTooling.test_add_fixtures_dedupes_and_records_provenance":
@@ -204,6 +203,8 @@ ONE_SIDED_BY_SUITE = {
     },
     "multi": {},
     "conformance": {
+        "TestBoundedCorpus.test_the_bounded_corpus_fits_its_time_budget":
+            _SHARED_RUN_TIME,
         "TestDeferredExecution.test_data_and_benign_deferral_stay_allowed":
             _EXPECTS_ALLOW,
         "TestEveryReaderOfABodyIsJudged.test_receipted_readers_and_bodies_nothing_runs_stay_allowed":
@@ -241,6 +242,21 @@ ONE_SIDED_BY_SUITE = {
     },
 }
 ONE_SIDED = {qual: why for named in ONE_SIDED_BY_SUITE.values() for qual, why in named.items()}
+# A ONE_SIDED test that makes no engine start of its own, because it reads the engine run another
+# named test of its module makes: the conformance module's one shared corpus run (`_shared()`) is
+# paid by the first test of TestBoundedCorpus in the oracle's order. `--self-check` proves the
+# named test is run, is not BINARY_INDEPENDENT and starts the engine; if the order changes, it
+# fails naming both ids.
+READS_RUN_OF_BY_SUITE = {
+    "deny_hook": {},
+    "multi": {},
+    "conformance": {
+        "TestBoundedCorpus.test_the_bounded_corpus_fits_its_time_budget":
+            "TestBoundedCorpus.test_allow_controls_and_live_cases_are_both_present_and_scored",
+    },
+    "trajectory": {},
+}
+READS_RUN_OF = {qual: payer for named in READS_RUN_OF_BY_SUITE.values() for qual, payer in named.items()}
 
 
 def _rewrite_call(binary, cmd, kwargs):
@@ -303,6 +319,7 @@ def _build_suite(binary, suite, args):
         added += _oracle.add_module_tests(
             suite, mod, skip_methods=skips, pattern=args.pattern,
             binary_independent=BINARY_INDEPENDENT_BY_SUITE[key], one_sided=ONE_SIDED_BY_SUITE[key],
+            reads_run_of=READS_RUN_OF_BY_SUITE[key],
         )
     return added
 
