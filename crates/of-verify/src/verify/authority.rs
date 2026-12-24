@@ -4814,4 +4814,36 @@ mod tests {
         );
         assert_eq!((code, out), (3, b"hi\n".to_vec()));
     }
+
+    /// The matcher that `pytest -q` gets from `text` as the committed `pyproject.toml`.
+    fn matcher_from_pyproject(text: &str) -> Result<DiscoveryMatcher, String> {
+        let tmp = tempfile::tempdir().expect("tmp");
+        run_git(tmp.path(), &["init", "-q", "-b", "main"]);
+        fs::write(tmp.path().join("pyproject.toml"), text).expect("write");
+        run_git(tmp.path(), &["add", "pyproject.toml"]);
+        run_git(tmp.path(), &["commit", "-qm", "init"]);
+        let head = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        let mut ctx = VerifyCtx::new();
+        ctx.roots_git = Some(tmp.path().to_path_buf());
+        ctx.pin_git();
+        ctx.discover_runner_tests(&head, Some("pytest -q"))
+    }
+
+    /// UP-08 (#811): a whole `pyproject.toml` is read here, not one TOML value.
+    #[test]
+    fn up08_a_pyproject_document_names_the_tests() {
+        let matcher = matcher_from_pyproject(
+            "[project]\nname = \"x\"\n\n[tool.pytest.ini_options]\n\
+             python_files = [\"*_check.py\"]\ntestpaths = \"checks more\"\n",
+        )
+        .expect("a readable document");
+        assert!(matcher.matches("checks/add_check.py"));
+        assert!(matcher.matches("more/add_check.py"));
+        assert!(!matcher.matches("elsewhere/add_check.py"));
+        assert!(!matcher.matches("checks/calc.py"));
+        let refused = matcher_from_pyproject("[tool.pytest.ini_options\npython_files =\n")
+            .map(|_| ())
+            .expect_err("an unreadable document is refused");
+        assert!(refused.contains("pyproject.toml") && refused.contains("fail-closed"));
+    }
 }
