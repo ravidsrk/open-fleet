@@ -203,6 +203,42 @@ fn is_materialized(target: &Path, stamp: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Put back the files a materialized catalog lost: one that is missing, or empty where the embedded
+/// one is not. The stamp says only that the tree was complete once (AR-94, #811). A file with
+/// content is left alone, also when it differs, because the skill links in a user's harness point
+/// into this tree and an edit made through one is theirs; nothing is deleted, and nothing is
+/// written through a link.
+fn restore_lost_files(target: &Path) -> Result<(), String> {
+    for (rel, bytes) in EMBEDDED_FILES {
+        let clean = validate_rel_path(rel)?;
+        let dst = target.join(&clean);
+        let lost = match fs::symlink_metadata(&dst) {
+            Ok(meta) => meta.is_file() && meta.len() == 0 && !bytes.is_empty(),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        };
+        let parents = clean.parent().map(Path::ancestors);
+        let through_a_link = parents.into_iter().flatten().any(|dir| {
+            !dir.as_os_str().is_empty()
+                && fs::symlink_metadata(target.join(dir))
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+        });
+        if !lost || through_a_link {
+            continue;
+        }
+        let parent = dst.parent().unwrap_or(target);
+        let restored = fs::create_dir_all(parent).and_then(|()| {
+            let tmp = unique_sibling(parent, ".restore");
+            fs::write(&tmp, bytes)
+                .and_then(|()| fs::rename(&tmp, &dst))
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&tmp);
+                })
+        });
+        restored.map_err(|e| format!("cannot restore {}: {e}", dst.display()))?;
+    }
+    Ok(())
+}
+
 fn unique_sibling(parent: &Path, prefix: &str) -> PathBuf {
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nonce = std::time::SystemTime::now()
@@ -215,7 +251,7 @@ fn unique_sibling(parent: &Path, prefix: &str) -> PathBuf {
 /// Materialize the embedded catalog into `<cache_base>/catalog/<version>-<sha12>/`.
 ///
 /// Idempotent and concurrency-safe: if the version+digest stamp already matches,
-/// returns immediately without writing any files. Otherwise stages into a unique
+/// writes only what the tree has lost since. Otherwise stages into a unique
 /// sibling temp directory and atomically renames into place without ever deleting
 /// an already-valid catalog directory.
 pub fn materialize_catalog(
@@ -248,6 +284,7 @@ pub fn materialize_catalog(
     }
 
     if is_materialized(&target, &stamp) {
+        restore_lost_files(&target)?;
         return Ok(target);
     }
 
@@ -476,6 +513,52 @@ mod tests {
         assert!(!dir.join("junk.txt").exists());
         assert!(dir.join("skills/ship-it/SKILL.md").is_file());
         assert!(dir.join(STAMP_FILE).is_file());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// AR-94 (#811): the stamp alone vouched for a tree that had lost files since.
+    #[test]
+    fn materialize_restores_lost_files_and_keeps_the_users_edits() {
+        let tmp = env::temp_dir().join(format!(
+            "of-embedded-restore-test-{}-{}",
+            std::process::id(),
+            STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = materialize_catalog(Some(&tmp), "1.1.0-restore").expect("materialize");
+        let missing = "skills/review-it/SKILL.md";
+        let emptied = "skills/ship-it/SKILL.md";
+        let edited = "skills/map-it/SKILL.md";
+        fs::remove_dir_all(dir.join("skills/review-it")).expect("rm");
+        fs::write(dir.join(emptied), b"").expect("truncate");
+        fs::write(dir.join(edited), b"mine").expect("edit");
+        fs::write(dir.join("skills/notes.txt"), b"mine too").expect("add");
+
+        let again = materialize_catalog(Some(&tmp), "1.1.0-restore").expect("restore");
+        assert_eq!(again, dir);
+        for rel in [missing, emptied] {
+            assert_eq!(
+                fs::read(dir.join(rel)).expect(rel),
+                embedded_file(rel).expect(rel),
+                "{rel}"
+            );
+        }
+        assert_eq!(fs::read(dir.join(edited)).expect("edited"), b"mine");
+        assert_eq!(
+            fs::read(dir.join("skills/notes.txt")).expect("added"),
+            b"mine too"
+        );
+
+        // A directory the user replaced with a link is theirs: nothing is written through it.
+        #[cfg(unix)]
+        {
+            let elsewhere = tmp.join("elsewhere");
+            fs::create_dir_all(&elsewhere).expect("mkdir");
+            fs::remove_dir_all(dir.join("skills/review-it")).expect("rm");
+            std::os::unix::fs::symlink(&elsewhere, dir.join("skills/review-it")).expect("link");
+            materialize_catalog(Some(&tmp), "1.1.0-restore").expect("with a link");
+            assert_eq!(fs::read_dir(&elsewhere).expect("ls").count(), 0);
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
