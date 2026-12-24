@@ -1,4 +1,5 @@
-//! Native Rust `floor_guard` engine — byte-for-byte compatible with `runtime/scripts/floor_guard.py`.
+//! Native Rust `floor_guard` engine: the verdicts and exit codes of `runtime/scripts/floor_guard.py`,
+//! as far as the tests `scripts/rust_floor_oracle.py` selects compare them.
 
 pub mod rules;
 pub mod thresholds;
@@ -1389,8 +1390,52 @@ fn evaluate_inner(cfg: &FloorConfig) -> Result<FloorReport, String> {
     })
 }
 
+/// A repository path as a relative URI reference (RFC 3986): every byte a path segment may not
+/// hold is percent-encoded, and `:` with them, because it would read as a scheme in the first
+/// segment.
+fn sarif_uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=@".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn sarif_document(run: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [run],
+    })
+}
+
+/// A run that could not be made, as SARIF: `results` is null, not empty, so that no consumer takes
+/// it for a run that found nothing (SARIF 2.1.0, 3.14.23 and appendix I).
+fn error_to_sarif(err: &str, version: &str) -> serde_json::Value {
+    sarif_document(serde_json::json!({
+        "tool": { "driver": {
+            "name": "open-fleet floor",
+            "version": version,
+            "informationUri": "https://github.com/ravidsrk/open-fleet",
+        } },
+        "invocations": [{
+            "executionSuccessful": false,
+            "exitCode": EXIT_CANNOT_RUN,
+            "toolExecutionNotifications": [{
+                "level": "error",
+                "message": { "text": format!("floor-guard: could not run: {err}") },
+            }],
+        }],
+        "results": serde_json::Value::Null,
+    }))
+}
+
 pub fn report_to_sarif(report: &FloorReport, version: &str) -> serde_json::Value {
-    let rules = vec![
+    let mut rules = vec![
         serde_json::json!({
             "id": "silenced-checker",
             "name": "SilencedChecker",
@@ -1428,6 +1473,22 @@ pub fn report_to_sarif(report: &FloorReport, version: &str) -> serde_json::Value
             "defaultConfiguration": { "level": "error" },
         }),
     ];
+    // Every rule a result names is declared (AR-82), one this list does not know by its id alone.
+    for finding in &report.findings {
+        if rules.iter().any(|r| r["id"] == finding.rule.as_str()) {
+            continue;
+        }
+        rules.push(if finding.rule == "new-exception" {
+            serde_json::json!({
+                "id": "new-exception",
+                "name": "NewException",
+                "shortDescription": { "text": "Exception to a declared constraint added" },
+                "defaultConfiguration": { "level": "error" },
+            })
+        } else {
+            serde_json::json!({ "id": finding.rule })
+        });
+    }
 
     let results: Vec<serde_json::Value> = report
         .findings
@@ -1443,7 +1504,7 @@ pub fn report_to_sarif(report: &FloorReport, version: &str) -> serde_json::Value
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": { "uri": f.path },
+                            "artifactLocation": { "uri": sarif_uri(&f.path) },
                             "region": { "startLine": line },
                         }
                     }
@@ -1452,23 +1513,17 @@ pub fn report_to_sarif(report: &FloorReport, version: &str) -> serde_json::Value
         })
         .collect();
 
-    serde_json::json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "open-fleet floor",
-                        "version": version,
-                        "informationUri": "https://github.com/ravidsrk/open-fleet",
-                        "rules": rules,
-                    }
-                },
-                "results": results,
+    sarif_document(serde_json::json!({
+        "tool": {
+            "driver": {
+                "name": "open-fleet floor",
+                "version": version,
+                "informationUri": "https://github.com/ravidsrk/open-fleet",
+                "rules": rules,
             }
-        ]
-    })
+        },
+        "results": results,
+    }))
 }
 
 pub fn write_sarif_file(path: &Path, report: &FloorReport, version: &str) -> Result<(), String> {
@@ -1525,7 +1580,12 @@ pub fn run_with_options(
             report.exit_code
         }
         Err(err) => {
-            if cfg.json || sarif {
+            if sarif {
+                if let Ok(s) = serde_json::to_string_pretty(&error_to_sarif(&err, version)) {
+                    println!("{s}");
+                }
+                eprintln!("floor-guard: could not run: {err}");
+            } else if cfg.json {
                 let payload = serde_json::json!({
                     "status": "error",
                     "error": err,
@@ -1888,6 +1948,86 @@ mod tests {
             "expected duplicate row finding for fullwidth pipe row, got {findings:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// AR-82 (#811): every rule a result names is declared, and every location is a valid URI.
+    #[test]
+    fn sarif_declares_every_rule_it_names_and_encodes_its_uris() {
+        let rules = [
+            "silenced-checker",
+            "test-made-easier",
+            "unfinished-work",
+            "assertion-removed",
+            "threshold-lowered",
+            "guard-surface",
+            "new-exception",
+            "new-exception",
+            "a-later-rule",
+        ];
+        let paths = [
+            ("docs/a b.md", "docs/a%20b.md"),
+            ("docs/\u{e9}t\u{e9}.md", "docs/%C3%A9t%C3%A9.md"),
+            ("a:b/100%.py", "a%3Ab/100%25.py"),
+            ("x/#1?[y].ts", "x/%231%3F%5By%5D.ts"),
+            ("packages/@scope/a+b.ts", "packages/@scope/a+b.ts"),
+            ("tests/app.test.ts", "tests/app.test.ts"),
+            ("~/-_.x", "~/-_.x"),
+            ("CONSTRAINTS.md", "CONSTRAINTS.md"),
+            ("z", "z"),
+        ];
+        let report = FloorReport {
+            status: "findings".to_string(),
+            base: "origin/main".to_string(),
+            base_commit: "a".repeat(40),
+            findings: rules
+                .iter()
+                .zip(paths)
+                .map(|(rule, (path, _))| Finding {
+                    rule: rule.to_string(),
+                    path: path.to_string(),
+                    line: 1,
+                    detail: "d".to_string(),
+                })
+                .collect(),
+            waived: 0,
+            exit_code: EXIT_FINDINGS,
+        };
+        let doc = report_to_sarif(&report, "1.1.1");
+        let run = &doc["runs"][0];
+        let declared: Vec<&str> = run["tool"]["driver"]["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .map(|r| r["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(declared.len(), 8, "declared once each: {declared:?}");
+        let results = run["results"].as_array().expect("results");
+        assert_eq!(results.len(), rules.len());
+        for (result, (path, uri)) in results.iter().zip(paths) {
+            let rule = result["ruleId"].as_str().expect("ruleId");
+            assert!(declared.contains(&rule), "{rule} is not in {declared:?}");
+            let location = &result["locations"][0]["physicalLocation"]["artifactLocation"];
+            assert_eq!(location["uri"], uri, "{path}");
+        }
+    }
+
+    /// AR-82 (#811): a run that could not be made is still SARIF, and never "no results".
+    #[test]
+    fn sarif_for_a_run_that_could_not_be_made_says_so() {
+        let doc = error_to_sarif("could not resolve the base ref 'origin/nope'", "1.1.1");
+        assert_eq!(doc["version"], "2.1.0");
+        let run = &doc["runs"][0];
+        assert!(run.as_object().expect("run").contains_key("results"));
+        assert!(run["results"].is_null(), "{run}");
+        assert_eq!(run["tool"]["driver"]["name"], "open-fleet floor");
+        assert_eq!(run["invocations"][0]["executionSuccessful"], false);
+        assert_eq!(run["invocations"][0]["exitCode"], EXIT_CANNOT_RUN);
+        let note = &run["invocations"][0]["toolExecutionNotifications"][0];
+        assert_eq!(note["level"], "error");
+        assert!(note["message"]["text"]
+            .as_str()
+            .expect("text")
+            .contains("origin/nope"));
     }
 
     #[test]

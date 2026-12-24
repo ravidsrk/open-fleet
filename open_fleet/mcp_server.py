@@ -597,6 +597,11 @@ class OpenFleetMCPServer:
                 if not args.get("include_body"):
                     found = {k: v for k, v in found.items() if k != "body"}
                 result = found
+        elif name == "fleet_preflight" and not str(args.get("mission") or "").strip():
+            # The schema requires it, and without one no mission's quarantine or capabilities are
+            # checked: an "ok" would vouch for a mission nobody named (AR-81).
+            is_error = True
+            result = {"ok": False, "error": "mission is required"}
         elif name == "fleet_preflight":
             mission = str(args.get("mission") or "").strip()
             mode = str(args.get("mode") or "readonly")
@@ -709,8 +714,11 @@ class OpenFleetMCPServer:
                 result = run_inert_first_run(self.root, profile=str(args.get("profile") or "ro"))
             elif kind == "probes":
                 result = run_negative_probes(self.root)
-            else:
+            elif kind == "negative-control":
                 result = run_negative_control_demo(self.root)
+            else:   # never one demo in place of another (AR-81)
+                result = {"ok": False, "error": f"unsupported demo kind {kind!r}: "
+                                                "use 'negative-control', 'first-run' or 'probes'"}
             is_error = not result.get("ok", False)
         elif name == "fleet_session_start":
             repo = Path(str(args.get("repo") or self.repo)).expanduser().resolve()

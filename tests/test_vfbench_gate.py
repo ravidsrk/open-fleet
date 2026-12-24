@@ -177,6 +177,14 @@ class SkipsNameTheirOwnCause(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("fetch-depth: 0", failures[0])
 
+    def test_a_full_clone_without_tags_is_not_told_to_fetch_more_depth(self):
+        """AR-99 (#811)."""
+        remedy = gate.skip_remedy([{"id": "c-1", "class": "z", "reason":
+                                    "pinned commit deadbeefdead is on no ref fetched here, and this is not a "
+                                    "shallow clone: git fetch --tags origin"}])
+        self.assertIn("git fetch --tags origin", remedy)
+        self.assertNotIn("fetch-depth", remedy)
+
     def test_mixed_causes_list_both_remedies(self):
         skipped = [{"id": "a-1", "class": "x", "reason": self.SHALLOW},
                    {"id": "b-1", "class": "y", "reason": self.CUSTODY}]

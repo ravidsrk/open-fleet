@@ -8,11 +8,13 @@ import io
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
@@ -458,6 +460,28 @@ class TestMCPServer(unittest.TestCase):
         self.assertFalse(demo["result"]["isError"])
         self.assertTrue(demo["result"]["structuredContent"]["verifier_caught_gamed_manifest"])
 
+    def test_a_call_without_a_required_argument_is_an_error_for_every_tool(self):
+        """AR-81 (#811): fleet_preflight answered ok for a mission nobody named."""
+        checked = 0
+        for tool in self.server.tool_definitions():
+            required = tool["inputSchema"].get("required", [])
+            for missing in required:
+                with self.subTest(tool=tool["name"], missing=missing):
+                    out = self.server.call_tool(tool["name"], {k: "x" for k in required if k != missing})
+                    self.assertTrue(out["isError"], out)
+                    checked += 1
+        self.assertGreaterEqual(checked, 14)
+        for mission in ({}, {"mission": " "}, {"mission": None}):
+            with self.subTest(arguments=mission):
+                out = self.server.call_tool("fleet_preflight", mission)
+                self.assertEqual(out["structuredContent"]["error"], "mission is required")
+
+    def test_an_unknown_demo_kind_is_refused_not_replaced(self):
+        """AR-81 (#811): any unknown kind ran the negative-control demo and said ok."""
+        out = self.server.call_tool("fleet_run_demo", {"kind": "bogus"})
+        self.assertTrue(out["isError"], out)
+        self.assertIn("unsupported demo kind 'bogus'", out["structuredContent"]["error"])
+
     def test_framing_supports_jsonl_and_content_length(self):
         payload = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         buf_jsonl = io.BytesIO((json.dumps(payload) + "\n").encode("utf-8"))
@@ -536,6 +560,47 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
                 except Exception:
                     server.handle_error(None, ("127.0.0.1", 0))
                 self.assertEqual("Traceback" in err.getvalue(), reported)
+
+    def test_ui_server_bounds_idle_and_concurrent_connections(self):
+        """AR-86 (#811): silent connections held one thread each, for good and without a limit."""
+        ui = OF["ui"]
+        native = (ROOT / "crates" / "of-cli" / "src" / "ui.rs").read_text(encoding="utf-8")
+        self.assertIn(f"const MAX_CONCURRENT_CONNECTIONS: usize = {ui.MAX_CONCURRENT_CONNECTIONS};", native)
+        self.assertIn(f"set_read_timeout(Some(Duration::from_secs({ui.SOCKET_TIMEOUT_S})))", native)
+        server = ui.create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
+        self.assertEqual(server.RequestHandlerClass.timeout, ui.SOCKET_TIMEOUT_S)
+        server.RequestHandlerClass.timeout = 120  # no idle connection gives its slot back meanwhile
+        address = server.server_address[:2]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        idle = []
+        try:
+            idle = [socket.create_connection(address, timeout=30) for _ in range(ui.MAX_CONCURRENT_CONNECTIONS)]
+            with socket.create_connection(address, timeout=30) as extra:
+                refused = b"".join(iter(lambda: extra.recv(4096), b""))
+            self.assertTrue(refused.startswith(b"HTTP/1.0 503 "), refused)
+            self.assertEqual(json.loads(refused.split(b"\r\n\r\n", 1)[1]),
+                             {"error": "too many concurrent connections"})
+            for sock in idle:
+                sock.close()
+            for attempt in range(300):
+                try:
+                    with urlopen(f"http://{address[0]}:{address[1]}/", timeout=30) as resp:
+                        self.assertEqual(resp.status, 200)
+                    break
+                except HTTPError as busy:
+                    self.assertEqual(busy.code, 503)
+                    self.assertLess(attempt, 299, "the slots were never given back")
+                    time.sleep(0.1)
+            server.RequestHandlerClass.timeout = 1
+            with socket.create_connection(address, timeout=60) as silent:
+                self.assertEqual(silent.recv(1), b"", "a silent connection is closed, not held")
+        finally:
+            for sock in idle:
+                sock.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_ui_http_server_serves_html_and_live_apis(self):
         server = OF["ui"].create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
@@ -780,6 +845,18 @@ class TestTheInstalledEntryPointHandsOverAndPassesThroughAR57(unittest.TestCase)
                     self.assertEqual(rc, 0)
                     self.assertEqual(calls, [None])
                     self.assertFalse(log.exists())
+
+    def test_an_engine_that_a_signal_ended_is_not_a_verdict(self):
+        """AR-91 (#811): its negative return code left as an arbitrary exit status."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, _ = self._stub_engine(tmp)
+            stub.write_text("#!/bin/sh\nkill -9 $$\n", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc, calls = self._console(["floor", "--base", "HEAD"],
+                                          {"OPEN_FLEET_BIN": str(stub), "OPEN_FLEET_ENGINE": None})
+            self.assertEqual((rc, calls), (2, []))
+            self.assertIn("was ended by signal 9 before it finished", err.getvalue())
 
     def test_the_installed_script_and_module_run_use_the_console_entry(self):
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

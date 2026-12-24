@@ -60,12 +60,12 @@ download() {
             ;;
     esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 -o "$dest" "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 300 -o "$dest" "$url"
     elif command -v wget >/dev/null 2>&1; then
         if wget --help 2>&1 | grep -q -- '--https-only'; then
-            wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url"
+            wget --https-only --secure-protocol=TLSv1_2 --timeout=30 --tries=4 -qO "$dest" "$url"
         else
-            wget -qO "$dest" "$url"
+            wget -T 30 -qO "$dest" "$url"
         fi
     else
         echo "open-fleet install: neither curl nor wget is available" >&2

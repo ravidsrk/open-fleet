@@ -524,6 +524,126 @@ class TestSoloReviewAndCIAction(unittest.TestCase):
             self.assertIn("execute-nc", snippet)
 
 
+class TestSessionWritersTakeTurns(unittest.TestCase):
+    """AR-85 (#811): an approval and an advance that ran together both succeeded and one was lost."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.where = {"repo": Path(tmp.name).resolve(), "sessions_dir": Path(tmp.name).resolve() / "sessions"}
+        self.sessions = OF["sessions"]
+        started = self.sessions.start_session("ship-it", "Ship it", root=ROOT, **self.where)
+        self.sid = started["session"]["session_id"]
+        self.lock = self.where["sessions_dir"] / f"{self.sid}.json.lock"
+
+    def _writers(self):
+        return {
+            "approve": lambda: self.sessions.approve_gate(self.sid, "freeze", "Ravindra Kumar", "Reviewed and frozen",
+                                                          root=ROOT, **self.where),
+            "advance": lambda: self.sessions.advance_session(self.sid, receipt={"ok": True}, root=ROOT, **self.where),
+        }
+
+    def test_each_update_waits_for_the_writer_before_it_and_keeps_what_that_one_stored(self):
+        for name, write in self._writers().items():
+            with self.subTest(writer=name):
+                done = threading.Event()
+                thread = threading.Thread(target=lambda write=write, done=done: (write(), done.set()), daemon=True)
+                with self.sessions._session_lock(self.sid, **self._lock_args()):
+                    thread.start()
+                    self.assertFalse(done.wait(0.4), "it did not wait for the lock")
+                    state = self.sessions.load_session(self.sid, **self.where)
+                    state["goal"] = f"stored before {name}"
+                    self.sessions._atomic_write_json(self.where["sessions_dir"] / f"{self.sid}.json", state)
+                self.assertTrue(done.wait(30), "it never got the lock")
+                self.assertEqual(self.sessions.load_session(self.sid, **self.where)["goal"], f"stored before {name}")
+        state = self.sessions.load_session(self.sid, **self.where)
+        self.assertTrue(state["approvals"]["freeze"]["approved"])
+        self.assertEqual(state["current_phase"], "freeze")
+
+    def _lock_args(self):
+        return {"repo": self.where["repo"], "sdir": self.where["sessions_dir"]}
+
+    def test_a_lock_that_stays_taken_or_cannot_be_had_refuses_the_update(self):
+        before = self.sessions.load_session(self.sid, **self.where)
+        with self.sessions._session_lock(self.sid, **self._lock_args()), \
+                mock.patch.object(self.sessions, "SESSION_LOCK_WAIT_S", 0.05):
+            for name, write in self._writers().items():
+                with self.subTest(writer=name), self.assertRaisesRegex(ValueError, "locked by another writer"):
+                    write()
+        with mock.patch.object(self.sessions, "fcntl", None):
+            for name, write in self._writers().items():
+                with self.subTest(writer=name, locks=False), self.assertRaisesRegex(ValueError, "no file locks"):
+                    write()
+        self.assertEqual(self.sessions.load_session(self.sid, **self.where), before)
+
+    def test_a_refused_session_id_makes_no_lock_file_and_the_lock_is_not_listed(self):
+        with self.assertRaises(FileNotFoundError):
+            self.sessions.advance_session("no-such-session", receipt={"ok": True}, root=ROOT, **self.where)
+        self.assertEqual([p.name for p in self.where["sessions_dir"].iterdir()], [f"{self.sid}.json"])
+        self._writers()["advance"]()
+        self.assertTrue(self.lock.is_file())
+        self.assertEqual([s["session_id"] for s in self.sessions.list_sessions(**self.where)], [self.sid])
+
+
+class TestCiCheckExitCodes(unittest.TestCase):
+    """AR-84 (#811): `ci-check --execute-nc --nc-command …` without a manifest said PASS and ran no
+    control, and a base no check could resolve exited 1, the status of a failed check."""
+
+    def _run(self, repo, *argv):
+        with open(os.devnull, encoding="utf-8") as devnull:
+            return subprocess.run([sys.executable, "-m", "open_fleet", "--root", str(ROOT), "ci-check",
+                                   "--repo", str(repo), *argv], cwd=str(ROOT), stdin=devnull,
+                                  env={**{k: v for k, v in os.environ.items()
+                                          if k not in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")},
+                                       "OPEN_FLEET_ENGINE": "python"},
+                                  capture_output=True, text=True, timeout=120)
+
+    def test_each_outcome_has_its_own_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = TestSoloReviewAndCIAction._make_temp_repo(self, Path(tmp))
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "change")
+            clean = self._run(repo, "--base", base_sha)
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            for argv, says in ((("--execute-nc",), "--execute-nc needs --manifest"),
+                               (("--nc-command", "true"), "--nc-command needs --manifest"),
+                               (("--execute-nc", "--nc-command", "true", "--json"),
+                                "--execute-nc and --nc-command need --manifest")):
+                with self.subTest(argv=argv):
+                    r = self._run(repo, "--base", base_sha, *argv)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn(says, json.loads(r.stdout)["error"] if "--json" in argv else r.stderr)
+            for argv in ((), ("--skip-floor",), ("--skip-scope",)):
+                with self.subTest(unresolvable_base=argv):
+                    r = self._run(repo, "--base", "origin/nope", *argv)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertNotIn("PASS", r.stdout)
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b  # no" + "qa\n", encoding="utf-8")
+            _git(repo, "commit", "-qam", "a suppression")
+            self.assertEqual(self._run(repo, "--base", base_sha).returncode, 1)
+
+    def test_a_leg_without_a_verdict_outranks_a_failed_one(self):
+        code = OF["ci_action"].ci_exit_code
+        ran = {"ok": True, "could_not_run": False}
+        failed, stuck = {"ok": False, "could_not_run": False}, {"ok": False, "could_not_run": True}
+        for legs, want in (((ran, ran, {"skipped": True, "ok": True}), 0), ((failed, ran, ran), 1),
+                           ((ran, stuck, ran), 2), ((failed, ran, stuck), 2)):
+            with self.subTest(legs=legs):
+                result = dict(zip(("floor_guard", "diff_scope", "verify"), legs, strict=True),
+                              ok=all(leg["ok"] for leg in legs))
+                self.assertEqual(code(result), want)
+
+    def test_the_verifiers_own_exit_codes_are_read_as_it_means_them(self):
+        """verify.py exits 2 for a unit that is NOT done, 1 for a call it could not read."""
+        for returncode, want in ((0, 0), (2, 1), (1, 2), (124, 2), (127, 2), (-9, 2)):
+            with self.subTest(verify=returncode), mock.patch.object(
+                    OF["ci_action"], "_run_script",
+                    lambda *a, rc=returncode, **k: {"ok": rc == 0, "returncode": rc, "stdout": "", "stderr": ""}):
+                res = OF["ci_action"].run_ci_verify(base="HEAD", root=ROOT, repo=ROOT, run_floor_guard=False,
+                                                    run_diff_scope=False, manifest="unit.json")
+                self.assertEqual(OF["ci_action"].ci_exit_code(res), want)
+
+
 class TestSoloReviewHardenedGitAR17(unittest.TestCase):
     """Solo review refuses an option-shaped base and ignores replace refs (AR-17)."""
 

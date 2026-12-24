@@ -164,9 +164,11 @@ def load_config(path):
     for key in ("slow_after_s", "hung_after_s", "wedge_frozen_s",
                 "max_nudges_per_dispatch", "max_ci_nudges_per_dispatch",
                 "nudge_window_s", "max_nudges_per_hour_per_worker"):
-        # bool is an int subclass: `true` is not a budget of 1.
-        if isinstance(cfg[key], bool) or not isinstance(cfg[key], (int, float)) or cfg[key] < 0:
-            raise ConfigError(f"config {path}: {key} must be a non-negative number")
+        # bool is an int subclass: `true` is not a budget of 1. json reads NaN, Infinity and 1e999
+        # as floats, and no worker is ever idle for longer than those (AR-92, #811).
+        if (isinstance(cfg[key], bool) or not isinstance(cfg[key], (int, float))
+                or not math.isfinite(cfg[key]) or cfg[key] < 0):
+            raise ConfigError(f"config {path}: {key} must be a finite, non-negative number")
     if cfg["nudge_command"] is not None and (
             not isinstance(cfg["nudge_command"], list)
             or not cfg["nudge_command"]
@@ -729,6 +731,7 @@ def run_tick(args, cfg, data, state, now):
     """
     results = tick(data, now, cfg, state)
     exit_code = 0
+    nudge_failed = False
     for res in results:
         action = res["action"]
         if action == "recommend":
@@ -744,8 +747,11 @@ def run_tick(args, cfg, data, state, now):
         if action == "nudge":
             ok, detail = send_nudge(cfg, res["run_id"], res["worker_id"], res["dispatch_id"])
             if not ok:
+                # The workers after this one are still checked: a transport that keeps failing for
+                # one worker must not hide a hung or wedged other (AR-93, #811).
                 print(f"{res['worker_id']} {res['classification']} NUDGE-FAILED :: {detail}", file=sys.stderr)
-                return 2
+                nudge_failed = True
+                continue
             record_nudge(
                 state,
                 res["worker_id"],
@@ -774,7 +780,7 @@ def run_tick(args, cfg, data, state, now):
             print(f"{res['worker_id']} {res['classification']} RECOMMENDED :: {res['note']}")
     if not args.dry_run:
         save_state(args.state, state)
-    return exit_code
+    return 2 if nudge_failed else exit_code
 
 
 # A failed attempt's text can carry what an episodic hint or a poisoned note put in front of the

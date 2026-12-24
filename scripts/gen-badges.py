@@ -417,8 +417,12 @@ def last_release_badge_errors(root: Path = ROOT) -> list[str]:
         if not shown.returncode:
             break
     if shown.returncode:
-        return [f"cannot read {tag}'s {rel} at {commit[:12]} (a shallow clone? "
-                f"fetch the release commit): {shown.stderr.decode(errors='replace').strip()[:200]}"]
+        shallow = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-shallow-repository"],
+                                 capture_output=True, text=True).stdout.strip() == "true"
+        remedy = ("a shallow clone: git fetch --unshallow" if shallow
+                  else "if the commit is absent: git fetch --tags origin")
+        return [f"cannot read {tag}'s {rel} at {commit[:12]} ({remedy}): "
+                f"{shown.stderr.decode(errors='replace').strip()[:200]}"]
     try:
         have = (root / rel).read_bytes()
     except OSError as err:

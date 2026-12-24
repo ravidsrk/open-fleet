@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from open_fleet import catalog_version, find_catalog_root
+from open_fleet import find_catalog_root, program_version
 from open_fleet.catalog import (
     catalog_overview,
     certification_summary,
@@ -16,7 +16,7 @@ from open_fleet.catalog import (
     list_missions,
     route_intent,
 )
-from open_fleet.ci_action import render_step_summary, render_workflow_snippet, run_ci_verify
+from open_fleet.ci_action import ci_exit_code, refuse, render_step_summary, render_workflow_snippet, run_ci_verify
 from open_fleet.mcp_server import (
     OpenFleetMCPServer,
     run_inert_first_run,
@@ -368,27 +368,30 @@ def _cmd_ci_check(args: argparse.Namespace, root: Path) -> int:
         print(render_workflow_snippet(base_branch=args.workflow_base, include_manifest=args.with_manifest_example), end="")
         return 0
     repo = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
-    res = run_ci_verify(
-        base=args.base,
-        root=root,
-        repo=repo,
-        run_floor_guard=not args.skip_floor,
-        run_diff_scope=not args.skip_scope,
-        strict_scope=args.strict_scope,
-        fail_on_risk_lenses=args.fail_on_risk_lenses,
-        manifest=args.manifest or "",
-        contract_source=args.contract_source or "",
-        contract_digest=args.contract_digest or "",
-        execute_nc=args.execute_nc,
-        nc_command=args.nc_command or "",
-        allow_static_nc=args.allow_static_nc,
-        no_gh=args.no_gh,
-    )
+    try:
+        res = run_ci_verify(
+            base=args.base,
+            root=root,
+            repo=repo,
+            run_floor_guard=not args.skip_floor,
+            run_diff_scope=not args.skip_scope,
+            strict_scope=args.strict_scope,
+            fail_on_risk_lenses=args.fail_on_risk_lenses,
+            manifest=args.manifest or "",
+            contract_source=args.contract_source or "",
+            contract_digest=args.contract_digest or "",
+            execute_nc=args.execute_nc,
+            nc_command=args.nc_command or "",
+            allow_static_nc=args.allow_static_nc,
+            no_gh=args.no_gh,
+        )
+    except ValueError as err:
+        return refuse(err, as_json=args.json)
     if args.json:
         _print_json(res)
     else:
         print(render_step_summary(res))
-    return 0 if res["ok"] else 1
+    return ci_exit_code(res)
 
 
 def _cmd_readiness(args: argparse.Namespace, root: Path) -> int:
@@ -635,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError as exc:
         # Never fall back to the cwd: a repository under check must not supply its own verifier.
         if args.version:
-            print(f"open-fleet {catalog_version(Path(__file__).resolve().parent.parent)}")
+            print(f"open-fleet {program_version()} (python)")
             return 0
         if not args.command:
             parser.print_help()
@@ -644,7 +647,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.version:
-        print(f"open-fleet {catalog_version(root)}")
+        print(f"open-fleet {program_version()} (python)")
         return 0
     if not args.command:
         parser.print_help()
@@ -775,6 +778,10 @@ def _maybe_exec_native(argv: list[str]) -> int | None:
     ):
         env["OPEN_FLEET_ROOT"] = str(pkg_root)
     proc = subprocess.run([str(native), *argv], env=env)
+    if proc.returncode < 0:
+        # Ended by a signal: it reached no verdict (AR-91, #811).
+        print(f"open-fleet: {native} was ended by signal {-proc.returncode} before it finished", file=sys.stderr)
+        return 2
     return proc.returncode
 
 

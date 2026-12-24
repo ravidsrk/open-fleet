@@ -1273,6 +1273,41 @@ class TestWorktreeSafety(PosixRealProcessBase):
         (wt / "unsaved.txt").unlink()
         self.assertTrue(self.prov.worktree_rm(f"path:{wt}")["removed"], "hook artifacts alone must not count as dirty")
 
+    def test_rm_refuses_a_worktree_whose_dispatch_is_live(self):
+        """AR-95 (#811): the tree went, the dispatch stayed `running` and its later work was lost."""
+        marker = Path(self.tmp.name) / "tick"
+        self.fake_agent("claude", f'while :; do date > "{marker}"; sleep 0.1; done')
+        _, res = self.start()
+        disp = res["dispatchId"]
+        self.assertTrue(_wait_for(marker.is_file), "the fake agent never ran")
+        with self.prov.state._connect() as conn:
+            wt = Path(conn.execute("SELECT worktree FROM dispatches WHERE dispatch_id = ?", (disp,)).fetchone()[0])
+        for state in ("running", "retained"):
+            if state == "retained":
+                self.prov.worker_fence("retain", disp)
+            for force in (False, True):
+                with self.subTest(state=state, force=force):
+                    with self.assertRaises(self.providers.ProviderError) as ctx:
+                        self.prov.worktree_rm(f"path:{wt}", force=force)
+                    self.assertEqual(ctx.exception.code, "worktree_busy")
+                    self.assertIn(disp, ctx.exception.message)
+                    self.assertTrue(wt.is_dir())
+        # Another worktree is not in the way of this one, and a stopped worker no longer is.
+        other = Path(self.prov.worktree_create("idle")["worktree"]["path"])
+        self.assertTrue(self.prov.worktree_rm(f"path:{other}")["removed"])
+        self.prov.worker_fence("stop", disp)
+        self.assertTrue(self.prov.worktree_rm(f"path:{wt}", force=True)["removed"])
+        self.assertFalse(wt.exists())
+
+    def test_rm_is_not_held_up_by_a_dispatch_whose_worker_is_gone(self):
+        self.fake_agent("claude", "exit 0")
+        _, res = self.start()
+        self.assertTrue(self.wait_monitor_done(res["dispatchId"]))
+        with self.prov.state._connect() as conn:
+            wt = Path(conn.execute("SELECT worktree FROM dispatches WHERE dispatch_id = ?",
+                                   (res["dispatchId"],)).fetchone()[0])
+        self.assertTrue(self.prov.worktree_rm(f"path:{wt}", force=True)["removed"])
+
     def test_only_exact_generated_files_count_as_disposable(self):
         ext = importlib.import_module("runtime.providers._external")
         ov = importlib.import_module("runtime.providers.overstory")

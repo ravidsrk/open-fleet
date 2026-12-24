@@ -997,8 +997,9 @@ PYEOF
   exit $?
 fi
 if [ $# -gt 0 ]; then
-  printf 'deny-hook.sh: unexpected argument: %s\n' "$1" >&2
-  usage >&2
+  trap '' PIPE   # a stderr that cannot be written changes no exit status (AR-140)
+  printf 'deny-hook.sh: unexpected argument: %s\n' "$1" >&2 || :
+  usage >&2 || :
   exit 2
 fi
 
@@ -1009,8 +1010,8 @@ fi
 # host's pipes (it would keep the host waiting) and is stopped AND waited for when the hook
 # exits, as it waits for its own sleep (AR-127): an uncollected child stays a zombie wherever
 # pid 1 does not reap, and two per call exhaust a pids limit. The trap waits for a running
-# child, so the one long child, the payload reader, carries the same budget as signal.alarm:
-# killed, it exits non-zero and the payload is refused below.
+# child, so the two that can be long, the read of stdin and the payload reader, carry the same
+# budget as signal.alarm: killed, they exit non-zero and the payload is refused below.
 _DH_BUDGET_MS=10000
 case "${OPEN_FLEET_HOOK_DEADLINE_MS:-}" in
   ''|*[!0-9]*) ;;
@@ -1026,7 +1027,7 @@ _dh_term=0
 trap '_dh_term=1' TERM
 kill -s TERM "$$" 2>/dev/null || :
 if [ "$_dh_term" = 1 ]; then
-  trap 'printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2; exit 2' TERM
+  trap 'trap "" PIPE; printf "deny-hook: the hook did not finish within %s ms. Fail-closed: refusing tool call.\n" "$_DH_BUDGET_MS" >&2 || :; exit 2' TERM
   ( _dh_sleep=
     trap 'kill "$_dh_sleep" 2>/dev/null || :; wait "$_dh_sleep" 2>/dev/null || :; exit 0' TERM
     sleep "$_DH_BUDGET_S" & _dh_sleep=$!
@@ -1098,20 +1099,61 @@ decide() {
   if [ "$HOOK_STRICT" != "1" ] && [ "$_headless" != "1" ] && ! truthy "${GOOSE_MODE:-}"; then
     _nested=1
   fi
-  if [ "$_nested" = "1" ]; then
-    python3 -I -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" 2>/dev/null || \
-      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_dec"
-  else
-    python3 -I -c 'import json,sys; print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || \
-      printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec"
-  fi
+  _blocks=0
   if [ "$_dec" = "deny" ] && { [ "$HOOK_STRICT" = "1" ] || [ "$_headless" = "1" ]; }; then
-    printf '%s\n' "$_reason" >&2
+    _blocks=1
+  fi
+  # A decision the host cannot receive is a refusal, exit 2 (AR-136; the native engine: AR-72).
+  # From here on a gone reader is a failed write, not a SIGPIPE death, and no failed write, on
+  # stdout or on stderr, ends the hook through errexit with a status the host lets pass.
+  trap '' PIPE
+  # Writing to a closed or a null stdout does not fail, it delivers nothing: the writer answers 3
+  # there, and a lane whose exit 0 says "read my stdout" refuses (AR-137). _sent: 0 written,
+  # 1 the write failed, 3 nothing can be read there.
+  _writer='import json,os,stat,sys
+try:
+    out = os.fstat(1)
+except OSError:
+    sys.exit(3)
+try:
+    null = os.stat(os.devnull).st_rdev
+except OSError:
+    null = None
+if stat.S_ISCHR(out.st_mode) and out.st_rdev == null:
+    sys.exit(3)
+'
+  _sent=0
+  if [ "$_nested" = "1" ]; then
+    python3 -I -c "$_writer"'print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" 2>/dev/null || _sent=$?
+    if [ "$_sent" != 0 ] && [ "$_sent" != 3 ]; then
+      _sent=0
+      printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_dec" 2>/dev/null || _sent=1
+    fi
+  else
+    python3 -I -c "$_writer"'print(json.dumps({"decision":sys.argv[3],"reason":sys.argv[2],"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":sys.argv[1],"permissionDecisionReason":sys.argv[2]}}))' "$_dec" "$_reason" "$_top_dec" 2>/dev/null || _sent=$?
+    if [ "$_sent" != 0 ] && [ "$_sent" != 3 ]; then
+      _sent=0
+      printf '{"decision":"%s","reason":"denied by policy","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"%s","permissionDecisionReason":"denied by policy"}}\n' "$_top_dec" "$_dec" 2>/dev/null || _sent=1
+    fi
+  fi
+  if [ "$_sent" = 1 ]; then
+    printf 'deny-hook: the hook decision could not be written to stdout. Fail-closed: refusing tool call.\n' >&2 || :
+  elif [ "$_sent" = 3 ] && [ "$_blocks" = 0 ]; then
+    printf 'deny-hook: the hook decision could not be written to stdout (it is closed or the null device). Fail-closed: refusing tool call.\n' >&2 || :
+  fi
+  if [ "$_blocks" = 1 ]; then
+    printf '%s\n' "$_reason" >&2 || :
     exit 2
   fi
+  [ "$_sent" = 0 ] || exit 2
 }
 
-PAYLOAD=$(cat 2>/dev/null || true)
+# The deadline's trap cannot run while a substitution waits for its child, so the read of stdin
+# carries the budget itself (AR-139): killed, it delivers nothing and the trap, or the
+# unreadable-payload refusal below, answers. It writes only what it has read to the end.
+PAYLOAD=$(python3 -I -S -c 'import signal,sys
+signal.alarm(int(sys.argv[1]))
+sys.stdout.buffer.write(sys.stdin.buffer.read())' "$_DH_BUDGET_S" 2>/dev/null || true)
 
 # Extract tool_name, tool_input.command and tool_input.file_path as three lines.
 # A parse failure (or no python3) exits non-zero here and DENIES below.

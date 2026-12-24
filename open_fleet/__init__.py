@@ -53,4 +53,24 @@ def catalog_version(root: Path | None = None) -> str:
     return "0.0.0"
 
 
-__all__ = ["catalog_version", "find_catalog_root"]
+def program_version() -> str:
+    """The version of the Python CLI that is running, whichever catalog it reads (AR-87, #811).
+
+    A checkout states it in the plugin.json beside this package; an installed copy, which has no
+    catalog beside it, in its distribution's metadata. "unknown" when neither does, so that a
+    missing file never reads as a release number."""
+    import importlib.metadata
+
+    package = Path(__file__).resolve().parent
+    beside = catalog_version(package.parent)
+    if beside != "0.0.0":
+        return beside
+    # PyPI's `open-fleet` is another project: take the version only from the distribution that
+    # installed this very file.
+    for dist in importlib.metadata.distributions(name="open-fleet"):
+        if Path(str(dist.locate_file("open_fleet/__init__.py"))).resolve() == package / "__init__.py":
+            return dist.version
+    return "unknown"
+
+
+__all__ = ["catalog_version", "find_catalog_root", "program_version"]
