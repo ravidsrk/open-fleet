@@ -307,10 +307,11 @@ jobs:
             if [ "$plat" = "windows-x64" ]; then
               ext=".exe"
             fi
-            pkg_dir="cli/platform-packages/${plat}"
+            pkg_dir="./cli/platform-packages/${plat}"
             mkdir -p "${pkg_dir}/bin"
             cp "dist/open-fleet-${plat}${ext}" "${pkg_dir}/bin/open-fleet${ext}"
             chmod 755 "${pkg_dir}/bin/open-fleet${ext}"
             npm publish "${pkg_dir}" --access public --userconfig "$PWD/.npmrc"
           done
-          npm publish cli --access public --userconfig "$PWD/.npmrc"
+          # ./ or npm takes the registry package that is named `cli`.
+          npm publish ./cli --access public --userconfig "$PWD/.npmrc"
