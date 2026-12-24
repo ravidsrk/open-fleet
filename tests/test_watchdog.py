@@ -368,6 +368,36 @@ class PartialTickDurability(unittest.TestCase):
                              ["task_a", "task_b"], "no worker nudged twice")
 
 
+class OneFailedNudgeDoesNotHideTheOthers(unittest.TestCase):
+    """AR-93 (#811): a failed nudge ended the tick, so no worker after it was nudged or reported."""
+
+    def test_the_workers_after_a_failed_nudge_are_still_handled(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            sink, conf, beats = tmp / "sink.txt", tmp / "w.json", tmp / "beats.json"
+            conf.write_text(json.dumps({"nudge_command": [
+                "sh", "-c", 'test "{worker_id}" != task_a && echo "{worker_id}" >> ' + str(sink)]}))
+            beats.write_text(json.dumps({"run_id": "run_x", "workers": [
+                worker(wid="task_a", idle_min=45), worker(wid="task_b", idle_min=45),
+                worker(wid="task_c", idle_min=45)]}))
+            state, log = tmp / "s.json", tmp / "w.jsonl"
+            # task_c has already spent its nudge, so this tick recommends a stop for it.
+            state.write_text(json.dumps({"workers": {"task_c": {
+                "dispatch_id": worker(wid="task_c")["dispatch_id"], "nudges": ["2026-09-14T11:20:00+00:00"]}}}))
+            proc = run_cli("--heartbeats", str(beats), "--config", str(conf), "--state", str(state),
+                           "--log", str(log), "--now", "2026-09-14T12:00:00Z")
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("task_a HUNG NUDGE-FAILED", proc.stderr)
+            self.assertIn("task_b HUNG NUDGED", proc.stdout)
+            self.assertIn("task_c HUNG RECOMMENDED", proc.stdout)
+            self.assertEqual(sink.read_text(encoding="utf-8").split(), ["task_b"])
+            events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(e["worker_id"], e["event"]) for e in events],
+                             [("task_b", "nudge"), ("task_c", "recommend")])
+            saved = json.loads(state.read_text(encoding="utf-8"))["workers"]
+            self.assertFalse((saved.get("task_a") or {}).get("nudges"), "a failed nudge spends no budget")
+
+
 class DoubleSourcedHistory(unittest.TestCase):
     def test_same_instant_from_both_sources_counts_once(self):
         # A heartbeat echoing a watchdog-sent nudge must not spend the
@@ -880,6 +910,19 @@ class EveryThresholdLivesInTheConfig(unittest.TestCase):
             conf.write_text(json.dumps({"max_ci_nudges_per_dispatch": True}))
             with self.assertRaises(watchdog.ConfigError):
                 watchdog.load_config(conf)
+
+    def test_a_threshold_that_no_worker_can_reach_is_refused(self):
+        """AR-92 (#811): json reads these as floats, and each turned a check off without a word."""
+        numeric = [k for k, v in watchdog.DEFAULTS.items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        self.assertGreaterEqual(len(numeric), 7)
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "w.json"
+            for key in numeric:
+                for value in ("NaN", "Infinity", "-Infinity", "1e999"):
+                    with self.subTest(key=key, value=value):
+                        conf.write_text(f'{{"{key}": {value}}}')
+                        with self.assertRaisesRegex(watchdog.ConfigError, key):
+                            watchdog.load_config(conf)
 
 
 class AdversarialReview788And770(unittest.TestCase):
