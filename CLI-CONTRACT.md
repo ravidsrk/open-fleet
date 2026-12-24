@@ -10,6 +10,12 @@ The canonical Markdown catalog (`skills/`, `playbooks/`, `runtime/*.md`) stays p
 The native binary replaces interpreter-bound hot paths one wave at a time via strangler-fig
 delegation, never drifting from exit codes or fail-closed guarantees.
 
+One known difference: the native engine reads TOML 1.1, and the reference reads what the `tomllib` of
+its Python reads, which is TOML 1.0 before Python 3.15. A `pyproject.toml` or `ruff.toml` that needs
+TOML 1.1 is compared by the native engine, and refused or flagged as unreadable by the reference on
+Python 3.11 to 3.14. No change passes as clean because of it: both report every guarded value that
+changed.
+
 ## Global Contract
 
 - Binary name: `open-fleet` (Cargo package `of-cli`).
