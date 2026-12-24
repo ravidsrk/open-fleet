@@ -25,8 +25,8 @@ use of_verify::chain_check::{
     cmd_audit as chain_audit, cmd_classify as chain_classify, cmd_gate as chain_gate,
 };
 use of_verify::ci_check::{
-    render_step_summary as ci_render_summary, render_workflow_snippet as ci_render_snippet,
-    run_ci_verify, CiCheckArgs,
+    exit_code as ci_exit_code, render_step_summary as ci_render_summary,
+    render_workflow_snippet as ci_render_snippet, run_ci_verify, CiCheckArgs,
 };
 use of_verify::demo::run_negative_control_demo;
 use of_verify::diff_scope::{run_cli as diff_scope_run, DiffScopeArgs};
@@ -1710,7 +1710,6 @@ fn run() -> i32 {
                 lane,
             }) {
                 Ok(res) => {
-                    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                     if json {
                         if let Ok(s) = serde_json::to_string_pretty(&res) {
                             println!("{s}");
@@ -1718,11 +1717,7 @@ fn run() -> i32 {
                     } else {
                         println!("{}", ci_render_summary(&res));
                     }
-                    if ok {
-                        0
-                    } else {
-                        1
-                    }
+                    ci_exit_code(&res)
                 }
                 Err(err) => {
                     if json {
@@ -1730,7 +1725,7 @@ fn run() -> i32 {
                     } else {
                         eprintln!("open-fleet ci-check: FAIL: {err}");
                     }
-                    1
+                    2
                 }
             }
         }
