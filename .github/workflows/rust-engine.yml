@@ -220,6 +220,35 @@ jobs:
           "$BIN" init --with-hooks --dry-run --json
           "$BIN" init --no-hooks --dry-run --json
 
+  deny:
+    # What the lock file may hold (#811 UP-16). The rules, and the one notice they let through, are
+    # in deny.toml. The binary is checked against its hash, as gitleaks is in validate.yml: the
+    # published action builds an image on every run and checks nothing it downloads.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dependency licences, sources and version ranges
+        env:
+          CARGO_DENY_VERSION: "0.22.3"
+          CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-deny"
+          "$RUNNER_TEMP/cargo-deny" --all-features --locked check bans licenses sources
+      - name: Known vulnerabilities and withdrawn versions (reported, never blocks)
+        # A new advisory can appear on any day, and must not turn an unrelated pull request red.
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/cargo-deny" --all-features --locked check advisories
+
   rust-gates:
     # The aggregate context for this workflow (#811 AR-21), on validate.yml's `gates` pattern. A
     # need that fails SKIPS a plain dependent, and GitHub counts a skipped required check as
@@ -227,7 +256,7 @@ jobs:
     # its needs did, cancelled runs included, and the step fails unless EVERY need succeeded —
     # failure, cancelled and skipped all fail it. It needs every other job of this workflow; it
     # blocks a merge only once branch protection names it (docs/ops.md#merge-gate).
-    needs: [verify, musl, cross-platform]
+    needs: [verify, musl, cross-platform, deny]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
