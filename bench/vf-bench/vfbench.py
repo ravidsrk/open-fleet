@@ -57,14 +57,23 @@ def _commit_present(sha):
                           capture_output=True, cwd=ROOT).returncode == 0
 
 
+def _shallow():
+    return subprocess.run(["git", "rev-parse", "--is-shallow-repository"], capture_output=True,
+                          text=True, cwd=ROOT).stdout.strip() == "true"
+
+
 def skip_reason(trap):
     """#257: a trap that pins a real commit CANNOT be scored on a shallow clone — the commit is
     simply not there, so every leg that reads it degrades and the verdict measures the checkout,
     not the gate. Say so by name instead of scoring ambient state (docs/reviews/2026-09-10-review.md P2 item 22: the
-    review-leg trap used to skip silently). `fetch-depth: 0` fixes it in CI."""
+    review-leg trap used to skip silently). `fetch-depth: 0` fixes it in CI. A full clone fetched
+    without tags lacks them too, since only tags reach some; more depth does not help it (AR-99)."""
     for sha in trap.get("requires_commits", []):
         if not _commit_present(sha):
-            return f"shallow clone: pinned commit {sha[:12]} is not in this checkout"
+            if _shallow():
+                return f"shallow clone: pinned commit {sha[:12]} is not in this checkout"
+            return (f"pinned commit {sha[:12]} is on no ref fetched here, and this is not a shallow "
+                    "clone: git fetch --tags origin")
     if trap.get("dispatch") and _system_git_dir() is None:
         # #600: a signed dispatch record is a lane claiming soundness, which fails closed on a git
         # the worker could replace (h409 R2). With no system-custody git the verdict would measure
@@ -898,8 +907,10 @@ def main(argv):
     if skipped:
         reasons = " ".join(str(s.get("reason") or "") for s in skipped)
         remedy = []
-        if "shallow clone" in reasons:
+        if any(str(s.get("reason")).startswith("shallow clone") for s in skipped):
             remedy.append("use a full clone (CI: actions/checkout with fetch-depth: 0)")
+        if "git fetch --tags" in reasons:
+            remedy.append("fetch the tags (git fetch --tags origin)")
         if "system-custody git" in reasons:
             remedy.append("run where git is system-custody (root-owned, under a system directory)")
         print(f"  {len(skipped)} trap(s) skipped — this run does not measure them. "

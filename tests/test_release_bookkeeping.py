@@ -417,6 +417,11 @@ class TheBadgeIsTheLastReleasesOwn(unittest.TestCase):
         errors = self.gb.last_release_badge_errors(self.root)
         self.assertTrue(errors and "cannot read" in errors[0], errors)
 
+    def test_an_absent_release_commit_names_the_fetch_that_brings_it(self):
+        # AR-99 (#811): a full clone without tags was asked whether it was shallow.
+        self.releases(preparing=None, commit="0" * 40)
+        self.assertIn("git fetch --tags origin", self.gb.last_release_badge_errors(self.root)[0])
+
     def test_a_release_cut_before_the_move_is_read_at_the_old_path(self):
         # The root clean-up moved assets/ to docs/assets/; v1.0.0 and earlier hold the badge at
         # assets/badges/. The check must read the cut's own bytes there, and still refuse a change.
