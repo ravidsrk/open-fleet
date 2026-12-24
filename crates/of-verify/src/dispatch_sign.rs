@@ -421,7 +421,7 @@ pub fn gen_key(out: &Path, in_repo_ok: bool) -> i32 {
         return 2;
     }
     let mut seed = [0u8; 32];
-    if let Err(err) = getrandom::getrandom(&mut seed) {
+    if let Err(err) = getrandom::fill(&mut seed) {
         eprintln!("dispatch-sign: csprng failed: {err}");
         return 1;
     }

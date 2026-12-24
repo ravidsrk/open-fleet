@@ -631,7 +631,7 @@ pub fn start_session(args: &StartSessionArgs<'_>) -> Result<Value, String> {
     let phases = build_phase_plan(&mission_info);
     let declared = declared_terminals(&mission_info);
     let mut rnd = [0u8; 3];
-    let _ = getrandom::getrandom(&mut rnd);
+    let _ = getrandom::fill(&mut rnd);
     let ts_id = Utc::now().format("%Y%m%d%H%M%S");
     let session_id = format!("{}-{ts_id}-{}", mission_info.name, hex::encode(rnd));
     let sdir = args

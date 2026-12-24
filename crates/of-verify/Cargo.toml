@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 chrono.workspace = true
 ed25519-dalek.workspace = true
-getrandom = "0.2"
+getrandom = "0.4"
 hex.workspace = true
 of-catalog.workspace = true
 of-common.workspace = true
