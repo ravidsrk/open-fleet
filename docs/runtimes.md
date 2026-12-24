@@ -137,7 +137,7 @@ A `posix` `worker-start` crosses six atomic boundaries (`LAUNCH_BOUNDARIES` in [
 | 5 | `published` | Monitor PID and backend recorded, phase `published` | Adopts running dispatch or tears down if fenced during startup |
 | 6 | `receipted` | Request and intent marked `completed` | Complete; idempotent `--retry-request` replays the stored receipt |
 
-Key recovery invariants (tested across `setsid` and real Docker `danger` containers in [`tests/test_posix_crash_recovery.py`](../tests/test_posix_crash_recovery.py) and [`tests/test_posix_docker_crash.py`](../tests/test_posix_docker_crash.py)):
+Key recovery invariants (tested across `setsid` and real Docker `danger` containers in [`tests/test_posix_crash_recovery.py`](../tests/test_posix_crash_recovery.py) and [`tests/test_posix_docker_crash.py`](../tests/test_posix_docker_crash.py); the Docker tests are opt-in, with `OPEN_FLEET_DOCKER_CRASH_TEST=1`, and CI does not run them):
 - **Single monitor CAS gate:** `LocalStateStore.claim_monitor` and `abandon_unlaunched` use mutually exclusive compare-and-set transitions so a late monitor can never start an abandoned dispatch.
 - **Lock-fenced ownership:** Active launches hold `<state_dir>/intents/<intent>.lock` (`flock`), and recovery holds `<intent>.recovery.lock`. Passing `--takeover` bumps the epoch so any stale writer fails with `launch_fenced`.
 - **Zero data loss on `danger` containers:** Before declaring a crashed Docker `danger` worker dead, reconciliation stops the container and syncs its private git directory back to `refs/open-fleet/sandbox/<dispatch>`.
