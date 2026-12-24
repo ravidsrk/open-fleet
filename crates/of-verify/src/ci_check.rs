@@ -188,6 +188,9 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
             "invalid base ref {base_ref:?}: option-shaped or control characters refused"
         ));
     }
+    if let Some(refusal) = dropped_control_flags(args) {
+        return Err(refusal);
+    }
 
     let (fg_ok, floor_result) = if args.run_floor_guard {
         let fg = eval_floor(&FloorConfig {
@@ -244,6 +247,7 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "skipped": false,
                 "ok": ok,
                 "returncode": if sarif_err.is_some() { 2 } else { fg.exit_code },
+                "could_not_run": sarif_err.is_some() || !(0..=1).contains(&fg.exit_code),
                 "status": if ok { "pass" } else { "fail" },
                 "output": output,
                 "sarif_out": if sarif_path.is_empty() { Value::Null } else { Value::String(sarif_path.to_string()) },
@@ -282,6 +286,8 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "skipped": false,
                 "ok": ok,
                 "returncode": code,
+                // Paths no rule matched are a finding; every other error means there is no verdict.
+                "could_not_run": code != 0 && err != Some("unmatched"),
                 "status": if ok { "pass" } else { "fail" },
                 "flags": parsed.get("flags").cloned().unwrap_or_else(|| json!({})),
                 "triggered_lenses": lenses,
@@ -326,6 +332,9 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                         "skipped": false,
                         "ok": ok,
                         "returncode": code,
+                        // `verify` exits 2 for a unit that is NOT done; anything else but 0 is
+                        // no verdict.
+                        "could_not_run": !matches!(code, 0 | 2),
                         "status": if ok { "pass" } else { "fail" },
                         "output": out,
                     }),
@@ -337,6 +346,7 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                     "skipped": false,
                     "ok": false,
                     "returncode": 127,
+                    "could_not_run": true,
                     "status": "fail",
                     "output": err.to_string(),
                 }),
@@ -399,6 +409,7 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
                 "mode": "auto-nc",
                 "ok": ok,
                 "returncode": code,
+                "could_not_run": !ok && matches!(status_detail, "usage_error" | "error"),
                 "status": status,
                 "skip_reason": skip_reason,
                 "auto_nc_status": status_detail,
@@ -425,6 +436,55 @@ pub fn run_ci_verify(args: &CiCheckArgs) -> Result<Value, String> {
     });
     write_github_outputs(&res);
     Ok(res)
+}
+
+/// Why this combination would run no negative control that it asks for, or `None` (AR-84, #811).
+/// The `verify` leg runs only on a manifest and `--auto-nc` only without one: the flag that did
+/// not apply was dropped, and the run said PASS.
+fn dropped_control_flags(args: &CiCheckArgs) -> Option<String> {
+    let given = |s: &str| !s.trim().is_empty();
+    let manifest = given(&args.manifest);
+    if manifest && args.auto_nc {
+        return Some("--auto-nc is the negative control for a change without a manifest, and --manifest is given: drop one of the two (with a manifest, use --execute-nc --nc-command).".to_string());
+    }
+    if given(&args.test_cmd) && !args.auto_nc {
+        return Some("--test-cmd needs --auto-nc, whose test command it is. Add --auto-nc or drop the flag; a check that would not run is refused, not skipped.".to_string());
+    }
+    if given(&args.test_cmd) && given(&args.nc_command) {
+        return Some("--test-cmd and --nc-command both name the command of --auto-nc, which runs one: drop one of the two.".to_string());
+    }
+    if manifest {
+        return None;
+    }
+    let asked: Vec<&str> = [
+        ("--execute-nc", args.execute_nc),
+        ("--nc-command", given(&args.nc_command) && !args.auto_nc),
+    ]
+    .into_iter()
+    .filter_map(|(flag, asked)| asked.then_some(flag))
+    .collect();
+    if asked.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} {} --manifest: the negative control is part of the verify leg, which runs only on a manifest. Name one or drop the flag; a check that would not run is refused, not skipped.",
+        asked.join(" and "),
+        if asked.len() == 1 { "needs" } else { "need" },
+    ))
+}
+
+/// 0 pass, 1 a check failed, 2 a check could not run (which outranks a failed one).
+pub fn exit_code(result: &Value) -> i32 {
+    let could_not_run = ["floor_guard", "diff_scope", "verify"]
+        .iter()
+        .any(|leg| result[*leg]["could_not_run"] == true);
+    if could_not_run {
+        2
+    } else if result["ok"] == true {
+        0
+    } else {
+        1
+    }
 }
 
 /// How long the `verify` leg may run without the executed negative control, as the Python twin
@@ -456,7 +516,7 @@ fn run_verify_child(cmd: &mut Command, timeout: Duration) -> std::io::Result<(i3
         String::from_utf8_lossy(&err)
     );
     Ok(match status {
-        Some(st) => (st.code().unwrap_or(1), text.trim().to_string()),
+        Some(st) => (of_common::gitexec::exit_code(&st), text.trim().to_string()),
         None => (
             124,
             format!("{}\ntimed out after {}s", text.trim(), timeout.as_secs())
@@ -653,6 +713,104 @@ mod tests {
         };
         let err = run_ci_verify(&args).expect_err("must reject leading dash");
         assert!(err.contains("option-shaped"), "{err}");
+    }
+
+    /// AR-84 (#811): a control the run would not execute is refused, whichever flag asks for it.
+    #[test]
+    fn ar84_a_control_that_would_not_run_is_refused() {
+        let run = |set: &dyn Fn(&mut CiCheckArgs)| {
+            let mut args = CiCheckArgs {
+                base: "origin/main".to_string(),
+                ..CiCheckArgs::default()
+            };
+            set(&mut args);
+            dropped_control_flags(&args)
+        };
+        type Set = Box<dyn Fn(&mut CiCheckArgs)>;
+        let refused: Vec<(&str, Set)> = vec![
+            ("--execute-nc needs", Box::new(|a| a.execute_nc = true)),
+            (
+                "--nc-command needs",
+                Box::new(|a| a.nc_command = "pytest".into()),
+            ),
+            (
+                "--execute-nc and --nc-command need",
+                Box::new(|a| {
+                    a.execute_nc = true;
+                    a.nc_command = "pytest".into();
+                }),
+            ),
+            (
+                "--auto-nc",
+                Box::new(|a| {
+                    a.auto_nc = true;
+                    a.manifest = "unit.json".into();
+                }),
+            ),
+            (
+                "--execute-nc needs",
+                Box::new(|a| {
+                    a.auto_nc = true;
+                    a.execute_nc = true;
+                }),
+            ),
+            (
+                "--test-cmd needs --auto-nc",
+                Box::new(|a| a.test_cmd = "pytest".into()),
+            ),
+            (
+                "--test-cmd and --nc-command",
+                Box::new(|a| {
+                    a.auto_nc = true;
+                    a.test_cmd = "pytest".into();
+                    a.nc_command = "pytest -q".into();
+                }),
+            ),
+        ];
+        for (names, set) in &refused {
+            let why = run(set.as_ref()).unwrap_or_else(|| panic!("{names} was accepted"));
+            assert!(why.contains(names), "{names}: {why}");
+        }
+        let accepted: Vec<Set> = vec![
+            Box::new(|_| {}),
+            Box::new(|a| a.nc_command = "  ".into()),
+            Box::new(|a| {
+                a.manifest = "unit.json".into();
+                a.execute_nc = true;
+                a.nc_command = "pytest".into();
+            }),
+            Box::new(|a| {
+                a.auto_nc = true;
+                a.test_cmd = "pytest".into();
+            }),
+            Box::new(|a| {
+                a.auto_nc = true;
+                a.nc_command = "pytest".into();
+            }),
+        ];
+        for (i, set) in accepted.iter().enumerate() {
+            assert_eq!(run(set.as_ref()), None, "accepted case {i}");
+        }
+    }
+
+    /// AR-84 (#811): 1 is a failed check, 2 a check that could not run, and 2 outranks 1.
+    #[test]
+    fn ar84_exit_codes_tell_a_failed_check_from_one_that_could_not_run() {
+        let leg = |ok: bool, could_not_run: bool| json!({"ok": ok, "could_not_run": could_not_run});
+        let skipped = json!({"skipped": true, "ok": true});
+        for (floor, scope, verify, want) in [
+            (leg(true, false), leg(true, false), skipped.clone(), 0),
+            (leg(false, false), leg(true, false), skipped.clone(), 1),
+            (leg(true, false), leg(false, true), skipped.clone(), 2),
+            (leg(false, false), leg(true, false), leg(false, true), 2),
+            (skipped.clone(), skipped.clone(), leg(false, false), 1),
+        ] {
+            let ok = [&floor, &scope, &verify].iter().all(|l| l["ok"] == true);
+            let result =
+                json!({"ok": ok, "floor_guard": floor, "diff_scope": scope, "verify": verify});
+            assert_eq!(exit_code(&result), want, "{result}");
+        }
+        assert_eq!(exit_code(&json!({})), 1, "no verdict is not a pass");
     }
 
     #[test]

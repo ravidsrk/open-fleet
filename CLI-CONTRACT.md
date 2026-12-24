@@ -1,17 +1,20 @@
 # CLI Contract — `open-fleet` Engine
 
-Every native Rust verb in the `open-fleet` binary is specified here and pinned byte-for-byte
-against the repository's adversarial oracle suites (`tests/test_floor_guard.py`,
-`tests/test_rust_floor_oracle.py`, and subsequent wave oracles).
+Every native Rust verb in the `open-fleet` binary is specified here and held to the verdicts and
+exit codes of its Python or shell reference by the tests its parity oracle selects
+(`scripts/rust_<name>_oracle.py`, such as `scripts/rust_floor_oracle.py` over
+`tests/test_floor_guard.py`). The wording of a diagnostic and the key order of JSON output may
+differ between the engines, except where a selected test compares them.
 
 The canonical Markdown catalog (`skills/`, `playbooks/`, `runtime/*.md`) stays plain Markdown.
 The native binary replaces interpreter-bound hot paths one wave at a time via strangler-fig
-delegation, never drifting from exit codes, stderr diagnostics, or fail-closed guarantees.
+delegation, never drifting from exit codes or fail-closed guarantees.
 
 ## Global Contract
 
 - Binary name: `open-fleet` (Cargo package `of-cli`).
-- Version: `open-fleet --version` prints `open-fleet <ENGINE_VERSION>`.
+- Version: `open-fleet --version` prints `open-fleet <ENGINE_VERSION>`. The Python CLI is versioned
+  with the catalog, not the engine, and says which it is: `open-fleet <VERSION> (python)`.
 - Never exits `0` on an unreadable repository, malformed diff, invalid key, or missing ref:
   every could-not-run condition exits `2` (`EXIT_CANNOT_RUN`).
 - No secret value or matched credential text is ever printed to stdout or stderr; only rule IDs,
@@ -113,7 +116,7 @@ open-fleet mcp [--root DIR] [--repo DIR]
 ```
 
 - `open-fleet mcp` serves MCP JSON-RPC 2.0 over stdio (both newline-delimited JSON-RPC and bounded case-insensitive `Content-Length` LSP framing with a 16 MiB body cap and arbitrary header order, across protocol versions `2025-03-26` and `2024-11-05`; a JSON array is a batch answered by one array, a message without an `id` is a notification and is never answered, and a message that is not an object gets `-32600 Invalid Request` while the server keeps serving, in both engines) with zero Python startup overhead for all 25 native tools (`fleet_doctor`, `fleet_route_mission`, `fleet_list_missions`, `fleet_get_mission`, `fleet_floor_check`, `fleet_certification`, `fleet_decisions`, `fleet_egress_verify`, `fleet_status`, `fleet_diff_scope`, `fleet_quarantine_check`, `fleet_proof_status`, `fleet_preflight`, `fleet_chain_check`, `fleet_session_start`, `fleet_session_list`, `fleet_session_packet`, `fleet_session_approve_gate`, `fleet_session_advance`, `fleet_solo_review`, `fleet_readiness`, `fleet_verify_manifest`, `fleet_run_report_check`, `fleet_events_report`, `fleet_run_demo`), resources, and prompts.
-- **MCP security boundaries (fail-closed):** all file/directory arguments (`repo`, `sessions_dir`, `log`, `report`, `contract`, `manifest`, `db`, `file`, `doors`, `ledger`) are confined to the server's canonical workspace root (refusing `..` traversal, outside paths, and escaping symlinks), untrusted `root` overrides are refused, arbitrary host `execute_nc` / `nc_command` execution is disabled over MCP unless `OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1` is set, `fleet_session_approve_gate` refuses agent self-approval over MCP by default (directing the human operator to `open-fleet session approve` or Mission Control UI unless `OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1` is explicitly set), and `fleet_egress_verify` fails closed (`isError: true`, exit `4`) on 0 receipts unless `allow_empty: true` is passed.
+- **MCP security boundaries (fail-closed):** all file/directory arguments (`repo`, `sessions_dir`, `log`, `report`, `contract`, `manifest`, `db`, `file`, `ledger`) are confined to the server's canonical workspace root (refusing `..` traversal, outside paths, and escaping symlinks), untrusted `root` overrides are refused, arbitrary host `execute_nc` / `nc_command` execution is disabled over MCP unless `OPEN_FLEET_MCP_ALLOW_EXECUTE_NC=1` is set, `fleet_session_approve_gate` refuses agent self-approval over MCP by default (directing the human operator to `open-fleet session approve` or Mission Control UI unless `OPEN_FLEET_MCP_ALLOW_HUMAN_GATE=1` is explicitly set), and `fleet_egress_verify` fails closed (`isError: true`, exit `4`) on 0 receipts unless `allow_empty: true` is passed.
 
 ### `open-fleet diff-scope | quarantine | dispatch-sign | inventory | proof-status` (Wave 2B-1 native verification suite)
 
@@ -144,8 +147,9 @@ open-fleet readiness [--repo DIR] [--check-cert] [--probes] [--json]
 
 - `preflight`: exact parity with `runtime/scripts/preflight.py` (provider resolution, capabilities matrix verification, quarantine check, canonical BASE != default branch check, fork-point & same-tip diagnostics; unknown/usage flags exit `1`, failed invariants exit `2`).
 - `chain-check`: exact parity with `runtime/scripts/chain_check.py` (fail-closed degraded terminal classification, chain boundary gate, full catalog terminal audit).
-- `session`: native progressive (<5K-token/phase) mission state machines with atomic JSON writes, enforced human one-way doors, receipt checks, and context-savings benchmark (`session benchmark`). Both engines: a release/deploy terminal (`RELEASED`, `DEPLOYED-AND-VERIFIED`) needs the human `promote` approval with or without a `-WITH-` qualifier, a clean terminal must be one of the session's `allowed_terminals`, a receipt must be the current phase's kind, and a refused advance persists nothing.
+- `session`: native progressive (<5K-token/phase) mission state machines with atomic JSON writes, enforced human one-way doors, receipt checks, and context-savings benchmark (`session benchmark`). Both engines: a release/deploy terminal (`RELEASED`, `DEPLOYED-AND-VERIFIED`) needs the human `promote` approval with or without a `-WITH-` qualifier, a clean terminal must be one of the session's `allowed_terminals`, a receipt must be the current phase's kind, and a refused advance persists nothing. An approval and an advance hold `<session>.json.lock` from the load to the write, the same file in both engines, so neither overwrites the other; one that cannot take it within 10 s is refused.
 - `solo-review`, `ci-check`, `readiness`: native in-process composition over `of-floor`, `of-verify::diff_scope`, and native `open-fleet verify` (zero Python startup across the entire review/CI/readiness pipeline).
+- `ci-check` exits `0` when every check it ran passed, `1` when one failed (a floor violation, unmatched paths under `--strict-scope`, a risk lens under `--fail-on-risk-lenses`, a unit or a negative control that did not pass), and `2` when one could not run (an unresolvable base, a `verify` child that timed out) or the flags ask for a check that would not run; `2` outranks `1`. Refused in both engines: `--execute-nc` or `--nc-command` without `--manifest`. Native only, as are the flags: `--auto-nc` with `--manifest`, `--test-cmd` without `--auto-nc`, `--test-cmd` with `--nc-command` (without a `--manifest`, `--nc-command` is also accepted as the command of `--auto-nc`). Each leg of the `--json` result carries `could_not_run`.
 - `readiness --check-cert` (native): validates the certification record's structure, coverage, evidence paths and pin freshness; it does NOT re-verify the witness bindings `runtime/scripts/certification.py check` proves (run-report binding, receipt route quotes, in-repo witness ancestry). An OK summary starts `certification: structure OK`, says the witness bindings and in-repo ancestry were not re-verified by the native engine and names `python3 runtime/scripts/certification.py check`; and the JSON `certification_check` (and the Mission Control first-run `certification` check) carries `"bindings_verified": false`. Its exit code can therefore be 0 where the reference check exits 1.
 
 ### `open-fleet verify | run-report | events` (Wave 2B-2 native proof verifier, run-report binder & events ledger)
@@ -167,13 +171,13 @@ open-fleet deny-hook [--help | --settings <WORKTREE> [--readonly] | --verify-set
 open-fleet hook --mode deny [ARGS...]
 ```
 
-- Exact parity with `runtime/scripts/deny-hook.sh` (6,825 LOC) with zero shell/Python startup overhead:
+- Exact parity with `runtime/scripts/deny-hook.sh` with zero shell/Python startup overhead:
   - Quote-aware shell lexer, brace expander (`cap=512/4096`), single-pass substitution/heredoc/arithmetic/bracket analyzer, wrapper/launcher/busybox command peeler, nested body & interpreter extractors, 4-round stdin/pipe/heredoc/fd-dup dataflow analyzer.
   - Full HIGH-tier enforcement (`rm` root/NPR, `git push` with git-2.43 prefix table + F4 per-ref `--force-with-lease` + default-branch resolution, `orca orchestration reset`, unreceipted off-repo egress gate, git/gh alias & exec-config laundering, awk `-f/-E`).
   - Self-guard over all harness hook configs, `.orca/*-pubkey` trust anchors, and `deny-hook.sh` / `open-fleet` itself; read-only (`ro`) write floor; 32-hop symlink & 64-match glob worktree boundary check; Never-list + 14 ERE regexes.
   - Native `rusqlite` WAL file-touch conflict recorder (`SCHEMA_VERSION=2` compatible with `LocalStateStore`) with coordinator escalations.
   - Multi-harness `--settings` & `--verify-settings` across all 11 supported harnesses (`claude`, `codex`, `openhands`, `goose`, `crush`, `hermes`, `opencode`, `omp`, `pi`, `jcode`, `generic`) with SHA-256 identity, C18 interpreter custody walk, and live scrubbed probes.
-- Pinned byte-for-byte via `scripts/rust_deny_hook_oracle.py` (**371/371 tests** across `test_deny_hook.py`, `test_deny_hook_multi_harness.py`, `test_deny_hook_conformance.py`, and `test_trajectory_evals.py`). Exits `0` on allow / Claude-mode JSON verdict, `2` on strict-mode deny / unreadable payload / CLI usage or `--verify-settings` refusal.
+- Held to the reference's decisions and exit codes by `scripts/rust_deny_hook_oracle.py` (**381/381 tests** across `test_deny_hook.py`, `test_deny_hook_multi_harness.py`, `test_deny_hook_conformance.py`, and `test_trajectory_evals.py`). Exits `0` on allow / Claude-mode JSON verdict, `2` on strict-mode deny / unreadable payload / CLI usage or `--verify-settings` refusal.
 
 ### `open-fleet ui | demo | status` & Binary-Bound Provenance (Phase B/C `v1.0.0`)
 

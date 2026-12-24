@@ -757,7 +757,7 @@ _PUBLIC_PREFLIGHT = {"corpus-drift", "corpus-unreadable", "not-a-vf-bench-revisi
 
 
 def _skip_kind(reason):
-    if str(reason).startswith("shallow clone"):
+    if str(reason).startswith(("shallow clone", "pinned commit")):
         return "a commit the case pins is not in the export"
     if str(reason).startswith("no system-custody git"):
         return "no system-custody git on this host"

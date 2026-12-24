@@ -257,6 +257,18 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// A finished child's return code as Python's `subprocess` gives it: its exit code, or minus the
+/// signal that ended it. A child ended by a signal has no exit code, and 1 in its place read as an
+/// ordinary answer: "this key is not set" from `git config`, "a finding" from a checker (AR-91,
+/// #811).
+pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    let by_signal = std::os::unix::process::ExitStatusExt::signal(status).map(|signal| -signal);
+    #[cfg(not(unix))]
+    let by_signal = None;
+    status.code().or(by_signal).unwrap_or(-1)
+}
+
 /// Run `cmd` (stdout and stderr piped) to completion within the git deadline. On expiry the
 /// child is killed and reaped and the call is an error, so the caller's could-not-run path
 /// (exit 2) runs and a custody directory it holds is dropped. The pipes are drained on threads,
@@ -322,7 +334,7 @@ fn output_within_deadline(mut cmd: Command) -> Result<GitOutput, String> {
         .recv_timeout(deadline.saturating_sub(start.elapsed()))
         .map_err(|_| timed_out())?;
     Ok(GitOutput {
-        code: status.code().unwrap_or(1),
+        code: exit_code(&status),
         stdout,
         stderr,
     })
@@ -1805,6 +1817,23 @@ impl Custody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #811 AR-91: a child ended by a signal has no exit code, and 1 in its place is an answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_ended_by_a_signal_does_not_read_as_exit_1() {
+        let run = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            output_within_deadline(cmd).expect("ran").code
+        };
+        assert_eq!(run("exit 0"), 0);
+        assert_eq!(run("exit 1"), 1);
+        assert_eq!(run("kill -9 $$"), -9);
+        assert_eq!(run("kill -15 $$"), -15);
+    }
 
     /// #811 AR-46: a FIFO at `.gitattributes` blocks git; the call ends at the deadline as an
     /// error, the blocked child is killed, and the custody directory goes with the Custody.

@@ -1,7 +1,7 @@
 //! Native Rust verification & orchestration toolchain (`diff_scope`, `quarantine_check`,
 //! `dispatch-sign`, `inventory`, `proof_status`, `chain_check`, `preflight`, `sessions`,
-//! `solo_review`, `ci_check`, `readiness`, `run_report`, `verify`), pinned byte-for-byte
-//! against the repository's adversarial test suites.
+//! `solo_review`, `ci_check`, `readiness`, `run_report`, `verify`), held to the
+//! Python reference's verdicts and exit codes by the repository's adversarial test suites.
 
 pub mod base64_codec;
 pub mod chain_check;

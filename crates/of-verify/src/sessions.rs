@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: &str = "open-fleet-session/v1";
 pub const PHASE_TOKEN_CEILING: usize = 5000;
@@ -817,6 +818,44 @@ pub fn list_sessions(repo: &Path, sessions_dir: Option<&Path>) -> Vec<Value> {
     out
 }
 
+const SESSION_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Take `<session>.json.lock`, to be held from the load to the write of one session update. It is
+/// released when the returned file closes, a killed process's included.
+///
+/// Without it an approval and an advance that ran together both reported success and one was lost
+/// (AR-85, #811). The Python reference takes the same lock on the same file.
+fn lock_session(sid: &str, repo: &Path, sdir: &Path, wait: Duration) -> Result<fs::File, String> {
+    // Refuse an unknown or foreign session before a lock file is made for it.
+    load_session(sid, repo, Some(sdir))?;
+    let path = resolve_session_file(sdir, sid, false)?.with_extension("json.lock");
+    let mut open = fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let refused = |err: std::io::Error| format!("cannot lock {}: {err}", path.display());
+    let file = open.open(&path).map_err(refused)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "session {sid} is locked by another writer; nothing was changed, try again"
+                ));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(refused(err)),
+        }
+    }
+}
+
 pub struct ApproveGateArgs<'a> {
     pub session_id: &'a str,
     pub gate: &'a str,
@@ -834,6 +873,7 @@ pub fn approve_gate(args: &ApproveGateArgs<'_>) -> Result<Value, String> {
         .sessions_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_sessions_dir(args.repo));
+    let _lock = lock_session(&sid, args.repo, &sdir, SESSION_LOCK_WAIT)?;
     let mut state = load_session(&sid, args.repo, Some(&sdir))?;
     if state.get("status").and_then(|v| v.as_str()) != Some("active") {
         return Err(format!(
@@ -970,6 +1010,7 @@ pub fn advance_session(args: &AdvanceSessionArgs<'_>) -> Result<Value, String> {
         .sessions_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_sessions_dir(args.repo));
+    let _lock = lock_session(&sid, args.repo, &sdir, SESSION_LOCK_WAIT)?;
     let mut state = load_session(&sid, args.repo, Some(&sdir))?;
     if state.get("status").and_then(|v| v.as_str()) != Some("active") {
         return Err(format!(
@@ -1472,6 +1513,53 @@ mod tests {
         }
         ar13_advance(root, repo, sdir, sid, ok(), "").expect("execute");
         ar13_advance(root, repo, sdir, sid, ok(), "").expect("verify");
+    }
+
+    /// AR-85 (#811): an update loads the session only once it holds the lock, so what another
+    /// writer stored meanwhile is kept.
+    #[test]
+    fn ar85_a_session_update_waits_for_the_writer_before_it() {
+        let root = ar13_catalog_root();
+        let tmp = TempDir::new().expect("tmp");
+        let sdir = tmp.path().join("sessions");
+        let sid = ar13_start(&root, tmp.path(), &sdir, "ship-it");
+        let on_disk = || load_session(&sid, tmp.path(), Some(&sdir)).expect("load");
+
+        let held = lock_session(&sid, tmp.path(), &sdir, Duration::ZERO).expect("lock");
+        assert!(sdir.join(format!("{sid}.json.lock")).is_file());
+        let err = lock_session(&sid, tmp.path(), &sdir, Duration::from_millis(50))
+            .expect_err("a second writer");
+        assert!(err.contains("locked by another writer"), "{err}");
+
+        std::thread::scope(|scope| {
+            let approval = scope.spawn(|| {
+                approve_gate(&ApproveGateArgs {
+                    session_id: &sid,
+                    gate: "freeze",
+                    actor: "Ravindra Kumar",
+                    rationale: "Spec criteria reviewed and frozen",
+                    contract_digest: "",
+                    root: &root,
+                    repo: tmp.path(),
+                    sessions_dir: Some(&sdir),
+                })
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!approval.is_finished(), "it did not wait for the lock");
+            assert_eq!(on_disk()["approvals"], json!({}));
+            let mut other = on_disk();
+            other.insert("goal".to_string(), json!("stored by the other writer"));
+            atomic_write_json(&sdir.join(format!("{sid}.json")), &Value::Object(other))
+                .expect("write");
+            drop(held);
+            approval.join().expect("thread").expect("approve");
+        });
+        let state = on_disk();
+        assert_eq!(state["goal"], json!("stored by the other writer"));
+        assert_eq!(state["approvals"]["freeze"]["approved"], json!(true));
+
+        assert!(lock_session("no-such-session", tmp.path(), &sdir, Duration::ZERO).is_err());
+        assert!(!sdir.join("no-such-session.json.lock").exists());
     }
 
     #[test]

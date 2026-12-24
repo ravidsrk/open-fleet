@@ -99,12 +99,15 @@ def check_corpus(version_text, canary_text, observed_digest):
 
 def skip_remedy(skipped):
     """The remedy for a run's skips, read off their reasons: a shallow clone wants the full
-    history (CI: actions/checkout with fetch-depth: 0); a worker-writable git wants a
-    system-custody one (git under a root-owned system directory, as CI runners have)."""
+    history (CI: actions/checkout with fetch-depth: 0); a full clone that lacks a pinned commit
+    wants the tags; a worker-writable git wants a system-custody one (git under a root-owned
+    system directory, as CI runners have)."""
     reasons = " ".join(str(s.get("reason") or "") for s in skipped)
     out = []
-    if "shallow clone" in reasons:
+    if any(str(s.get("reason")).startswith("shallow clone") for s in skipped):
         out.append("full clone (CI: actions/checkout with fetch-depth: 0)")
+    if "git fetch --tags" in reasons:
+        out.append("the tags (git fetch --tags origin)")
     if "system-custody git" in reasons:
         out.append("a system-custody git (root-owned, under a system directory)")
     return "; ".join(out) or "see each reason"

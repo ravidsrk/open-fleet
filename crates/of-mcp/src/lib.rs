@@ -256,6 +256,13 @@ pub fn read_workspace_status(repo: &Path, db_override: Option<&Path>) -> Value {
     })
 }
 
+/// The `fleet_run_demo` answer, and whether it is an error.
+fn run_negative_control(is_error: &mut bool) -> Value {
+    let res = of_verify::demo::run_negative_control_demo();
+    *is_error = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    res
+}
+
 fn env_flag_enabled(var: &str) -> bool {
     env::var(var).ok().map(|v| v.trim() == "1").unwrap_or(false)
 }
@@ -412,7 +419,6 @@ impl OpenFleetMcpServer {
                     "properties": {
                         "repo": {"type": "string"},
                         "file": {"type": "string", "description": "Optional decisions ledger path (confined to workspace)"},
-                        "doors": {"type": "string", "description": "Optional one-way-doors registry path (confined to workspace)"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30}
                     }
                 }
@@ -638,11 +644,11 @@ impl OpenFleetMcpServer {
             }),
             json!({
                 "name": "fleet_run_demo",
-                "description": "Run the negative-control proof demo (self-scoring GREEN vs verify.py RED).",
+                "description": "Run the negative-control proof demo (self-scoring GREEN vs verify.py RED). The Python server also runs the first-run witness and the safety probes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "kind": {"type": "string", "enum": ["negative-control", "first-run"], "default": "negative-control"}
+                        "kind": {"type": "string", "enum": ["negative-control"], "default": "negative-control"}
                     }
                 }
             }),
@@ -898,11 +904,16 @@ impl OpenFleetMcpServer {
                 summary
             }
             "fleet_decisions" => match self.resolve_repo(args) {
+                // Reading the ledger never consults the registry: refused rather than ignored
+                // (AR-81).
+                Ok(_) if !args.get("doors").unwrap_or(&Value::Null).is_null() => {
+                    is_error = true;
+                    json!({"ok": false, "error": "fleet_decisions takes no doors argument: it lists the ledger's records and does not check them against runtime/one-way-doors.json (`open-fleet decisions check` does)"})
+                }
                 Ok(repo) => {
                     let file_res = Self::resolve_confined_opt(&repo, args, "file");
-                    let doors_res = Self::resolve_confined_opt(&repo, args, "doors");
-                    match (file_res, doors_res) {
-                        (Ok(file_opt), Ok(_doors_opt)) => {
+                    match file_res {
+                        Ok(file_opt) => {
                             let limit = args
                                 .get("limit")
                                 .and_then(|v| v.as_u64())
@@ -911,7 +922,7 @@ impl OpenFleetMcpServer {
                             let target = file_opt.unwrap_or_else(|| repo.join("docs/DECISIONS.md"));
                             read_decisions_summary_from(&target, limit)
                         }
-                        (Err(err), _) | (_, Err(err)) => {
+                        Err(err) => {
                             is_error = true;
                             json!({"ok": false, "error": err})
                         }
@@ -988,6 +999,17 @@ impl OpenFleetMcpServer {
                     json!({"ok": false, "exit_code": EXIT_FAIL_CLOSED, "error": err})
                 }
             },
+            // The schema requires it, and without one no mission's quarantine or capabilities are
+            // checked: an "ok" would vouch for a mission nobody named (AR-81).
+            "fleet_preflight"
+                if args
+                    .get("mission")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|m| m.trim().is_empty()) =>
+            {
+                is_error = true;
+                json!({"ok": false, "error": "mission is required"})
+            }
             "fleet_preflight" => match self.resolve_repo(args) {
                 Ok(repo) => {
                     let mission = args
@@ -1596,11 +1618,17 @@ impl OpenFleetMcpServer {
                     json!({"ok": false, "error": err})
                 }
             },
-            "fleet_run_demo" => {
-                let res = of_verify::demo::run_negative_control_demo();
-                is_error = !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                res
-            }
+            // Never one demo in place of another (AR-81).
+            "fleet_run_demo" => match args.get("kind").unwrap_or(&Value::Null) {
+                Value::Null => run_negative_control(&mut is_error),
+                Value::String(kind) if kind == "negative-control" => {
+                    run_negative_control(&mut is_error)
+                }
+                other => {
+                    is_error = true;
+                    json!({"ok": false, "error": format!("unsupported demo kind {other}: the native server runs only \"negative-control\" (the Python server also runs \"first-run\" and \"probes\")")})
+                }
+            },
             other => return Err(format!("unknown tool: {other}")),
         };
 
@@ -2117,6 +2145,132 @@ mod tests {
                 out["isError"], true,
                 "{tool} must reject outside path: {out}"
             );
+        }
+    }
+
+    /// AR-88 (#811): the contract lists exactly the tools this server serves, and the MCP page
+    /// names each tool and resource and how many there are.
+    #[test]
+    fn ar88_the_docs_list_the_tools_and_resources_this_server_serves() {
+        let srv = OpenFleetMcpServer::new(checkout_root(), checkout_root());
+        let read = |rel: &str| fs::read_to_string(checkout_root().join(rel)).expect("doc");
+        let (contract, page) = (read("CLI-CONTRACT.md"), read("docs/cli-and-mcp.md"));
+        let served = |defs: Vec<Value>, key: &str| -> std::collections::BTreeSet<String> {
+            defs.iter()
+                .map(|d| d[key].as_str().expect("a string").to_string())
+                .collect()
+        };
+        let tools = served(srv.tool_definitions(), "name");
+        let resources = served(srv.resource_definitions(), "uri");
+        let start = contract.find("native tools (").expect("the tool list");
+        let list = &contract[start..];
+        let listed: std::collections::BTreeSet<String> = list
+            [..list.find("), resources, and prompts").expect("its end")]
+            .split('`')
+            .filter(|w| w.starts_with("fleet_"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(listed, tools);
+        for name in tools.iter().chain(&resources) {
+            assert!(page.contains(&format!("`{name}`")), "{name} is missing");
+        }
+        assert!(page.contains(&format!(
+            "`open-fleet mcp` serves {} tools and {} resources",
+            tools.len(),
+            resources.len()
+        )));
+    }
+
+    /// AR-81 (#811): a call without an argument its schema requires is an error, for every tool.
+    #[test]
+    fn ar81_every_required_argument_is_required_by_its_handler() {
+        let tmp = TempDir::new().expect("tmp");
+        let srv = OpenFleetMcpServer::new(checkout_root(), tmp.path().to_path_buf());
+        let mut checked = 0;
+        for tool in srv.tool_definitions() {
+            let name = tool["name"].as_str().expect("name");
+            let Some(required) = tool["inputSchema"]["required"].as_array() else {
+                continue;
+            };
+            for missing in required {
+                let mut args = json!({});
+                for key in required.iter().filter(|key| *key != missing) {
+                    args[key.as_str().expect("key")] = json!("x");
+                }
+                let out = srv.call_tool(name, Some(&args)).expect("tool response");
+                assert_eq!(out["isError"], true, "{name} without {missing}: {out}");
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 15,
+            "only {checked} required arguments were checked"
+        );
+        for mission in [json!({}), json!({"mission": " "}), json!({"mission": 7})] {
+            let out = srv
+                .call_tool("fleet_preflight", Some(&mission))
+                .expect("tool response");
+            assert_eq!(
+                out["structuredContent"]["error"], "mission is required",
+                "{mission}: {out}"
+            );
+        }
+    }
+
+    /// AR-81 (#811): `fleet_run_demo` runs the demo it was asked for or none, and advertises only
+    /// what it runs; `fleet_decisions` refuses the registry it would not read.
+    #[test]
+    fn ar81_an_argument_the_native_server_does_not_honour_is_refused() {
+        let tmp = TempDir::new().expect("tmp");
+        let srv = OpenFleetMcpServer::new(checkout_root(), tmp.path().to_path_buf());
+        let defs = srv.tool_definitions();
+        let schema = |name: &str| {
+            let tool = defs.iter().find(|t| t["name"] == name).expect("tool");
+            tool["inputSchema"]["properties"].clone()
+        };
+        assert_eq!(
+            schema("fleet_run_demo")["kind"]["enum"],
+            json!(["negative-control"])
+        );
+        assert!(schema("fleet_decisions").get("doors").is_none());
+        for kind in [
+            json!("first-run"),
+            json!("probes"),
+            json!("bogus"),
+            json!(1),
+        ] {
+            let out = srv
+                .call_tool("fleet_run_demo", Some(&json!({"kind": kind})))
+                .expect("tool response");
+            assert_eq!(out["isError"], true, "{kind}: {out}");
+            let error = out["structuredContent"]["error"].as_str().expect("error");
+            assert!(error.contains(&kind.to_string()), "{kind}: {error}");
+        }
+        for args in [
+            json!({}),
+            json!({"kind": null}),
+            json!({"kind": "negative-control"}),
+        ] {
+            let out = srv
+                .call_tool("fleet_run_demo", Some(&args))
+                .expect("tool response");
+            // The demo itself needs the built binary, which this crate's tests do not have.
+            assert_eq!(
+                out["structuredContent"]["self_score_green"], true,
+                "{args}: {out}"
+            );
+        }
+        fs::create_dir_all(tmp.path().join("docs")).expect("mkdir");
+        fs::write(tmp.path().join("doors.json"), "{}").expect("write");
+        for (args, refused) in [
+            (json!({"doors": "doors.json"}), true),
+            (json!({"doors": null}), false),
+            (json!({}), false),
+        ] {
+            let out = srv
+                .call_tool("fleet_decisions", Some(&args))
+                .expect("tool response");
+            assert_eq!(out["isError"], refused, "{args}: {out}");
         }
     }
 

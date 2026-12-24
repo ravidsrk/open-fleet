@@ -8,6 +8,7 @@ tokens of raw prose upfront.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -16,14 +17,21 @@ import re
 import secrets
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from open_fleet import find_catalog_root
 from open_fleet.catalog import get_mission, list_missions
 
+try:
+    import fcntl
+except ImportError:  # Windows: _session_lock refuses, and the native engine locks there
+    fcntl = None
+
 SCHEMA_VERSION = "open-fleet-session/v1"
 PHASE_TOKEN_CEILING = 5000
+SESSION_LOCK_WAIT_S = 10.0
 
 # Missions that operate purely read-only / diagnostic / planning (no integration BASE write lane).
 READONLY_MISSIONS = frozenset({"review-it", "map-it", "root-cause", "pin-it"})
@@ -484,6 +492,36 @@ def build_phase_packet(
     return packet
 
 
+@contextlib.contextmanager
+def _session_lock(session_id: str, repo: Path, sdir: Path) -> Iterator[None]:
+    """Hold ``<session>.json.lock`` from the load to the write of one session update.
+
+    Without it an approval and an advance that ran together both reported success and one was lost
+    (AR-85, #811). The native engine takes the same lock on the same file. A wait is bounded; the
+    kernel drops the lock of a process that died.
+    """
+    sid = load_session(session_id, repo=repo, sessions_dir=sdir)["session_id"]  # no lock file for a refused id
+    if fcntl is None:
+        raise ValueError(f"session {sid}: this Python has no file locks, so a concurrent update could be lost; "
+                         "use the native open-fleet engine")
+    fd = os.open(sdir / f"{sid}.json.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        deadline = time.monotonic() + SESSION_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"session {sid} is locked by another writer; nothing was changed, "
+                                     "try again") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(fd)
+
+
 def approve_gate(
     session_id: str,
     gate: str,
@@ -499,10 +537,16 @@ def approve_gate(
     base_root = (root or find_catalog_root()).resolve()
     target_repo = (repo or base_root).resolve()
     sdir = (sessions_dir or default_sessions_dir(target_repo)).resolve()
-    state = load_session(session_id, repo=target_repo, sessions_dir=sdir)
+    with _session_lock(session_id, target_repo, sdir):
+        return _approve_gate_locked(load_session(session_id, repo=target_repo, sessions_dir=sdir), sdir, base_root,
+                                    gate=gate, actor=actor, rationale=rationale, contract_digest=contract_digest)
 
+
+def _approve_gate_locked(
+    state: dict[str, Any], sdir: Path, base_root: Path, *, gate: str, actor: str, rationale: str, contract_digest: str,
+) -> dict[str, Any]:
     if state.get("status") != "active":
-        raise ValueError(f"session {session_id} is not active (status={state.get('status')})")
+        raise ValueError(f"session {state['session_id']} is not active (status={state.get('status')})")
 
     gate_clean = str(gate or "").strip().lower()
     actor_clean = str(actor or "").strip()
@@ -572,10 +616,17 @@ def advance_session(
     base_root = (root or find_catalog_root()).resolve()
     target_repo = (repo or base_root).resolve()
     sdir = (sessions_dir or default_sessions_dir(target_repo)).resolve()
-    state = load_session(session_id, repo=target_repo, sessions_dir=sdir)
+    with _session_lock(session_id, target_repo, sdir):
+        return _advance_session_locked(load_session(session_id, repo=target_repo, sessions_dir=sdir), sdir, base_root,
+                                       receipt=receipt, terminal_state=terminal_state)
 
+
+def _advance_session_locked(
+    state: dict[str, Any], sdir: Path, base_root: Path, *, receipt: dict[str, Any] | None, terminal_state: str,
+) -> dict[str, Any]:
     if state.get("status") != "active":
-        raise ValueError(f"session {session_id} is already {state.get('status')} (terminal={state.get('terminal_state')})")
+        raise ValueError(f"session {state['session_id']} is already {state.get('status')} "
+                         f"(terminal={state.get('terminal_state')})")
 
     phases = state.get("phases") or []
     idx = int(state.get("current_phase_index") or 0)

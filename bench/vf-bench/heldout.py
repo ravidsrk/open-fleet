@@ -916,8 +916,17 @@ def _git(repo, *args, data=None):
     return r.stdout
 
 
-def committed_blobs(repo, rev="HEAD", all_history=False):
-    """[(blob sha, path)] committed at REV, or reachable from any ref with all_history."""
+def never_fetched(repo, *revs):
+    """The objects of REVS that a partial clone never fetched, as `rev-list` names them. No
+    `cat-file` may be asked about one: git 2.43 ignores GIT_NO_LAZY_FETCH, turns to the promisor
+    remote and dies there, so the check ended with git's error and named nothing (AR-98, #811)."""
+    listing = _git(repo, "rev-list", "--objects", "--missing=print", *revs).decode("utf-8", "replace")
+    return {ln[1:].split(" ", 1)[0] for ln in listing.splitlines() if ln.startswith("?")}
+
+
+def committed_blobs(repo, rev="HEAD", all_history=False, missing=frozenset()):
+    """[(blob sha, path)] committed at REV, or reachable from any ref with all_history. MISSING is
+    `never_fetched`'s answer for the same scan."""
     if all_history:
         # --missing=print lists, as `?<sha>`, each object a partial clone never fetched (a tree
         # among them hides everything under it); they reach check as missing objects.
@@ -926,10 +935,10 @@ def committed_blobs(repo, rev="HEAD", all_history=False):
         pairs = [(ln.split(" ", 1)[0].lstrip("?"), ln.split(" ", 1)[1] if " " in ln else "")
                  for ln in listing.splitlines() if ln]
         kinds = _git(repo, "cat-file", "--batch-check=%(objectname) %(objecttype)",
-                     data="".join(f"{s}\n" for s, _ in pairs).encode()).decode().split("\n")
+                     data="".join(f"{s}\n" for s, _ in pairs if s not in missing).encode()).decode().split("\n")
         # A missing object (a shallow or partial clone) is listed too, so check can name it
         # UNSCANNED rather than leave it out unseen (PR #645 review).
-        blobs = {ln.split()[0] for ln in kinds if ln.endswith((" blob", " missing"))}
+        blobs = {ln.split()[0] for ln in kinds if ln.endswith((" blob", " missing"))} | missing
         seen, out = set(), []
         for sha, path in pairs:
             if sha in blobs and sha not in seen:
@@ -1071,8 +1080,9 @@ def check(repo, digests, rev="HEAD", all_history=False):
     every place the scan could not look — a JSON document over the parse limit, an LFS pointer,
     a submodule at REV — as kind `unscanned`. Either kind fails the check: a scan that could not
     look is never reported clean (PR #645 review)."""
-    blobs = committed_blobs(repo, rev, all_history)
-    contents = read_blobs(repo, [s for s, _ in blobs])
+    missing = never_fetched(repo, *(["--all"] if all_history else ["--no-walk", rev, "--"]))
+    blobs = committed_blobs(repo, rev, all_history, missing)
+    contents = read_blobs(repo, [s for s, _ in blobs if s not in missing])
     leaks = []
     for sha, path in blobs:
         if contents.get(sha) is None:

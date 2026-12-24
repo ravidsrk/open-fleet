@@ -25,8 +25,8 @@ use of_verify::chain_check::{
     cmd_audit as chain_audit, cmd_classify as chain_classify, cmd_gate as chain_gate,
 };
 use of_verify::ci_check::{
-    render_step_summary as ci_render_summary, render_workflow_snippet as ci_render_snippet,
-    run_ci_verify, CiCheckArgs,
+    exit_code as ci_exit_code, render_step_summary as ci_render_summary,
+    render_workflow_snippet as ci_render_snippet, run_ci_verify, CiCheckArgs,
 };
 use of_verify::demo::run_negative_control_demo;
 use of_verify::diff_scope::{run_cli as diff_scope_run, DiffScopeArgs};
@@ -53,6 +53,7 @@ use of_verify::solo_review::{run_solo_review, SoloReviewArgs};
 use of_verify::verify::run_raw as verify_run_raw;
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -842,7 +843,13 @@ fn delegate_python(subcmd: &[OsString]) -> i32 {
     }
 
     match cmd.status() {
-        Ok(st) => st.code().unwrap_or(1),
+        Ok(st) => st.code().unwrap_or_else(|| {
+            // Ended by a signal: it reached no verdict, and 1 would name one (AR-91, #811).
+            eprintln!(
+                "open-fleet: the python delegate for {name:?} was ended before it finished ({st})"
+            );
+            2
+        }),
         Err(err) => {
             eprintln!("open-fleet: failed to launch python delegate for {name:?}: {err}");
             2
@@ -1709,7 +1716,6 @@ fn run() -> i32 {
                 lane,
             }) {
                 Ok(res) => {
-                    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                     if json {
                         if let Ok(s) = serde_json::to_string_pretty(&res) {
                             println!("{s}");
@@ -1717,11 +1723,7 @@ fn run() -> i32 {
                     } else {
                         println!("{}", ci_render_summary(&res));
                     }
-                    if ok {
-                        0
-                    } else {
-                        1
-                    }
+                    ci_exit_code(&res)
                 }
                 Err(err) => {
                     if json {
@@ -1729,7 +1731,7 @@ fn run() -> i32 {
                     } else {
                         eprintln!("open-fleet ci-check: FAIL: {err}");
                     }
-                    1
+                    2
                 }
             }
         }
@@ -2037,7 +2039,12 @@ fn run() -> i32 {
             ),
             "deny" => of_hook::run_raw(&rest),
             other => {
-                eprintln!("open-fleet hook: unknown --mode {other:?} (expected 'floor' or 'deny')");
+                // Best effort: `eprintln!` panics on a stderr it cannot write, and a host lets the
+                // call run on that status, 101 (AR-140).
+                let _ = writeln!(
+                    io::stderr(),
+                    "open-fleet hook: unknown --mode {other:?} (expected 'floor' or 'deny')"
+                );
                 2
             }
         },

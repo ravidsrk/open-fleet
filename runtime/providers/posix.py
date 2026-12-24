@@ -1927,6 +1927,21 @@ class PosixWorktreeProvider(RuntimeProvider):
         if status.stdout:
             raise ProviderError("worktree_dirty", f"'{wt_path}' contains modified or untracked files, use --force to delete it")
 
+    def _refuse_live_dispatch(self, wt_path: Path) -> None:
+        """A worktree goes only after its worker: removing it under a live dispatch deletes the
+        directory the worker runs in, and what it does next is lost (AR-95, #811). Paths are
+        compared here, not in SQL, which cannot bind one that is not UTF-8."""
+        def in_worktree() -> list[Any]:
+            rows = self._dispatch_rows("WHERE state IN ('ready', 'running', 'retained')")
+            return [r for r in rows if r["worktree"] and Path(r["worktree"]).resolve().is_relative_to(wt_path)]
+
+        self._sweep_liveness(in_worktree())  # a worker that died is not in the way
+        live = in_worktree()
+        if live:
+            named = ", ".join(f"{r['dispatch_id']} ({r['state']})" for r in live)
+            raise ProviderError("worktree_busy", f"refusing to remove {wt_path}: its dispatch {named} is not finished; "
+                                                 "stop it first (worker-stop), --force does not")
+
     def worktree_rm(self, selector: str, force: bool = False) -> dict[str, Any]:
         if not selector:
             raise ProviderError("invalid_argument", "worktree rm needs a worktree selector")
@@ -1959,6 +1974,7 @@ class PosixWorktreeProvider(RuntimeProvider):
             raise ProviderError("worktree_protected", f"refusing to remove {wt_path}: it is (or contains) the main checkout")
         if not wt_path.exists():
             return {"removed": False, "id": shown["id"], "reason": "absent"}
+        self._refuse_live_dispatch(wt_path)
         # W4-08: whether this is a linked worktree is the REPOSITORY's record, read once from its
         # own admin entries — never the `.git` pointer inside the tree, which the worker rewrites
         # at will (deleted, it steered a forced removal onto the rmtree branch below and left the

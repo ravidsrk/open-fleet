@@ -56,6 +56,30 @@ def _run_script(argv: list[str], *, cwd: Path, root: Path, timeout: int = 180) -
         return {"ok": False, "returncode": 127, "stdout": "", "stderr": str(exc)}
 
 
+def dropped_control_flags(*, manifest: str = "", execute_nc: bool = False, nc_command: str = "") -> str | None:
+    """Why this combination would run no negative control that it asks for, or None (AR-84, #811).
+
+    The verify leg runs only on a manifest: without one both flags were dropped and the run said
+    PASS. (The native engine also has --auto-nc / --test-cmd and refuses their combinations.)"""
+    if manifest.strip():
+        return None
+    asked = [flag for flag, given in (("--execute-nc", execute_nc), ("--nc-command", bool(nc_command.strip())))
+             if given]
+    if not asked:
+        return None
+    return (f"{' and '.join(asked)} {'needs' if len(asked) == 1 else 'need'} --manifest: the negative control "
+            "is part of the verify leg, which runs only on a manifest. Name one or drop the flag; a check "
+            "that would not run is refused, not skipped.")
+
+
+def ci_exit_code(result: dict[str, Any]) -> int:
+    """0 pass, 1 a check failed, 2 a check could not run (which outranks a failed one)."""
+    legs = (result["floor_guard"], result["diff_scope"], result["verify"])
+    if any(leg.get("could_not_run") for leg in legs):
+        return 2
+    return 0 if result["ok"] else 1
+
+
 def run_ci_verify(
     *,
     base: str,
@@ -84,6 +108,9 @@ def run_ci_verify(
     base_ref = str(base or "").strip()
     if not base_ref:
         raise ValueError("base ref is required")
+    refusal = dropped_control_flags(manifest=manifest, execute_nc=execute_nc, nc_command=nc_command)
+    if refusal:
+        raise ValueError(refusal)
 
     floor_result: dict[str, Any] = {"skipped": True, "ok": True, "status": "skipped", "output": ""}
     if run_floor_guard:
@@ -97,6 +124,7 @@ def run_ci_verify(
             "skipped": False,
             "ok": fg["ok"],
             "returncode": fg["returncode"],
+            "could_not_run": fg["returncode"] not in (0, 1),
             "status": "pass" if fg["ok"] else "fail",
             "output": (fg["stdout"] + "\n" + fg["stderr"]).strip(),
         }
@@ -141,6 +169,8 @@ def run_ci_verify(
             "skipped": False,
             "ok": scope_ok,
             "returncode": ds["returncode"],
+            # Paths no rule matched are a finding; every other error means there is no verdict.
+            "could_not_run": not ds["ok"] and parsed.get("error") != "unmatched",
             "status": "pass" if scope_ok else "fail",
             "flags": flags,
             "triggered_lenses": lenses,
@@ -188,6 +218,8 @@ def run_ci_verify(
             "skipped": False,
             "ok": vr["ok"],
             "returncode": vr["returncode"],
+            # verify.py exits 2 for a unit that is NOT done; anything else but 0 is no verdict.
+            "could_not_run": vr["returncode"] not in (0, 2),
             "status": "pass" if vr["ok"] else "fail",
             "output": (vr["stdout"] + "\n" + vr["stderr"]).strip(),
         }
@@ -310,6 +342,15 @@ def _parse_bool(val: str | bool, name: str = "value", default: bool = False) -> 
     raise _BadBoolean(f"input {name} must be true or false (1/0, yes/no, on/off are read too), got {val!r}")
 
 
+def refuse(err: ValueError, *, as_json: bool) -> int:
+    """Report inputs that no check could run on: exit 2, as the native engine."""
+    if as_json:
+        print(json.dumps({"ok": False, "error": str(err)}))
+    else:
+        print(f"open-fleet ci-check: FAIL: {err}", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="open-fleet ci-check", description="Run open-fleet PR verification gate")
     parser.add_argument("--root", default="", help="open-fleet catalog root")
@@ -366,33 +407,36 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(args.root).expanduser().resolve() if args.root else find_catalog_root()
     repo = Path(args.repo).expanduser().resolve()
-    res = run_ci_verify(
-        base=args.base,
-        root=root,
-        repo=repo,
-        run_floor_guard=flags["run-floor-guard"],
-        run_diff_scope=flags["run-diff-scope"],
-        strict_scope=flags["strict-scope"],
-        fail_on_risk_lenses=flags["fail-on-risk-lenses"],
-        manifest=args.manifest,
-        contract_source=args.contract_source,
-        contract_digest=args.contract_digest,
-        execute_nc=flags["execute-nc"],
-        nc_command=args.nc_command,
-        allow_static_nc=flags["allow-static-nc"],
-        no_gh=flags["no-gh"],
-        unit_class=args.unit_class,
-        lighting=args.lighting,
-        lane=args.lane,
-        provenance=args.provenance,
-        github_repo=args.github_repo,
-    )
+    try:
+        res = run_ci_verify(
+            base=args.base,
+            root=root,
+            repo=repo,
+            run_floor_guard=flags["run-floor-guard"],
+            run_diff_scope=flags["run-diff-scope"],
+            strict_scope=flags["strict-scope"],
+            fail_on_risk_lenses=flags["fail-on-risk-lenses"],
+            manifest=args.manifest,
+            contract_source=args.contract_source,
+            contract_digest=args.contract_digest,
+            execute_nc=flags["execute-nc"],
+            nc_command=args.nc_command,
+            allow_static_nc=flags["allow-static-nc"],
+            no_gh=flags["no-gh"],
+            unit_class=args.unit_class,
+            lighting=args.lighting,
+            lane=args.lane,
+            provenance=args.provenance,
+            github_repo=args.github_repo,
+        )
+    except ValueError as err:
+        return refuse(err, as_json=args.json)
     _write_github_outputs(res)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(render_step_summary(res))
-    return 0 if res["ok"] else 1
+    return ci_exit_code(res)
 
 
 if __name__ == "__main__":

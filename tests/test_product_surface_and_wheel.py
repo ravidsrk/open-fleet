@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -188,6 +190,58 @@ class TestWheelBuildAndFreshVenvInstall(unittest.TestCase):
         self.assertTrue(rep["cli_version"].startswith("open-fleet "))
 
 
+class TestTheEngineDocsClaimWhatIsTested(unittest.TestCase):
+    """The native engine's contract cites files that exist and claims the parity the oracles check:
+    verdicts and exit codes, not every byte (AR-83, #811)."""
+
+    def test_every_script_and_test_the_contract_cites_exists(self):
+        contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
+        cited = set(re.findall(r"(?<![\w/.-])((?:tests|scripts|runtime/scripts|open_fleet)/[\w./-]+\.(?:py|sh))",
+                               contract))
+        self.assertGreaterEqual(len(cited), 10)
+        self.assertEqual(sorted(c for c in cited if not (ROOT / c).is_file()), [])
+
+    def test_no_parity_statement_promises_identical_bytes(self):
+        for rel in ("CLI-CONTRACT.md", "docs/ENGINE.md", "docs/README.md",
+                    "crates/of-floor/src/lib.rs", "crates/of-verify/src/lib.rs"):
+            with self.subTest(file=rel):
+                text = " ".join((ROOT / rel).read_text(encoding="utf-8").replace("//!", " ").split())
+                self.assertNotRegex(text, r"(?i)(pinned|compatible|contract|behaviou?r)[^.]{0,40}byte-for-byte"
+                                          r"|(?i:byte-for-byte)[^.]{0,20}(compatible|CLI)")
+
+
+class TestTheDocumentedMcpSurfaceIsTheServedOne(unittest.TestCase):
+    """docs/cli-and-mcp.md, docs/ENGINE.md, README.md and CLI-CONTRACT.md gave three different tool
+    counts and did not say which server each was for (AR-88, #811). crates/of-mcp has the same
+    check against the native server's own table."""
+
+    @staticmethod
+    def _listed(text, start, end):
+        body = text[text.index(start):]
+        return set(re.findall(r"`(fleet_\w+|open-fleet://[\w/]+)`", body[:body.index(end)]))
+
+    def test_each_server_is_documented_with_its_own_tools_and_resources(self):
+        doc = (ROOT / "docs" / "cli-and-mcp.md").read_text(encoding="utf-8")
+        contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
+        surface = SURFACE.extract_surface(ROOT)
+        native = self._listed(contract, "native tools (", "), resources, and prompts")
+        both = self._listed(doc, "- **Tools in both servers (19):**", "- **Tools in the native server only")
+        only = self._listed(doc, "- **Tools in the native server only (6):**", "- **Resources in both")
+        self.assertEqual(both, set(surface["mcp_tools"]))
+        self.assertEqual((len(both), len(only)), (19, 6))
+        self.assertEqual(both | only, native)
+        shared = self._listed(doc, "- **Resources in both servers (7):**", "- **Resources in the Python")
+        python = self._listed(doc, "- **Resources in the Python server only (3):**", "- **Prompts:**")
+        self.assertEqual((len(shared), len(python)), (7, 3))
+        self.assertEqual(shared | python, set(surface["mcp_resources"]))
+        for text, count in ((contract, r"for all (\d+) native tools"),
+                            ((ROOT / "docs" / "ENGINE.md").read_text(encoding="utf-8"), r"(\d+)-tool MCP"),
+                            ((ROOT / "docs" / "ENGINE.md").read_text(encoding="utf-8"), r"\((\d+) native tools\)"),
+                            ((ROOT / "README.md").read_text(encoding="utf-8"), r"a (\d+)-tool MCP server")):
+            with self.subTest(count=count):
+                self.assertEqual(re.findall(count, text), [str(len(native))])
+
+
 class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):
     """An installed package never loads its catalog or verifier scripts from the cwd (AR-16)."""
 
@@ -241,6 +295,74 @@ class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):
             found = self._run(ROOT, Path(tmp), "import open_fleet; print(open_fleet.find_catalog_root())")
             self.assertEqual(found.returncode, 0, found.stderr)
             self.assertEqual(found.stdout.strip(), str(ROOT.resolve()))
+
+
+class TestThePythonCliStatesItsOwnVersion(unittest.TestCase):
+    """AR-87 (#811): the engine said 1.1.1, the Python CLI 1.1.0 and an installed copy 0.0.0, with
+    nothing to tell them apart."""
+
+    LINE = re.compile(r"open-fleet (\S+) \(python\)\n")
+    CODE = "import sys; sys.path.insert(0, sys.argv.pop()); from open_fleet import cli; sys.exit(cli.main(sys.argv[1:]))"
+
+    def _version(self, site, *argv, **env):
+        r = subprocess.run([sys.executable, "-I", "-c", self.CODE, *argv, "--version", str(site)],
+                           capture_output=True, text=True, timeout=60, cwd=str(site),
+                           env={**{k: v for k, v in os.environ.items()
+                                   if k not in ("OPEN_FLEET_ROOT", "ORCA_FLEET_ROOT")}, **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        found = self.LINE.fullmatch(r.stdout)
+        self.assertIsNotNone(found, r.stdout)
+        return found.group(1)
+
+    def _site(self, base, *metadata):
+        site = base / "site"
+        shutil.copytree(ROOT / "open_fleet", site / "open_fleet", ignore=shutil.ignore_patterns("__pycache__"))
+        for where, version in metadata:
+            info = where / f"open_fleet-{version}.dist-info"
+            info.mkdir(parents=True)
+            (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: open-fleet\nVersion: {version}\n",
+                                           encoding="utf-8")
+        return site
+
+    def test_a_checkout_states_the_version_beside_the_package(self):
+        self.assertRegex(self._version(ROOT), r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+    def test_an_installed_copy_states_its_own_version_with_and_without_a_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            site = self._site(base, (base / "site", "7.8.9"))
+            self.assertEqual(self._version(site), "7.8.9")
+            self.assertEqual(self._version(site, "--root", str(ROOT)), "7.8.9")
+            self.assertEqual(self._version(site, OPEN_FLEET_ROOT=str(ROOT)), "7.8.9")
+
+    def test_without_metadata_it_names_no_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._version(self._site(Path(tmp).resolve())), "unknown")
+
+    def test_another_projects_package_of_that_name_is_not_its_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            site = self._site(base, (base / "other", "0.0.7"))
+            code = f"import sys; sys.path.append({str(base / 'other')!r}); " + self.CODE
+            with mock.patch.object(self, "CODE", code):
+                self.assertEqual(self._version(site), "unknown")
+
+
+class TestTheInstallDocsNameOurOwnPackage(unittest.TestCase):
+    """AR-90 (#811): the PyPI name `open-fleet` belongs to an unrelated project."""
+
+    def test_no_doc_installs_the_name_from_pypi(self):
+        text = (ROOT / "docs" / "cli-and-mcp.md").read_text(encoding="utf-8")
+        install = text.split("## Install the CLI", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("not published on PyPI", install)
+        self.assertIn("do not run `pip install open-fleet`", install)
+        docs = [ROOT / "README.md", ROOT / "CLI-CONTRACT.md", ROOT / "cli" / "package.json",
+                *sorted((ROOT / "docs").glob("*.md")), *sorted((ROOT / "runtime").glob("*.md"))]
+        told = [(str(p.relative_to(ROOT)), line.strip()[:120]) for p in docs if p.is_file()
+                for line in p.read_text(encoding="utf-8").splitlines()
+                if re.search(r"\b(?:pip3?|pipx|uv(?: pip| tool)?) install\s+(?:-\S+\s+)*open-fleet\b", line)
+                and "do not run" not in line]
+        self.assertEqual(told, [], "a doc tells the reader to install someone else's package")
 
 
 if __name__ == "__main__":

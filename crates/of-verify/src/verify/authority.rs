@@ -993,7 +993,7 @@ pub fn run_proc_bytes(
     match run_bounded(&mut cmd, stdin_bytes, Duration::from_secs(timeout_s)) {
         Err(e) => (124, Vec::new(), e.to_string()),
         Ok((Some(st), out_bytes, err_bytes)) => (
-            st.code().unwrap_or(1),
+            of_common::gitexec::exit_code(&st),
             out_bytes,
             String::from_utf8_lossy(&err_bytes).into_owned(),
         ),

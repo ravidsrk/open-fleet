@@ -755,6 +755,28 @@ class HistoryTheCloneNeverFetchedIsNeverClean(unittest.TestCase):
         self.assertIn("never fetched", r.stdout)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_no_object_the_clone_lacks_is_asked_for(self):
+        """AR-98 (#811): git 2.43 turns to the promisor remote for such an object whatever the
+        environment says, so on it the check died with git's own error, exit 2, naming nothing."""
+        partial = self._clone("partial-asked", "--no-checkout", "--filter=blob:none")
+        lacks = heldout.never_fetched(partial, "--all")
+        self.assertEqual(len(lacks), 2, "the case's blob and the README's")
+        shutil.rmtree(self.src)
+        plain = heldout._git
+
+        def strict(repo, *args, data=None):
+            if args[0] == "cat-file" and any(sha.encode() in (data or b"") for sha in lacks):
+                raise heldout.UsageError("could not fetch it from the promisor remote")
+            return plain(repo, *args, data=data)
+
+        digests = heldout.load_digests(self.digests)
+        with mock.patch.object(heldout, "_git", strict):
+            for history, absent in ((True, 2), (False, 1)):
+                with self.subTest(all_history=history):
+                    leaks, scanned = heldout.check(partial, digests, all_history=history)
+                    self.assertEqual([x["kind"] for x in leaks], ["unscanned"] * absent)
+                    self.assertEqual(scanned, absent)
+
     def test_the_protocol_states_it(self):
         history = next(c for c in _protocol()["leakage_checks"] if c["id"] == "history-scan")
         self.assertIn("shallow", history["limits"])
