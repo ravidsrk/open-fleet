@@ -43,6 +43,8 @@ from open_fleet.solo_review import review_defaults, run_solo_review
 from open_fleet.state import read_decisions, read_workspace_status
 
 MAX_POST_BYTES = 16 * 1024
+SOCKET_TIMEOUT_S = 10
+MAX_CONCURRENT_CONNECTIONS = 32
 
 
 class MissionControlApp:
@@ -343,6 +345,9 @@ def make_handler(app: MissionControlApp) -> type[BaseHTTPRequestHandler]:
         return port is None or bound_port == 0 or port == bound_port
 
     class Handler(BaseHTTPRequestHandler):
+        # A connection that sends nothing for this long is closed (the native ui.rs bound, AR-86).
+        timeout = SOCKET_TIMEOUT_S
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -453,7 +458,35 @@ def make_handler(app: MissionControlApp) -> type[BaseHTTPRequestHandler]:
 
 
 class _Server(ThreadingHTTPServer):
+    """One thread per connection, at most MAX_CONCURRENT_CONNECTIONS of them (AR-86, #811)."""
+
     daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            body = b'{"error": "too many concurrent connections"}\n'
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json; "
+                                b"charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                                % len(body) + body)
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # the thread that would give the slot back never started
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Someone closed the tab or moved on before the answer was written. That is not a fault.

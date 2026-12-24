@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -558,6 +559,37 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
                 except Exception:
                     server.handle_error(None, ("127.0.0.1", 0))
                 self.assertEqual("Traceback" in err.getvalue(), reported)
+
+    def test_ui_server_bounds_idle_and_concurrent_connections(self):
+        """AR-86 (#811): silent connections held one thread each, for good and without a limit."""
+        ui = OF["ui"]
+        native = (ROOT / "crates" / "of-cli" / "src" / "ui.rs").read_text(encoding="utf-8")
+        self.assertIn(f"const MAX_CONCURRENT_CONNECTIONS: usize = {ui.MAX_CONCURRENT_CONNECTIONS};", native)
+        self.assertIn(f"set_read_timeout(Some(Duration::from_secs({ui.SOCKET_TIMEOUT_S})))", native)
+        server = ui.create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
+        self.assertEqual(server.RequestHandlerClass.timeout, ui.SOCKET_TIMEOUT_S)
+        server.RequestHandlerClass.timeout = 3
+        address = server.server_address[:2]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        idle = []
+        try:
+            idle = [socket.create_connection(address, timeout=30) for _ in range(ui.MAX_CONCURRENT_CONNECTIONS)]
+            with socket.create_connection(address, timeout=30) as extra:
+                refused = b"".join(iter(lambda: extra.recv(4096), b""))
+            self.assertTrue(refused.startswith(b"HTTP/1.0 503 "), refused)
+            self.assertEqual(json.loads(refused.split(b"\r\n\r\n", 1)[1]),
+                             {"error": "too many concurrent connections"})
+            for sock in idle:
+                self.assertEqual(sock.recv(1), b"", "a silent connection is closed, not held")
+            with urlopen(f"http://{address[0]}:{address[1]}/", timeout=30) as resp:
+                self.assertEqual(resp.status, 200, "the slots are given back")
+        finally:
+            for sock in idle:
+                sock.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_ui_http_server_serves_html_and_live_apis(self):
         server = OF["ui"].create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
