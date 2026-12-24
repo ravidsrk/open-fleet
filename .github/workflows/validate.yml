@@ -34,7 +34,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # same full-history checkout the suite ran under in gates
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
       - name: register setup-python's libpython with ldconfig and tighten toolcache custody
@@ -118,7 +118,7 @@ jobs:
         # gates downloads all six and combines before the D9 report. No if:always: a red shard
         # uploads nothing; gates still runs and its first step fails on the red need, so the
         # combine never runs short. One exact file, no glob and no hidden files (W6-02).
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (Node 24, #367; v4/v5 are Node 20, gone from runners 2026-09-23)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24, #367; v4/v5 are Node 20, gone from runners 2026-09-23)
         with:
           name: coverage-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/coverage-upload/coverage-shard-${{ matrix.shard }}.data
@@ -141,7 +141,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # same full-history checkout the suite ran under in gates
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24, #367)
         with:
           python-version: ${{ matrix.python }}
       - name: register setup-python's libpython with ldconfig and tighten toolcache custody
@@ -203,7 +203,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # vf-bench review-leg pins and the trailer check's PR range need full history
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
       - name: register setup-python's libpython with ldconfig and tighten toolcache custody
@@ -469,7 +469,7 @@ jobs:
         # gates reads history (the trailer range and the review-leg pins moved to checks).
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
       - name: register setup-python's libpython with ldconfig and tighten toolcache custody
@@ -510,7 +510,7 @@ jobs:
       - name: Download the shard coverage data
         # merge-multiple: all six coverage-shard-* artifacts land in a directory of their own,
         # outside the checkout (W6-02), so a data file committed to the PR's tree is not read.
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0 (Node 24, #367; v4-v6 are Node 20, gone from runners 2026-09-23)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (Node 24, #367; v4-v6 are Node 20, gone from runners 2026-09-23)
         with:
           pattern: coverage-shard-*
           merge-multiple: true
@@ -557,7 +557,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # a skipped trap is a hole in the score, not a pass (#412)
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
       - name: register setup-python's libpython with ldconfig and tighten toolcache custody
@@ -615,7 +615,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # the pinned revision, and the real commits its traps pin, are history
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0 (Node 24, #367)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (Node 24, #367)
         with:
           python-version: "3.13"  # pin: CI 3.x was a moving target (G-03)
       - name: register setup-python's libpython with ldconfig and tighten toolcache custody
@@ -681,7 +681,7 @@ jobs:
           fi
       - name: Upload the replay report
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (Node 24, #367)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24, #367)
         with:
           name: vf-bench-replay
           path: ${{ runner.temp }}/vf-bench-replay/

@@ -2583,8 +2583,7 @@ impl VerifyCtx {
                         .and_then(|s| s.to_str())
                         .map(|n| !n.eq_ignore_ascii_case("pyproject.toml"))
                         .unwrap_or(false);
-                    let val: toml::Value =
-                        text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+                    let val = of_floor::rules::toml_document(text).map_err(|e| e.to_string())?;
                     let mut sections: Vec<&toml::Table> = Vec::new();
                     if let Some(tool_pt) = val
                         .get("tool")
@@ -4813,5 +4812,49 @@ mod tests {
             20,
         );
         assert_eq!((code, out), (3, b"hi\n".to_vec()));
+    }
+
+    /// The matcher that `pytest -q` gets from `text` as the committed `pyproject.toml`.
+    fn matcher_from_pyproject(text: &str) -> Result<DiscoveryMatcher, String> {
+        let tmp = tempfile::tempdir().expect("tmp");
+        run_git(tmp.path(), &["init", "-q", "-b", "main"]);
+        fs::write(tmp.path().join("pyproject.toml"), text).expect("write");
+        run_git(tmp.path(), &["add", "pyproject.toml"]);
+        run_git(tmp.path(), &["commit", "-qm", "init"]);
+        let head = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        let mut ctx = VerifyCtx::new();
+        ctx.roots_git = Some(tmp.path().to_path_buf());
+        ctx.pin_git();
+        ctx.discover_runner_tests(&head, Some("pytest -q"))
+    }
+
+    /// UP-08 (#811): a whole `pyproject.toml` is read here, not one TOML value.
+    #[test]
+    fn up08_a_pyproject_document_names_the_tests() {
+        let matcher = matcher_from_pyproject(
+            "[project]\nname = \"x\"\n\n[tool.pytest.ini_options]\n\
+             python_files = [\"*_check.py\"]\ntestpaths = \"checks more\"\n",
+        )
+        .expect("a readable document");
+        assert!(matcher.matches("checks/add_check.py"));
+        assert!(matcher.matches("more/add_check.py"));
+        assert!(!matcher.matches("elsewhere/add_check.py"));
+        assert!(!matcher.matches("checks/calc.py"));
+        let refused = matcher_from_pyproject("[tool.pytest.ini_options\npython_files =\n")
+            .map(|_| ())
+            .expect_err("an unreadable document is refused");
+        assert!(refused.contains("pyproject.toml") && refused.contains("fail-closed"));
+    }
+
+    /// UP-08 (#811): TOML 1.1, which pytest reads on Python 3.15, no longer stops the verifier.
+    #[test]
+    fn up08_a_toml_1_1_pyproject_names_the_tests() {
+        let matcher = matcher_from_pyproject(
+            "[tool.x]\ntable = {\n  a = 1, # one\n  b = 07:32,\n}\nesc = \"\\x41\\e\"\n\n\
+             [tool.pytest.ini_options]\npython_files = [\"*_check.py\"]\n",
+        )
+        .expect("a readable document");
+        assert!(matcher.matches("checks/add_check.py"));
+        assert!(!matcher.matches("checks/calc.py"));
     }
 }

@@ -205,6 +205,38 @@ class Boarding(QueueCase):
         self.assertEqual((rc, out["duplicate"], out["entry"]["state"]), (0, True, "landed"))
         self.assertEqual(len(self.w.merge_log()), 1)
 
+    def test_a_payload_for_another_base_is_refused(self):
+        """Characterization (#811 CT-11): a queue boards only what targets its own BASE."""
+        token = self.acquire()
+        a = self.w.unit("alpha")
+        rc, out = self.w.cli("enqueue", "--token", token, "--payload", json.dumps({**a, "base": "release"}))
+        self.assertEqual((rc, out.get("code")), (2, "wrong_base"), out)
+        self.assertEqual(self.status()["all"], [])
+
+    def test_a_new_reviewed_sha_waits_for_the_old_entry_to_settle(self):
+        """Characterization (#811 CT-11): a unit has one entry in play; a new SHA cannot replace one
+        that merged, failed or landed, and the identical payload is only a duplicate."""
+        token = self.acquire()
+        a = self.w.unit("alpha")
+        (entry,) = self.board(token, a)
+        newer = json.dumps({**a, "reviewed_sha": hashlib.sha1(b"another reviewed sha").hexdigest()})
+
+        def reboard(payload):
+            rc, out = self.w.cli("enqueue", "--token", token, "--payload", payload, "--run", "r1")
+            return rc, out.get("code"), out.get("duplicate")
+
+        self.assertEqual(self.w.cli("plan", "--token", token, "--gate-cmd", "false")[0], 0)
+        self.assertEqual((self.state_of(entry), reboard(newer)), ("failed", (1, "unit_frozen", None)))
+        rc, out = self.w.cli("resolve", "--token", token, "--entry", entry, "--action", "requeue", "--reason", "gate fixed")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.w.cli("plan", "--token", token)[0], 0)
+        self.assertEqual(self.w.cli("merge", "--token", token)[0], 0)
+        self.assertEqual((self.state_of(entry), reboard(newer)), ("merged", (1, "ack_owed", None)))
+        self.assertEqual(reboard(json.dumps(a)), (0, None, True))
+        self.assertEqual(self.w.cli("ack", "--token", token, "--entry", entry)[0], 0)
+        self.assertEqual((self.state_of(entry), reboard(newer)), ("landed", (2, "unit_already_landed", None)))
+        self.assertEqual([e["entry_id"] for e in self.status()["all"]], [entry])
+
     def test_payloads_are_validated_before_any_write(self):
         token = self.acquire()
         a = self.w.unit("alpha")
@@ -237,6 +269,15 @@ class FifoAndFreeze(QueueCase):
         intents = [r["entry_id"] for r in self.receipts() if r["kind"] == "merge_intent"]
         self.assertEqual(intents, ids)
         self.assertEqual({self.state_of(i) for i in ids}, {"landed"})
+
+    def test_merge_without_a_plan_is_refused_and_merges_nothing(self):
+        """Characterization (#811 CT-07): no tested merge tree, no merge."""
+        token = self.acquire()
+        (entry,) = self.board(token, self.w.unit("alpha"))
+        rc, out = self.w.cli("merge", "--token", token)
+        self.assertEqual((rc, out.get("code")), (1, "untested"), out)
+        self.assertEqual(self.state_of(entry), "queued")
+        self.assertEqual(self.w.merge_log("start"), [])
 
     def test_only_the_head_of_the_train_may_merge(self):
         token = self.acquire()
@@ -1343,6 +1384,18 @@ class GitLaneFreshness(Freshness):
         self.assertEqual(self.w.merged_heads(), [moved])
 
 
+    def test_a_deleted_branch_bounces_and_the_next_unit_is_still_tested(self):
+        """Characterization (#811 CT-08): nothing is left to merge, so the unit goes back to review."""
+        token = self.acquire()
+        ids = self.board(token, self.w.unit("alpha"), self.w.unit("beta"))
+        self.w.git(self.w.worker, "push", "-q", "origin", ":refs/heads/alpha")
+        rc, out = self.w.cli("plan", "--token", token)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([(p["result"], p.get("reason")) for p in out["planned"]],
+                         [("bounce", "branch_missing"), ("tested", None)])
+        self.assertEqual([self.state_of(i) for i in ids], ["bounced", "queued"])
+
+
 class OfflineAndPromotion(QueueCase):
     def test_offline_github_blocks_the_merge_and_loses_nothing(self):
         a = self.w.unit("alpha")
@@ -1478,6 +1531,36 @@ class OfflineAndPromotion(QueueCase):
         self.assertEqual(self.state_of(entry2), "queued")
 
 
+class AckProvesTheMergeIsOnBase(QueueCase):
+    """Characterization (#811 CT-09): an acknowledgement is a claim the queue checks."""
+
+    def test_only_a_merged_entry_can_be_acknowledged(self):
+        token = self.acquire()
+        (entry,) = self.board(token, self.w.unit("alpha"))
+        for who, code in ((entry, "not_merged"), ("no-such-entry", "entry_not_found")):
+            with self.subTest(code):
+                rc, out = self.w.cli("ack", "--token", token, "--entry", who)
+                self.assertEqual((rc, out.get("code")), (2, code), out)
+        self.assertEqual(self.state_of(entry), "queued")
+        self.assertEqual(self.w.cli("plan", "--token", token)[0], 0)
+        self.assertEqual(self.w.cli("merge", "--token", token)[0], 0)
+        first = self.w.cli("ack", "--token", token, "--entry", entry)
+        again = self.w.cli("ack", "--token", token, "--entry", entry)
+        self.assertEqual((first[0], first[1].get("duplicate")), (0, None), first)
+        self.assertEqual((again[0], again[1].get("duplicate")), (0, True), again)
+
+    def test_a_merge_no_longer_on_the_base_cannot_be_acknowledged(self):
+        token = self.acquire()
+        (entry,) = self.board(token, self.w.unit("alpha"))
+        before = self.w.remote_ref(W.BASE)
+        self.assertEqual(self.w.cli("plan", "--token", token)[0], 0)
+        self.assertEqual(self.w.cli("merge", "--token", token)[0], 0)
+        self.w.git(self.w.tmp, "--git-dir", str(self.w.bare), "update-ref", f"refs/heads/{W.BASE}", before)
+        rc, out = self.w.cli("ack", "--token", token, "--entry", entry)
+        self.assertEqual((rc, out.get("code")), (1, "merge_not_on_base"), out)
+        self.assertEqual(self.state_of(entry), "merged")
+
+
 class NonCooperatingWriters(QueueCase):
     def test_a_merge_github_landed_on_a_moved_base_needs_an_explicit_ack(self):
         # GitHub, not the queue, picks the base commit it merges onto: a write that bypasses the
@@ -1573,6 +1656,53 @@ class RepositoryBinding(QueueCase):
 
 class MergeTargetBinding(QueueCase):
     """The remote write names the queue's BASE; nothing about the PR can redirect it (PR #647)."""
+
+    def _pr_becomes(self, u, state):
+        merged = {"mergeCommit": {"oid": u["reviewed_sha"]}} if state == "MERGED" else {}
+        self.w.set_gh(lambda s: s["prs"][str(u["pr"])].update({"state": state, **merged}))
+
+    def _frozen_on_an_outside_merge(self, token, ids):
+        self.assertEqual([self.state_of(i) for i in ids], ["failed", "queued"])
+        rc, out = self.w.cli("merge", "--token", token)
+        self.assertEqual((rc, out.get("code")), (1, "queue_frozen"), out)
+        self.assertEqual(self.w.merge_log("start"), [])
+
+    def test_a_pr_merged_outside_the_queue_freezes_the_train(self):
+        """Characterization (#811 CT-08): the plan sees it and the train stops behind it."""
+        token = self.acquire()
+        a, b = self.w.unit("alpha"), self.w.unit("beta")
+        ids = self.board(token, a, b)
+        self._pr_becomes(a, "MERGED")
+        rc, out = self.w.cli("plan", "--token", token)
+        self.assertEqual((rc, [(p["result"], p["reason"]) for p in out["planned"]]),
+                         (0, [("fail", "merged_outside_queue")]), out)
+        self._frozen_on_an_outside_merge(token, ids)
+
+    def test_a_pr_merged_outside_after_the_plan_freezes_the_train(self):
+        """Characterization (#811 CT-08): the merge reads the PR again and refuses."""
+        token = self.acquire()
+        a, b = self.w.unit("alpha"), self.w.unit("beta")
+        ids = self.board(token, a, b)
+        self.assertEqual(self.w.cli("plan", "--token", token)[0], 0)
+        self._pr_becomes(a, "MERGED")
+        rc, out = self.w.cli("merge", "--token", token)
+        self.assertEqual((rc, out.get("code"), out["data"]["reason"]), (1, "merge_refused", "merged_outside_queue"), out)
+        self._frozen_on_an_outside_merge(token, ids)
+
+    def test_a_closed_pr_returns_to_review(self):
+        """Characterization (#811 CT-08): closed unmerged is the author's word, not a failure."""
+        token = self.acquire()
+        a, b = self.w.unit("alpha"), self.w.unit("beta")
+        ids = self.board(token, a, b)
+        self._pr_becomes(a, "CLOSED")
+        rc, out = self.w.cli("plan", "--token", token)
+        self.assertEqual((rc, [(p["result"], p.get("reason")) for p in out["planned"]]),
+                         (0, [("bounce", "closed_unmerged"), ("tested", None)]), out)
+        self._pr_becomes(b, "CLOSED")
+        rc, out = self.w.cli("merge", "--token", token)
+        self.assertEqual((rc, out.get("result"), out.get("reason")), (1, "returned_to_review", "closed_unmerged"), out)
+        self.assertEqual([self.state_of(i) for i in ids], ["bounced", "bounced"])
+        self.assertEqual(self.w.merge_log("start"), [])
 
     def test_a_pr_retargeted_after_the_last_check_cannot_redirect_the_merge(self):
         main_before = self.w.remote_ref(W.DEFAULT)

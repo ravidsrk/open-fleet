@@ -166,6 +166,10 @@ ruff check scripts runtime/scripts tests bench evals/demo   # skipped by check.p
 # (CI's version is hash-pinned in .github/ci-tools.lock; rules are in ruff.toml)
 ```
 
+Run them as an ordinary user, on a host whose init reaps orphaned processes (in a container:
+`docker run --init`), with `git` and `ssh-keygen` installed. As root, tests whose premise is that the
+system refuses them something fail although the code is right; `check.py` says so when it runs as root.
+
 The validator finishes in a few seconds; the suite takes about an hour serially because it builds
 real git repositories, which is why `check.py` runs it as `scripts/shard-tests.py` shards (one per
 CPU, at most 8; `--jobs N` to change it). It runs on Linux and macOS; tmux tests use a fake agent and never start your

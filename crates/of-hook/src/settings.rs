@@ -2094,7 +2094,7 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let mut rnd = [0u8; 6];
-            getrandom::getrandom(&mut rnd).expect("rnd");
+            getrandom::fill(&mut rnd).expect("rnd");
             let p = std::env::temp_dir().join(format!("of-set-{tag}-{}", hex::encode(rnd)));
             fs::create_dir_all(&p).expect("mkdir");
             Self(fs::canonicalize(&p).unwrap_or(p))
@@ -2310,6 +2310,17 @@ mod tests {
                 err_ww.contains("fails executable custody"),
                 "expected world-writable custody refusal, got: {err_ww}"
             );
+            // AR-102 (#811): a file that root writes is root's, and strict custody rightly accepts
+            // it. Run as root, give the file away, so that what follows tests what it says.
+            // SAFETY: `geteuid()` is a standard POSIX libc call with no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                let roots = fs::metadata(&outside_bin).expect("meta");
+                assert!(
+                    !native_bin_unsafe_custody(&outside_bin, &roots, true, true),
+                    "strict sound-lane custody must accept a root-owned 0755 binary"
+                );
+                std::os::unix::fs::chown(&outside_bin, Some(65534), None).expect("chown");
+            }
             let meta = fs::metadata(&outside_bin).expect("meta");
             assert!(
                 native_bin_unsafe_custody(&outside_bin, &meta, true, true),

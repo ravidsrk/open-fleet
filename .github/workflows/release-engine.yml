@@ -183,7 +183,7 @@ jobs:
             (cd dist && shasum -a 256 "$ASSET" > "$ASSET.sha256")
           fi
           cat "dist/$ASSET.sha256"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-${{ matrix.asset }}
           path: dist/
@@ -201,7 +201,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -283,7 +283,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -307,10 +307,11 @@ jobs:
             if [ "$plat" = "windows-x64" ]; then
               ext=".exe"
             fi
-            pkg_dir="cli/platform-packages/${plat}"
+            pkg_dir="./cli/platform-packages/${plat}"
             mkdir -p "${pkg_dir}/bin"
             cp "dist/open-fleet-${plat}${ext}" "${pkg_dir}/bin/open-fleet${ext}"
             chmod 755 "${pkg_dir}/bin/open-fleet${ext}"
             npm publish "${pkg_dir}" --access public --userconfig "$PWD/.npmrc"
           done
-          npm publish cli --access public --userconfig "$PWD/.npmrc"
+          # ./ or npm takes the registry package that is named `cli`.
+          npm publish ./cli --access public --userconfig "$PWD/.npmrc"

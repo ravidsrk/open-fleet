@@ -298,6 +298,62 @@ class TestSignedGrants(DecisionsBase):
             inside.unlink(missing_ok=True)
             Path(str(inside) + ".pub").unlink(missing_ok=True)
 
+    def test_append_refuses_a_signature_or_a_source_out_of_place(self):
+        """Characterization (#811 CT-13): each refusal leaves the ledger unwritten."""
+        base = ("append", "--id", "gate-s1", "--answer", "yes", "--ts", self.SIGNED_TS)
+        cases = (
+            ("a signature on a taste line", ("--class", "taste", "--why", "fine", "--grant-sig", "ab" * 64),
+             False, "binds a one-way human grant"),
+            ("a second source inside --why",
+             ("--class", "taste", "--source", "human:lia", "--why", "fine source=human:bob trailing"),
+             False, "source marker that does not match"),
+            ("a signature that is not 128 hex characters",
+             ("--class", "one-way", "--source", "human:lia", "--why", "fine", "--grant-sig", "zz"), True, "128 hex"),
+        )
+        for name, args, pinned, why in cases:
+            with self.subTest(name):
+                if pinned:
+                    self._pin()
+                r = self.run_dec(*base, *args)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertFalse(self.log.exists() and self.log.read_text(encoding="utf-8").strip())
+
+    def test_key_handling_refuses_what_it_cannot_stand_behind(self):
+        """Characterization (#811 CT-13): a seed is never overwritten, and nothing is signed with a
+        short seed, an unreadable stamp or an agent's name."""
+        before = self.key.read_text(encoding="utf-8")
+        again = self.run_dec("grant-keygen", "--out", str(self.key))
+        self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
+        self.assertIn("refusing to overwrite", again.stderr)
+        self.assertEqual(self.key.read_text(encoding="utf-8"), before)
+        short = self.key.with_name("short.key")
+        short.write_text("00" * 31 + "\n", encoding="utf-8")
+        short.chmod(0o600)
+        for name, key, ts, extra, want in (
+                ("a 31-byte seed", short, self.SIGNED_TS, (), 2),
+                ("an unreadable --ts", self.key, "yesterday", (), 1),
+                ("an agent role as the source", self.key, self.SIGNED_TS, ("--source", "human:worker"), 1)):
+            with self.subTest(name):
+                r = self.run_dec("sign-grant", "--key", str(key), "--id", "gate-s1", "--answer", "yes",
+                                 "--why", "fine", "--ts", ts, *extra)
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                self.assertNotRegex(r.stdout, r"[0-9a-f]{128}")
+
+    def test_a_signed_line_counts_for_nothing_while_no_key_is_pinned(self):
+        """Characterization (#811 CT-05): `check` names it, `active` leaves it out."""
+        signed = self._sign()
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        sig = re.search(r"[0-9a-f]{128}", signed.stdout).group(0)
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.log.write_text(f"{self.SIGNED_TS} · gate-s1 · one-way · approved · deploy to production "
+                             f"[source=human:lia sig={sig}] · t-1\n", encoding="utf-8")
+        check = self.run_dec("check")
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn("no human grant pubkey is pinned", check.stdout + check.stderr)
+        active = self.run_dec("active")
+        self.assertEqual((active.returncode, active.stdout.strip()), (0, ""), active.stderr)
+
     def test_keygen_refuses_a_seed_inside_an_unrelated_repo(self):
         # PR #546 review (round 2): checking only this script's own repo let a
         # seed land committable in any other checkout on the machine.

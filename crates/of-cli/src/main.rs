@@ -2096,8 +2096,22 @@ fn run() -> i32 {
     }
 }
 
+/// `run` on a stack of its own in an unoptimised build, where the command table alone needs more
+/// than the 1 MiB that Windows gives a main thread. A release build needs a fifth of that and
+/// stays on the main thread.
+fn run_with_room() -> i32 {
+    if cfg!(debug_assertions) {
+        let thread = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+        if let Ok(handle) = thread.spawn(run) {
+            // 101 is what a panic on the main thread ends the process with.
+            return handle.join().unwrap_or(101);
+        }
+    }
+    run()
+}
+
 fn main() -> ExitCode {
-    let code = run();
+    let code = run_with_room();
     ExitCode::from(code.clamp(0, 255) as u8)
 }
 
