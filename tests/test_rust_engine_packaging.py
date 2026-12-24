@@ -110,7 +110,8 @@ class RustEnginePackaging(unittest.TestCase):
         name = "tests.test_rust_engine_packaging.RustEnginePackaging.test_compiled_binary_smoke_if_present"
         self.assertEqual(self.id().rsplit(".", 1)[0], name.rsplit(".", 1)[0])
         workflow = (ROOT / ".github" / "workflows" / "rust-engine.yml").read_text(encoding="utf-8")
-        self.assertRegex(workflow, r"OPEN_FLEET_REQUIRE_BINARY=1 python3 -m unittest " + re.escape(name))
+        self.assertRegex(workflow, r"OPEN_FLEET_REQUIRE_BINARY=1 python3 -I -m unittest discover -s tests "
+                                   r"-p test_rust_engine_packaging\.py -k " + re.escape(name.split(".", 2)[2]))
         env = {**os.environ, "OPEN_FLEET_REQUIRE_BINARY": "1"}
         with tempfile.TemporaryDirectory() as td:  # the same test where there is no binary
             for rel in ("tests/test_rust_engine_packaging.py", "ENGINE_VERSION"):

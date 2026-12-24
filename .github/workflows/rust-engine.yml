@@ -55,7 +55,7 @@ jobs:
           ls -lh target/release/open-fleet
           target/release/open-fleet --version
       - name: Smoke test the compiled binary
-        run: OPEN_FLEET_REQUIRE_BINARY=1 python3 -m unittest tests.test_rust_engine_packaging.RustEnginePackaging.test_compiled_binary_smoke_if_present
+        run: OPEN_FLEET_REQUIRE_BINARY=1 python3 -I -m unittest discover -s tests -p test_rust_engine_packaging.py -k RustEnginePackaging.test_compiled_binary_smoke_if_present
       - name: Run adversarial parity oracles against Rust binary
         run: |
           set -euo pipefail
