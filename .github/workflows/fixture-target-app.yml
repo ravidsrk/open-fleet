@@ -175,6 +175,14 @@ jobs:
             sleep 5
           done
           test "$FOUND" -eq 1
+      - name: Grafana is healthy
+        run: |
+          for i in $(seq 1 24); do
+            curl -fsS http://127.0.0.1:3000/api/health | grep -Eq '"database": *"ok"' && exit 0
+            sleep 5
+          done
+          docker compose logs --no-color grafana
+          exit 1
       - name: Dump stack diagnostics on failure
         if: failure()
         run: |
