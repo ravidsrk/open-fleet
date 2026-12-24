@@ -169,7 +169,7 @@ open-fleet deny-hook [--help | --settings <WORKTREE> [--readonly] | --verify-set
 open-fleet hook --mode deny [ARGS...]
 ```
 
-- Exact parity with `runtime/scripts/deny-hook.sh` (6,825 LOC) with zero shell/Python startup overhead:
+- Exact parity with `runtime/scripts/deny-hook.sh` with zero shell/Python startup overhead:
   - Quote-aware shell lexer, brace expander (`cap=512/4096`), single-pass substitution/heredoc/arithmetic/bracket analyzer, wrapper/launcher/busybox command peeler, nested body & interpreter extractors, 4-round stdin/pipe/heredoc/fd-dup dataflow analyzer.
   - Full HIGH-tier enforcement (`rm` root/NPR, `git push` with git-2.43 prefix table + F4 per-ref `--force-with-lease` + default-branch resolution, `orca orchestration reset`, unreceipted off-repo egress gate, git/gh alias & exec-config laundering, awk `-f/-E`).
   - Self-guard over all harness hook configs, `.orca/*-pubkey` trust anchors, and `deny-hook.sh` / `open-fleet` itself; read-only (`ro`) write floor; 32-hop symlink & 64-match glob worktree boundary check; Never-list + 14 ERE regexes.

@@ -209,6 +209,38 @@ class TestTheEngineDocsClaimWhatIsTested(unittest.TestCase):
                                           r"|(?i:byte-for-byte)[^.]{0,20}(compatible|CLI)")
 
 
+class TestTheDocumentedMcpSurfaceIsTheServedOne(unittest.TestCase):
+    """docs/cli-and-mcp.md, docs/ENGINE.md, README.md and CLI-CONTRACT.md gave three different tool
+    counts and did not say which server each was for (AR-88, #811). crates/of-mcp has the same
+    check against the native server's own table."""
+
+    @staticmethod
+    def _listed(text, start, end):
+        body = text[text.index(start):]
+        return set(re.findall(r"`(fleet_\w+|open-fleet://[\w/]+)`", body[:body.index(end)]))
+
+    def test_each_server_is_documented_with_its_own_tools_and_resources(self):
+        doc = (ROOT / "docs" / "cli-and-mcp.md").read_text(encoding="utf-8")
+        contract = (ROOT / "CLI-CONTRACT.md").read_text(encoding="utf-8")
+        surface = SURFACE.extract_surface(ROOT)
+        native = self._listed(contract, "native tools (", "), resources, and prompts")
+        both = self._listed(doc, "- **Tools in both servers (19):**", "- **Tools in the native server only")
+        only = self._listed(doc, "- **Tools in the native server only (6):**", "- **Resources in both")
+        self.assertEqual(both, set(surface["mcp_tools"]))
+        self.assertEqual((len(both), len(only)), (19, 6))
+        self.assertEqual(both | only, native)
+        shared = self._listed(doc, "- **Resources in both servers (7):**", "- **Resources in the Python")
+        python = self._listed(doc, "- **Resources in the Python server only (3):**", "- **Prompts:**")
+        self.assertEqual((len(shared), len(python)), (7, 3))
+        self.assertEqual(shared | python, set(surface["mcp_resources"]))
+        for text, count in ((contract, r"for all (\d+) native tools"),
+                            ((ROOT / "docs" / "ENGINE.md").read_text(encoding="utf-8"), r"(\d+)-tool MCP"),
+                            ((ROOT / "docs" / "ENGINE.md").read_text(encoding="utf-8"), r"\((\d+) native tools\)"),
+                            ((ROOT / "README.md").read_text(encoding="utf-8"), r"a (\d+)-tool MCP server")):
+            with self.subTest(count=count):
+                self.assertEqual(re.findall(count, text), [str(len(native))])
+
+
 class TestInstalledPackageNeverTakesTheCatalogFromCwd(unittest.TestCase):
     """An installed package never loads its catalog or verifier scripts from the cwd (AR-16)."""
 

@@ -81,7 +81,7 @@ Use **Claude Code, Codex CLI, Cursor, GitHub Copilot, Orca, or OpenHands** to wr
 
 ## Quick start
 
-**Standalone Rust engine (zero Python, zero git clone — ~8 MB static binary with embedded catalog):**
+**Standalone Rust engine (zero Python, zero git clone — 12 to 17 MB static binary with embedded catalog):**
 
 ```bash
 # Install the static binary (macOS & Linux). Its SHA-256 check catches a corrupted download,
@@ -94,9 +94,10 @@ open-fleet floor --base origin/main
 # 2. See independent verification catch a gamed manifest live (zero LLM spend)
 open-fleet demo
 
-# 3. Check environment, wire Claude Code / harness hooks & MCP, or launch Mission Control
+# 3. Check environment, wire Claude Code / harness hooks, print the MCP settings, or launch Mission Control
 open-fleet doctor
 open-fleet init --harness claude,cursor
+open-fleet mcp --print-config claude
 open-fleet ui --port 8765
 ```
 
