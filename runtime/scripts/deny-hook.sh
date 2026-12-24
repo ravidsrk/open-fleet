@@ -997,8 +997,9 @@ PYEOF
   exit $?
 fi
 if [ $# -gt 0 ]; then
-  printf 'deny-hook.sh: unexpected argument: %s\n' "$1" >&2
-  usage >&2
+  trap '' PIPE   # a stderr that cannot be written changes no exit status (AR-140)
+  printf 'deny-hook.sh: unexpected argument: %s\n' "$1" >&2 || :
+  usage >&2 || :
   exit 2
 fi
 
