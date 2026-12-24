@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
@@ -568,7 +569,7 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
         self.assertIn(f"set_read_timeout(Some(Duration::from_secs({ui.SOCKET_TIMEOUT_S})))", native)
         server = ui.create_server(root=ROOT, repo=ROOT, host="127.0.0.1", port=0)
         self.assertEqual(server.RequestHandlerClass.timeout, ui.SOCKET_TIMEOUT_S)
-        server.RequestHandlerClass.timeout = 3
+        server.RequestHandlerClass.timeout = 120  # no idle connection gives its slot back meanwhile
         address = server.server_address[:2]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -581,9 +582,19 @@ class TestCLIAndMissionControlUI(unittest.TestCase):
             self.assertEqual(json.loads(refused.split(b"\r\n\r\n", 1)[1]),
                              {"error": "too many concurrent connections"})
             for sock in idle:
-                self.assertEqual(sock.recv(1), b"", "a silent connection is closed, not held")
-            with urlopen(f"http://{address[0]}:{address[1]}/", timeout=30) as resp:
-                self.assertEqual(resp.status, 200, "the slots are given back")
+                sock.close()
+            for attempt in range(300):
+                try:
+                    with urlopen(f"http://{address[0]}:{address[1]}/", timeout=30) as resp:
+                        self.assertEqual(resp.status, 200)
+                    break
+                except HTTPError as busy:
+                    self.assertEqual(busy.code, 503)
+                    self.assertLess(attempt, 299, "the slots were never given back")
+                    time.sleep(0.1)
+            server.RequestHandlerClass.timeout = 1
+            with socket.create_connection(address, timeout=60) as silent:
+                self.assertEqual(silent.recv(1), b"", "a silent connection is closed, not held")
         finally:
             for sock in idle:
                 sock.close()

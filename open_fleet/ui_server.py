@@ -461,6 +461,9 @@ class _Server(ThreadingHTTPServer):
     """One thread per connection, at most MAX_CONCURRENT_CONNECTIONS of them (AR-86, #811)."""
 
     daemon_threads = True
+    # Room for a burst: with the default of 5, a connection past it waits a second or more for its
+    # answer, the refusal included.
+    request_queue_size = 4 * MAX_CONCURRENT_CONNECTIONS
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
