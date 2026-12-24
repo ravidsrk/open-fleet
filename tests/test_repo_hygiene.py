@@ -2217,6 +2217,25 @@ class TheWorkerWrappersDocumentEveryParameter(unittest.TestCase):
 
 
 
+class NoTestLeavesAFixedNameInTheSharedTempDirectory(unittest.TestCase):
+    """AR-106 (#811): two tests wrote a fixed path in the shared temp directory and left it there, so
+    the next user of the host could not run them, and two runs at once could collide."""
+
+    def test_the_two_that_did_leave_nothing(self):
+        for name in ("test_release_check.GateOneHoldsTheReleaseToTheAnchoredGateSet."
+                     "test_a_replacement_object_cannot_hide_what_the_anchor_carries",
+                     "test_capability_matrix.TestCapabilityMatrix.test_provider_classes_report_the_matrix"):
+            with self.subTest(test=name), tempfile.TemporaryDirectory() as shared:
+                r = subprocess.run([sys.executable, "-m", "unittest", f"tests.{name}"], cwd=ROOT,
+                                   env={**os.environ, "TMPDIR": shared}, capture_output=True, text=True, timeout=300)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(sorted(p.name for p in Path(shared).iterdir()), [])
+
+    def test_no_state_database_is_a_literal_path(self):
+        for path in sorted((ROOT / "tests").glob("*.py")):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"""OPEN_FLEET_STATE_DB["']\s*[:,]\s*["']/""", path.name)
+
+
 class NoSingleUseFloorWaiverOutlivesItsChange(unittest.TestCase):
     """#811 AR-47: a floor waiver granted for one change ("for #729 only") is retired once that
     change lands; left standing, it waives the same rule on that path for every later change.

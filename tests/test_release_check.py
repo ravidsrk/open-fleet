@@ -778,7 +778,7 @@ class GateOneHoldsTheReleaseToTheAnchoredGateSet(unittest.TestCase):
         git = ["git", "-C", str(self.root)]
         anchor = subprocess.run([*git, "rev-parse", "refs/remotes/origin/main"], check=True,
                                 capture_output=True, text=True).stdout.strip()
-        index = self.root.parent / "replacement-index"
+        index = self.root / ".git" / "replacement-index"  # in the fixture, not beside it (AR-106)
         env = dict(os.environ, GIT_INDEX_FILE=str(index))
         subprocess.run([*git, "read-tree", anchor], check=True, env=env)
         subprocess.run([*git, "rm", "-q", "--cached", rel_view], check=True, env=env)
