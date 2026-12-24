@@ -15,7 +15,9 @@ import datetime
 import importlib.util
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -712,6 +714,57 @@ class Disambiguation(unittest.TestCase):
         parser = gb.build_parser()
         blob = (parser.description or "") + (parser.epilog or "")
         self.assertIn("NOT", blob)
+
+
+class AStoreThatClaimsMoreThanItMayIsUnreadable(unittest.TestCase):
+    """Characterization (#811 CT-17): the CLI reads no gate from such a store and rewrites nothing."""
+
+    SCRIPT = ROOT / "runtime" / "scripts" / "gate-batch.py"
+    OWED = {"id": "G1", "title": "t", "question": "q?", "asked": "2026-01-01", "status": "owed",
+            "answer": None, "answered": None, "related": [], "blocking": ["U1"]}
+    DONE = {**OWED, "id": "G2", "status": "answered", "answer": "yes", "answered": "2026-01-02",
+            "source": "human:lia"}
+
+    def _refused(self, store, *args, why=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gate-batch.json"
+            text = json.dumps(store, indent=1)
+            path.write_text(text, encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.endswith("_PROVENANCE")}
+            r = subprocess.run([sys.executable, str(self.SCRIPT), "--file", str(path), *args],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stderr)
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def _store(self, owed=None, done=None, **batch):
+        return {"schema": "gate-batch/1", "run_id": "r1", "run_title": "R", "intro": "",
+                "gates": [{**self.OWED, **(owed or {})}, {**self.DONE, **(done or {})}],
+                "resolved_by_events": "", **batch}
+
+    def test_a_bad_gate_or_batch_is_refused_before_any_gate_is_read(self):
+        cases = {
+            "G1 is owed but carries a source": self._store(owed={"source": "human:lia"}),
+            "G1 is owed but carries a grant_sig": self._store(owed={"grant_sig": "a" * 128}),
+            "G2: grant_sig must be 128 lowercase hex": self._store(done={"grant_sig": "A" * 128}),
+            "precedes asked": self._store(done={"answered": "2025-12-31"}),
+            "status 'approved' is not one of": self._store(done={"status": "approved"}),
+            "gate G1 carries unknown fields": self._store(owed={"approved_by": "x"}),
+            "the batch carries unknown fields": self._store(auto_close=True),
+            "schema tag is 'gate-batch/2'": self._store(schema="gate-batch/2"),
+            "a gate must be an object": self._store(gates=[self.OWED, "G3"]),
+            "batch gates must be a list": self._store(gates={}),
+            "the batch file must hold one JSON object": [],
+        }
+        for why, store in cases.items():
+            with self.subTest(why):
+                self._refused(store, "list", "--status", "owed", why=why)
+        why = "G1 is owed but carries a source"
+        self._refused(cases[why], "answer", "G1", "--answer", "ok", "--source", "human:lia", why=why)
+
+    def test_a_signature_no_pinned_key_can_check_is_refused(self):
+        self._refused(self._store(), "answer", "G1", "--answer", "ok", "--source", "human:lia",
+                      "--grant-sig", "a" * 128, why="no human grant key is pinned")
 
 
 class HumanAnswersAreSignedOnceAKeyIsPinned(unittest.TestCase):

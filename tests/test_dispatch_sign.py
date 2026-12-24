@@ -571,6 +571,48 @@ class BaseShaIsASignableDispatchInput(unittest.TestCase):
         self.assertIn("base_sha", dispatch_sign._RECORD_FIELDS)
 
 
+class VerifyRejectsATamperedEnvelope(unittest.TestCase):
+    """Characterization (#811 CT-12): `verify` authorizes only the exact record the key signed."""
+
+    SEED = bytes(range(1, 33))
+
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.dict(os.environ))
+        for name in dispatch_sign._PARENT_ENV:
+            os.environ.pop(name, None)
+        self.pub = dispatch_sign._load_ed25519().publickey(self.SEED).hex()
+        self.signed = dispatch_sign.envelope(self.SEED, {
+            "manifest_id": "u1", "contract_digest": "sha256:" + "ab" * 32,
+            "unit_class": "mutation", "profile": "ro"})
+
+    def _changed(self, **fields):
+        return json.dumps({**self.signed, **fields})
+
+    def test_only_the_signed_bytes_under_the_signing_key_verify(self):
+        other = dispatch_sign._load_ed25519().publickey(bytes(range(2, 34))).hex()
+        unsigned = {k: v for k, v in self.signed.items() if k != "sig_b64"}
+        failed, malformed = "signature verification FAILED", "malformed signature in envelope"
+        cases = (
+            ("the signed envelope", self._changed(), self.pub, 0, ""),
+            ("an unsigned extra key beside the record", self._changed(extra=1), self.pub, 0, ""),
+            ("a field changed after signing",
+             self._changed(record={**self.signed["record"], "unit_class": "report-only"}), self.pub, 2, failed),
+            ("another public key", self._changed(), other, 2, failed),
+            ("a signature of the wrong length",
+             self._changed(sig_b64=base64.b64encode(bytes(10)).decode()), self.pub, 2, failed),
+            ("a signature that is not base64", self._changed(sig_b64="!!!not-base64!!!"), self.pub, 2, malformed),
+            ("no signature", json.dumps(unsigned), self.pub, 2, malformed),
+            ("a bare record", json.dumps(self.signed["record"]), self.pub, 2, "must be an envelope with a 'record' object"),
+            ("not JSON", "{nope", self.pub, 2, "cannot read dispatch record"),
+        )
+        for name, record, key, want, why in cases:
+            with self.subTest(name):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    rc = dispatch_sign.verify_dispatch(record, pubkey_ref=key)
+                self.assertEqual(rc, want, err.getvalue())
+                self.assertIn(why, err.getvalue())
+
+
 class VerifyDispatchProfileBinding(unittest.TestCase):
     """Regression pin for #784: verify_dispatch must bind --profile to the signed record's
     profile rather than letting --profile overwrite or widen an absent/narrower signed profile."""
