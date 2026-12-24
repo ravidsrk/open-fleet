@@ -647,9 +647,14 @@ pub fn doctor(repo: &Path, engine_version: &str) -> DoctorReport {
         .as_deref()
         .map(|c| discover_missions(c).len())
         .unwrap_or(0);
-    let runtime_configured = env::var("OPEN_FLEET_RUNTIME")
-        .or_else(|_| env::var("ORCA_FLEET_RUNTIME"))
-        .unwrap_or_else(|_| "auto".to_string());
+    // As preflight resolves it: the first of the two that says something, else `orca`. `auto` is a
+    // mode of its own, which falls back to posix (AR-96, #811).
+    let runtime_configured = ["OPEN_FLEET_RUNTIME", "ORCA_FLEET_RUNTIME"]
+        .iter()
+        .filter_map(|var| env::var(var).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "orca".to_string());
 
     let mut detected_harnesses = BTreeMap::new();
     for (name, bin) in DETECTED_BINS {
@@ -1472,6 +1477,36 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// AR-96 (#811): doctor said `auto` where nothing is set, and an empty variable hid the other.
+    #[test]
+    fn doctor_names_the_runtime_that_preflight_would_use() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let vars = ["OPEN_FLEET_RUNTIME", "ORCA_FLEET_RUNTIME"];
+        let saved = vars.map(env::var_os);
+        let mut seen = Vec::new();
+        for (new, old) in [
+            (None, None),
+            (Some(""), Some("posix")),
+            (Some("auto"), Some("posix")),
+            (Some(" posix "), None),
+        ] {
+            for (var, value) in vars.iter().zip([new, old]) {
+                match value {
+                    Some(v) => env::set_var(var, v),
+                    None => env::remove_var(var),
+                }
+            }
+            seen.push(doctor(Path::new("."), "1.0.0").runtime_configured);
+        }
+        for (var, value) in vars.iter().zip(saved) {
+            match value {
+                Some(v) => env::set_var(var, v),
+                None => env::remove_var(var),
+            }
+        }
+        assert_eq!(seen, ["orca", "posix", "auto", "posix"]);
+    }
 
     fn fresh_tmp(label: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
